@@ -115,6 +115,10 @@ pub async fn update_area(
 ) -> AppResult<Json<SpatialArea>> {
     user.require(Permission::ManageMap)?;
     let row = SpatialAreas::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("zone"))?;
+    if req.name.is_some() || req.parent_id.is_some() {
+        let _turn = super::workforce::PATCH_LOCK.lock().await;
+        crate::services::workforce_zones::backfill(&state.db).await?;
+    }
     if req.polygon_points.is_some() || req.parent_id.is_some() {
         let current = convert::area(row.clone());
         let points = match &req.polygon_points {
@@ -150,7 +154,7 @@ pub async fn update_area(
         active.is_archived = Set(archived);
     }
     let saved = active.update(&state.db).await?;
-    state.hub.changed(&[DataScope::Map, DataScope::WorkItems]).await;
+    state.hub.changed(&[DataScope::Map, DataScope::WorkItems, DataScope::Workforce]).await;
     Ok(Json(convert::area(saved)))
 }
 

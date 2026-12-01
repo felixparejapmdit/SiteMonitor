@@ -1,0 +1,212 @@
+# SiteMonitor — Feature Inventory
+
+Audit date: 2026-12-01. Built from the code (routes, sidebar, tabs, permissions, API) and the README, not from memory.
+
+SiteMonitor is one Progressive Web App with three parts:
+
+- **The Showcase**: the estate owner's portal.
+- **The Engine**: the office and field team's tools.
+- **Workforce**: Service 5 DB, merged in.
+
+All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly on the frontend, and a shared crate of models between them.
+
+---
+
+## 1. Roles and access
+
+| Role | Who | Sees |
+|---|---|---|
+| **VIP Client** | Estate owner | Overview, Agenda, History; Map Studio only if granted |
+| **Office Admin** | Office | Everything, including People, Access and Settings |
+| **Site Monitor** | Field staff | Today, Report, Schedule, Equipment, History, Crew, plus whatever Workforce tabs they're granted |
+
+- **Access matrix:** 27 permissions × people.
+  - Each role has defaults; the admin can add or remove single permissions per person, with a review step before saving and a change log.
+  - The server checks the matrix on every action. Nobody can remove their own "Change access", and at least one active person always keeps it.
+- **The 27 permissions:**
+  - **Projects and photos:** ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos.
+  - **Crew and equipment:** ManageCrew, OperateEquipment, ManageEquipment.
+  - **Workforce:** ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories, PrintWorkforce, BackupWorkforce.
+  - **Issues and schedule:** RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays.
+  - **Admin:** ManageMap, ManagePeople, ManageAccess, ManageSettings.
+- **Modules:** the Clinic module can be switched on or off for everyone (**off by default**). Switching it off hides it but keeps its data and each person's clinic permission.
+
+## 2. Sign-in and accounts
+
+- Username and password sign-in. Passwords are hashed with Argon2.
+- Server-side sessions last 14 days, using an HttpOnly cookie or a Bearer token.
+- After 5 wrong passwords, that username is locked for 15 minutes.
+- **People** page (admin): add, edit, deactivate and reset passwords. A reset forces a new password at next sign-in and signs the person out everywhere.
+- Command line: `set-password`, `reset`, `reset-sample`, `audit-data`, `parity-check`.
+- Demo mode (`SITEMONITOR_DEMO=1`) lists the accounts on the sign-in page.
+
+## 3. Estate side
+
+### Owner portal (The Showcase)
+- **Overview:** a calm briefing.
+  - Interactive estate map with drill-down into zones and sub-zones.
+  - Live pulse strip and activity feed (times update without reloading).
+  - First-run setup guide.
+- **VIP Action Center:** decisions, sign-offs and updates waiting for the owner. It disappears when there's nothing to do.
+- **Zone and project documents:** document-style pages.
+  - Executive header (title, status, progress, deadline).
+  - Work streams: capital projects and maintenance.
+- **Photo notes:** 16:9 photo viewer where you tap a spot to pin a note; staff are alerted instantly.
+- **Executive Handover Report:** generated automatically.
+  - Day-1 vs completion before/after slider.
+  - Sign-off locked until 99%.
+- **Agenda:** deadlines, disruptive work and special occasions, plus booking a **Quiet Day**.
+- **History:** completed projects and archived (demolished or repurposed) locations, still searchable.
+
+### Team tools (The Engine)
+- **Today / Overview:** the team's control room.
+- **Map Studio:**
+  - Upload and version base maps, then activate one; large images are tiled.
+  - Draw zones and sub-zones and archive them.
+  - Wheel zoom, drag pan, reset view.
+  - Images keep their real proportions.
+- **Projects:** the admin creates and edits projects (details, deadline, status, weighted phases).
+  - Cancel keeps a project in History; delete only works for projects made by mistake.
+- **Progress:** complete phases with weighting; routine jobs are done in one tap ("Mark completed + proof photo"). Works offline.
+- **Issues / Report (Draft-to-VIP):**
+  - A Site Monitor flags an issue with a 16:9 photo, and it goes to the admin review queue.
+  - The admin publishes it to the owner as a decision; the owner responds.
+- **Equipment:**
+  - The asset list is filtered to the zone you're standing in.
+  - Move equipment, nest components, report breakdowns, mark repaired.
+- **Crew:**
+  - Morning roster with −5 / −1 / +1 / +5 steppers.
+  - Mid-day reallocation of crew between jobs.
+  - Zone suggestions come from the map.
+- **Schedule:** a staff view of the same calendar.
+- **Notifications** and **real-time updates** over WebSocket: changes show on every open screen.
+
+## 4. Workforce & crew (from Service 5 DB)
+
+### Personnel
+- Every worker and volunteer: directory, filters, columns, bulk status, CSV export.
+- Archive with a reason, restore, delete, re-employ.
+- **Profile** has tabs for personal, family, residence, trade, health and history, plus a photo.
+  - **Deployable to jobsites** checkbox. When unchecked, an "assigned zone or sub-zone" picker appears.
+  - **Current work area** picker backed by map zones. Assignments follow zone renames and moves.
+- **Print & export:** family roster (cards or table), table, CV / biodata.
+
+### Workforce records tabs
+- **Dashboard:**
+  - Present / absent counts.
+  - Frequent Absentees (with contacts and leaders).
+  - **Tonight's Duty Roster** in 2 columns, with previous / today / next night.
+  - Stale Task Alerts, deployment tiers, housing.
+- **Assignments:** today's assignments with photos, Generate Forms (job orders), Print Reports.
+- **Departments:** Service 5's own screen.
+- **ID Cards:** print selected cards, generate list.
+- **Project Groups:** create with members and a signatory; area taken from map zones; change log; print one or all.
+- **Visitations:**
+  - Metrics, schedule and history with photos, groups and ministers.
+  - Mark visits done; coverage; monthly sheets.
+- **Reassign Volunteers:** target project, area and task; reason kept in history.
+- **Attendance Gen:** attendance, meeting and roster sheets, with photos.
+- **Update Forms:** prefilled or blank forms, with photos.
+- **Archived Personnel:** with photos.
+- **Areas & zones:**
+  - Live list of map zones and sub-zones, with headcount per zone.
+  - Link imported area names to zones.
+
+### Operations tabs
+- **Overnight Duty:** Service 5's own screen. Gen Week fills Monday to Sunday.
+- **Duty History:** every roster, newest first; swap people on today's or future rosters.
+- **Encoder:** Service 5's daily assignment encoder.
+  - Choose today or tomorrow.
+  - Encode by Group Slip, Grid or Card.
+  - Quick-fill and job-order printing.
+- **Monthly Attendance**
+- **OT Calculator** and **OT Entries:** Service 5's own screens. OT can also be logged by pasting a list of names.
+- **Org Chart:** rebuilt; edit trade group and role; print job orders.
+- **History Log:** snapshots and the change history.
+- **Dependability:** reliability and versatility ranking, reliability badges, worker dossier.
+- **Signatories:** Service 5's own screen.
+- **Bulk Update**, **Pick Lists** (choices offered in forms), **Print** (print centre).
+
+### Clinic ledger (module switch, off by default)
+- Health episodes, clearance, clinic visits, vaccines (booster reminders), medications, contact tracing (a contact can become an episode), audit trail.
+
+## 5. Printing (Service 5 parity)
+
+Every workforce printout uses Service 5's own templates and print CSS (`frontend/public/print/s5print.js`, generated by `scripts/s5print/build.py`):
+
+- Job orders: 4 per folio page, by all, project group or signatory, editable before printing.
+- Volunteer & family roster, list & attendance generator, records update forms.
+- Personnel directory by trade, by group and by housing.
+- ID cards, profile sheets (family, attendance dossier, update form, assignment history).
+- Visitation sheets (no logo), group rosters, monthly attendance.
+- Project group reports, OT schedule, timesheet matrix, daily breakdown.
+- Night duty roster, dependability roster, worker and project dossiers, present-volunteers sheet.
+
+Five Service 5 screens run inside SiteMonitor: Departments, Overnight Duty, OT Calculator, OT Entries and Signatories. They save through SiteMonitor's API; no personnel data stays in the browser.
+
+## 6. Navigation and usability
+
+- Sidebar with categories that fold to an icon strip. Tabs appear as sidebar sub-items.
+- **Quick search (Ctrl+K / ⌘K)** on every page, including the Service 5 screens: pages, tabs and people (by name, A#, trade or group).
+- **Phones:** bottom bar with four pages plus More, and a slide-out menu. Desktop, tablet and phone layouts are all tested.
+- **PWA:** install to the home screen and work offline. Saves made offline are queued and sent when the signal returns; the queue is encrypted on HTTPS or localhost.
+
+## 7. Data, privacy and backups
+
+- **Encryption at rest:** all personnel and workforce data is encrypted with AES-256-GCM. The key is `data/keys/personnel.key` or `SITEMONITOR_DATA_KEY`.
+- **Encrypted exports:** workforce backups and whole-database packages (`.smpkg`) use PBKDF2 (600k rounds) + AES-256-GCM.
+- **Settings → Backup DB / Restore DB / Daily Snapshot:**
+  - A snapshot is taken nightly and before every import, restore, Start New Day or delete; you can go back to any of them.
+- **Service 5 import:**
+  - Accepts every backup generation: v1, v2, v3, v4, v11, `service5.db`, daily snapshots and encrypted `.agwcz` files.
+  - Differential merge review: keep local, accept incoming, or smart merge, with a pre-merge checkpoint.
+  - `parity-check` verifies field by field that nothing was dropped.
+- **Settings → Estate data:** load sample data, or clear data (you type a word to confirm).
+- **Git:** data, keys, dumps, backups and `.env` files are git-ignored and never committed.
+
+## 8. Automations (estate local time, editable in Settings → General)
+
+| Time | Job |
+|---|---|
+| 00:00 | Clears yesterday's crew numbers, queues the morning roster prompt, takes the nightly snapshot |
+| 07:00 | Deadline warnings at 7 days and 48 hours; a "coming up" card for the owner |
+| 07:30 | "Allocate Today's Crew" prompt to the admin |
+| 17:00 | Owner's daily digest |
+
+The admin can run any job on demand through `POST /api/admin/jobs/{job}/run`.
+
+## 9. Deployment and operations
+
+- **Windows:** portable PostgreSQL on port 54329; `scripts/start-windows.ps1` starts PostgreSQL and the app. Production mode is `SITEMONITOR_PRODUCTION=1`.
+- **Synology NAS:**
+  - `deploy-to-nas.py` wizard with a Docker/Compose setup.
+  - Builds the WASM frontend on the PC and the Linux backend on the NAS.
+  - Keeps credentials and data across updates.
+- **Build:** `node scripts/build.mjs` produces the `target/` folder. It's safe to delete; rebuilding takes about 3 minutes.
+
+## 10. Size and tests
+
+- **Backend:** about 80 API routes across auth, estate/map, projects (work items), photos/callouts, decisions, agenda, equipment (assets), manpower, workers, workforce records, settings and admin jobs.
+- **Frontend pages:** Home, Zone, Project, Handover, Agenda, Crew, Equipment, Decisions, Map Studio, People, Assignments, Personnel, Workforce, Operations, Clinic, Access, Settings, History.
+- **Tests:**
+  - 141 Playwright end-to-end tests in 22 spec files, giving 159 runs because the print and map checks also run in WebKit.
+  - 52 Rust unit tests.
+  - Last full run: all green after the duty-swap test fix.
+
+---
+
+## Audit notes (things to know)
+
+1. **Not committed yet.** The latest batch is only in the working tree:
+   - Deployable-to-jobsites and zone assignment, with the `m20261126_000010_worker_deployment` migration.
+   - Map zoom, pan and aspect ratio.
+   - Zone sync (`workforce_zones.rs`).
+   - The 2-column duty roster.
+   - Specs 21 and 22, and the duty-swap test fix.
+2. **The README's test count is stale.** It says "107 end-to-end tests in 16 files"; there are now 141 tests (159 runs) in 22 files.
+3. **Frontend unit tests don't build on the host.** This is pre-existing: `uuid::new_v4` isn't available off WASM. Frontend logic is covered by the e2e tests instead.
+4. **The Clinic module ships switched off.** Turn it on in **Access → Modules** if it's needed.
+5. **Two Service 5 quirks are kept on purpose:**
+   - Departments cards show "/ 0 present", as in Service 5.
+   - Monthly attendance sheets print without marks typed into Service 5's sheet screen.
+6. **The NAS deployment** has been prepared but not yet verified on the actual NAS.

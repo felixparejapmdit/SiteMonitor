@@ -665,7 +665,16 @@ pub struct Worker {
     pub phone: String,
     pub trade: String,
     pub department: String,
+    /// Whether this person may be deployed to jobsites, independently of department.
+    #[serde(default = "yes")]
+    pub deployable_to_jobsites: bool,
+    /// Canonical map zone (or sub-zone) used when the person is not deployable.
+    #[serde(default)]
+    pub assigned_zone_id: Option<Uuid>,
     pub area: String,
+    /// Canonical zone behind today's work area; labels follow map renames.
+    #[serde(default)]
+    pub work_area_id: Option<Uuid>,
     pub project_group: String,
     pub group_role: String,
     pub status: WorkerStatus,

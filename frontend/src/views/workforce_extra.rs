@@ -54,10 +54,10 @@ fn date_of(d: &str) -> Option<NaiveDate> {
 pub fn tier(w: &Worker) -> &'static str {
     if w.status != WorkerStatus::Present {
         "Off-site (absent or on pass)"
+    } else if w.deployable_to_jobsites {
+        "Job-site deployable"
     } else if w.department == "Residential Only" {
         "Residential only"
-    } else if w.department == "Job-site Construction" {
-        "Job-site deployable"
     } else {
         "Shops, garden and offices"
     }
@@ -207,7 +207,7 @@ pub fn DashboardMore() -> Element {
         }
     };
     rsx! {
-        div { class: "grid lg:grid-cols-2 gap-4",
+        div { class: "grid gap-4",
             FrequentAbsentees {}
             section { class: "card p-4 space-y-3", "data-testid": "wf-tonight",
                 p { class: "font-semibold", "Tonight's Duty Roster" }
@@ -225,11 +225,13 @@ pub fn DashboardMore() -> Element {
                         p { class: "flex justify-between text-xs font-semibold uppercase tracking-wide text-muted border-b border-line pb-1",
                             span { "{area}" } span { class: "tabular", "{list.len()}" }
                         }
-                        for (i, (who, trade)) in list.iter().enumerate() {
-                            div { key: "{i}", class: "flex items-center gap-2 text-sm",
-                                crate::components::ui::Avatar { name: who.clone(), size: 22 }
-                                span { class: "flex-1 truncate font-medium", "{who}" }
-                                span { class: "text-xs text-muted", "{trade}" }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2", "data-testid": "wf-tonight-grid",
+                            for (i, (who, trade)) in list.iter().enumerate() {
+                                div { key: "{i}", class: "flex min-w-0 items-center gap-2 text-sm", "data-testid": "wf-tonight-person",
+                                    crate::components::ui::Avatar { name: who.clone(), size: 22 }
+                                    span { class: "flex-1 min-w-0 truncate font-medium", title: "{who}", "{who}" }
+                                    span { class: "max-w-[40%] truncate text-xs text-muted", title: "{trade}", "{trade}" }
+                                }
                             }
                         }
                     }
@@ -399,7 +401,7 @@ pub fn GroupModal(name: Option<String>, on_close: EventHandler<()>) -> Element {
             div { class: "space-y-4", "data-testid": "group-form",
                 div { class: "grid sm:grid-cols-2 gap-3",
                     div { label { class: "label", r#for: "gm-name", "Group name" } input { id: "gm-name", class: "field", "data-testid": "gm-name", placeholder: "e.g. CC | Electricians", value: "{title}", oninput: move |e| title.set(e.value()) } }
-                    div { label { class: "label", r#for: "gm-area", "Area" } input { id: "gm-area", class: "field", "data-testid": "gm-area", value: "{area}", oninput: move |e| area.set(e.value()) } }
+                    div { label { class: "label", r#for: "gm-area", "Area" } input { id: "gm-area", class: "field", "data-testid": "gm-area", list: "gm-zone-areas", value: "{area}", oninput: move |e| area.set(e.value()) } crate::views::workforce_ops::WorkAreaSuggestions { id: "gm-zone-areas", legacy: vec![area()] } }
                     div {
                         label { class: "label", r#for: "gm-sig", "Signatory" }
                         select { id: "gm-sig", class: "field", "data-testid": "gm-sig", onchange: move |e| signer.set(e.value()),

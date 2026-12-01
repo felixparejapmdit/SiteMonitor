@@ -139,6 +139,14 @@ async fn main() -> anyhow::Result<()> {
     // Personnel data is encrypted at rest; the key lives outside the database (and outside Git).
     let key_file = PathBuf::from(std::env::var("DATA_KEY_FILE").unwrap_or_else(|_| "data/keys/personnel.key".into()));
     services::vault::init(&key_file)?;
+    let upgraded = services::workforce::upgrade_profiles(&db).await?;
+    if upgraded > 0 {
+        tracing::info!(records = upgraded, "upgraded encrypted personnel deployment profiles");
+    }
+    let linked = services::workforce_zones::backfill(&db).await?;
+    if linked > 0 {
+        tracing::info!(records = linked, "linked workforce assignments to canonical map zones");
+    }
     let sealed = services::workforce::seal_existing(&db).await?;
     if sealed > 0 {
         tracing::info!(records = sealed, "encrypted personnel data stored before encryption was on");

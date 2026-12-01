@@ -448,7 +448,10 @@ pub fn worker_of(x: &Person) -> shared::Worker {
         phone: s("phone"),
         trade,
         department: s("department"),
+        deployable_to_jobsites: w["deployableToJobsites"].as_bool().unwrap_or_else(|| s("department") == "Job-site Construction"),
+        assigned_zone_id: w["assignedZoneId"].as_str().and_then(|id| Uuid::parse_str(id).ok()),
         area: s("area"),
+        work_area_id: w["workAreaId"].as_str().and_then(|id| Uuid::parse_str(id).ok()),
         project_group: s("projectGroup"),
         group_role: first("groupRole", "projectRole"),
         status: WorkerStatus::from_legacy(&first("dailyStatus", "status")),
@@ -489,27 +492,58 @@ fn person_of(r: &sea_orm::QueryResult) -> AppResult<Person> {
 /// Everyone, decrypted.
 pub async fn people<C: ConnectionTrait>(db: &C) -> AppResult<Vec<Person>> {
     let rows = db.query_all(Statement::from_string(DatabaseBackend::Postgres, "SELECT id, updated_at, profile FROM workers")).await?;
-    rows.iter().map(person_of).collect()
+    let mut people: Vec<Person> = rows.iter().map(person_of).collect::<AppResult<_>>()?;
+    super::workforce_zones::hydrate_people(db, &mut people).await?;
+    Ok(people)
 }
 
 pub async fn person<C: ConnectionTrait>(db: &C, id: Uuid) -> AppResult<Option<Person>> {
     let row = db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres, "SELECT id, updated_at, profile FROM workers WHERE id = $1", [id.into()])).await?;
-    row.as_ref().map(person_of).transpose()
+    let mut people: Vec<Person> = row.as_ref().map(person_of).transpose()?.into_iter().collect();
+    super::workforce_zones::hydrate_people(db, &mut people).await?;
+    Ok(people.pop())
 }
 
 /// Stores a person encrypted. The plain columns of the table are left blank,
 /// so nothing about the person can be read from the database without the key.
 pub async fn save_person<C: ConnectionTrait>(db: &C, id: Uuid, p: &Value) -> AppResult<()> {
+    let mut p = p.clone();
+    upgrade_deployment_profile(&mut p);
+    super::workforce_zones::link_profile(db, &mut p).await?;
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "INSERT INTO workers (id, a_number, name, phone, trade, department, area, project_group, group_role, daily_status, archived, profile, updated_at)
-         VALUES ($1, '', '', '', '', '', '', '', '', 'Present', false, $2, now())
+        "INSERT INTO workers (id, a_number, name, phone, trade, department, area, project_group, group_role, daily_status, archived, profile, updated_at, profile_schema_version)
+         VALUES ($1, '', '', '', '', '', '', '', '', 'Present', false, $2, now(), 2)
          ON CONFLICT (id) DO UPDATE SET a_number = '', name = '', phone = '', trade = '', department = '', area = '', project_group = '',
-           group_role = '', daily_status = 'Present', archived = false, profile = EXCLUDED.profile, updated_at = now()",
-        [id.into(), vault::seal(p)?.into()],
+           group_role = '', daily_status = 'Present', archived = false, profile = EXCLUDED.profile, updated_at = now(), profile_schema_version = 2",
+        [id.into(), vault::seal(&p)?.into()],
     ))
     .await?;
     Ok(())
+}
+
+/// Schema v2 preserves the old department-derived behavior until explicitly changed.
+fn upgrade_deployment_profile(p: &mut Value) {
+    let deployable = p["deployableToJobsites"].as_bool().unwrap_or_else(|| str_of(p, "department") == "Job-site Construction");
+    p["deployableToJobsites"] = json!(deployable);
+    if deployable || !p.get("assignedZoneId").is_some_and(|v| v.is_string()) {
+        p["assignedZoneId"] = Value::Null;
+    }
+}
+
+/// SQL cannot inspect encrypted profiles. Upgrade them only after the key loads,
+/// retaining their update timestamps so this is not a user's personnel edit.
+pub async fn upgrade_profiles(db: &DatabaseConnection) -> AppResult<usize> {
+    let rows = db.query_all(Statement::from_string(DatabaseBackend::Postgres,
+        "SELECT id, updated_at, profile FROM workers WHERE profile_schema_version < 2")).await?;
+    for row in &rows {
+        let mut person = person_of(row)?;
+        upgrade_deployment_profile(&mut person.p);
+        db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+            "UPDATE workers SET profile = $2, profile_schema_version = 2 WHERE id = $1",
+            [person.id.into(), vault::seal(&person.p)?.into()])).await?;
+    }
+    Ok(rows.len())
 }
 
 /// Encrypts personnel data stored before encryption was switched on (runs at start-up).
@@ -814,6 +848,39 @@ async fn query_pairs<C: ConnectionTrait>(db: &C, sql: &str) -> AppResult<Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_deployability_overrides_department_and_preserves_zone_identity() {
+        let id = Uuid::new_v4();
+        let person = |p| Person { id: Uuid::nil(), updated_at: Utc::now(), p };
+        assert!(worker_of(&person(json!({ "department": "Job-site Construction" }))).deployable_to_jobsites);
+        assert!(!worker_of(&person(json!({ "department": "Garden" }))).deployable_to_jobsites);
+        let w = worker_of(&person(json!({ "department": "Job-site Construction", "deployableToJobsites": false, "assignedZoneId": id })));
+        assert!(!w.deployable_to_jobsites);
+        assert_eq!(w.assigned_zone_id, Some(id));
+        assert!(worker_of(&person(json!({ "department": "Garden", "deployableToJobsites": true }))).deployable_to_jobsites);
+    }
+
+    #[test]
+    fn deployment_profile_upgrade_is_idempotent_and_keeps_unrelated_details() {
+        let zone = Uuid::new_v4();
+        let mut p = json!({ "department": "Job-site Construction", "medical": "private", "custom": { "history": [1, 2] } });
+        upgrade_deployment_profile(&mut p);
+        assert_eq!(p["deployableToJobsites"], true);
+        assert!(p["assignedZoneId"].is_null());
+        assert_eq!(p["medical"], "private");
+        assert_eq!(p["custom"]["history"], json!([1, 2]));
+        let upgraded = p.clone();
+        upgrade_deployment_profile(&mut p);
+        assert_eq!(p, upgraded);
+        p["deployableToJobsites"] = json!(false);
+        p["assignedZoneId"] = json!(zone);
+        upgrade_deployment_profile(&mut p);
+        assert_eq!(p["assignedZoneId"], json!(zone));
+        p["deployableToJobsites"] = json!(true);
+        upgrade_deployment_profile(&mut p);
+        assert!(p["assignedZoneId"].is_null());
+    }
 
     /// Every key in Service 5's LEGACY_KEY_MAP (js/backup.js) lands where Service 5 puts it.
     #[test]

@@ -54,7 +54,7 @@ pub fn LoginPage() -> Element {
                             div { class: "w-14 h-14 rounded-2xl chip-on flex items-center justify-center font-serif text-2xl shadow-float ring-4 ring-accent-soft", "S" }
                             div { class: "space-y-1",
                                 h1 { class: "text-2xl font-semibold tracking-tight", "Sign in to SiteMonitor" }
-                                p { class: "text-sm text-muted", "Welcome back. Enter your username and password." }
+                                p { class: "text-sm text-muted", "Welcome back." }
                             }
                         }
                         form {

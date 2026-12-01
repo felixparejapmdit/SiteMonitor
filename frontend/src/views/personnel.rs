@@ -668,6 +668,9 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
         phone: w.phone,
         trade: w.trade,
         department: w.department,
+        deployable_to_jobsites: Some(w.deployable_to_jobsites),
+        assigned_zone_id: w.assigned_zone_id,
+        work_area_id: w.work_area_id,
         area: w.area,
         project_group: w.project_group,
         group_role: w.group_role,
@@ -677,8 +680,9 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
     let mut form = use_signal(|| start.unwrap_or_default());
     // Service 5's other Add / Edit fields, saved to the person's profile.
     let mut extra = use_signal(|| match &worker {
-        Some(w) => serde_json::json!({ "project": w.project, "specificTask": w.task, "absentReason": w.remarks }),
-        None => serde_json::json!({ "jOrder": "YES", "disableStaleAlerts": true, "projectRole": "Member" }),
+        Some(w) => serde_json::json!({ "project": w.project, "specificTask": w.task, "absentReason": w.remarks,
+            "deployableToJobsites": w.deployable_to_jobsites, "assignedZoneId": w.assigned_zone_id }),
+        None => serde_json::json!({ "jOrder": "YES", "disableStaleAlerts": true, "projectRole": "Member", "deployableToJobsites": true, "assignedZoneId": null }),
     });
     let mut loaded = use_signal(|| id.is_none());
     let mut photo = use_signal(String::new);
@@ -695,6 +699,10 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
         }
     });
     let f = form();
+    let flat = app.flat_areas();
+    let work_zones: Vec<_> = flat.iter().filter(|a| a.area.id == f.work_area_id.unwrap_or_default()
+        || util::path_to(&flat, a.area.id).iter().all(|p| !p.area.is_archived))
+        .map(|a| (a.area.id, util::area_path_label(&flat, a.area.id))).collect();
     let x = extra();
     let ex = |k: &str| crate::views::workforce_ops::s(&x, k);
     let text = move |key: &'static str, label: &'static str, value: String, set: fn(&mut SaveWorkerRequest, String)| {
@@ -730,9 +738,12 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
     };
     let save = move |_| async move {
         busy.set(true);
+        let mut request = form();
+        request.deployable_to_jobsites = extra()["deployableToJobsites"].as_bool();
+        request.assigned_zone_id = extra()["assignedZoneId"].as_str().and_then(|id| Uuid::parse_str(id).ok());
         let result: Result<Worker, _> = match id {
-            Some(id) => api::put(&format!("/workers/{id}"), &form()).await,
-            None => api::post("/workers", &form()).await,
+            Some(id) => api::put(&format!("/workers/{id}"), &request).await,
+            None => api::post("/workers", &request).await,
         };
         let result = match result {
             Ok(w) => {
@@ -790,6 +801,7 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
                 }
                 p { class: "eyebrow", "3 · Placement" }
                 div { class: "grid sm:grid-cols-2 gap-4",
+                    crate::views::profile::DeploymentFields { draft: extra, prefix: "worker" }
                     {text("group", "Project group", f.project_group.clone(), |r, v| r.project_group = v)}
                     if id.is_none() {
                         {pick("projectRole", "Project role", ex("projectRole"), vec!["Member", "Asst. Project Leader", "Project Leader", "Project Overseer"], false)}
@@ -798,7 +810,26 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
                     } else {
                         {text("role", "Role in group", f.group_role.clone(), |r, v| r.group_role = v)}
                     }
-                    {text("area", "Assigned area", f.area.clone(), |r, v| r.area = v)}
+                    div {
+                        label { class: "label", r#for: "w-area", "Assigned area" }
+                        select { id: "w-area", class: "field", "data-testid": "worker-area",
+                            onchange: move |e| {
+                                let value = e.value();
+                                if value == "legacy" { return; }
+                                let id = Uuid::parse_str(&value).ok();
+                                let mut draft = form.write();
+                                draft.work_area_id = id;
+                                draft.area = id.map(|id| util::area_path_label(&app.flat_areas(), id)).unwrap_or_default();
+                            },
+                            option { value: "", selected: f.area.is_empty() && f.work_area_id.is_none(), "-- No assigned area --" }
+                            if f.work_area_id.is_none() && !f.area.is_empty() {
+                                option { value: "legacy", selected: true, "{f.area} (imported area)" }
+                            }
+                            for (id, name) in work_zones {
+                                option { key: "{id}", value: "{id}", selected: f.work_area_id == Some(id), "{name}" }
+                            }
+                        }
+                    }
                     {extra_text("project", "Assigned project", ex("project"))}
                     div { class: "sm:col-span-2",
                         label { class: "label", r#for: "wx-specificTask", "Assigned task" }

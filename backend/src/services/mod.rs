@@ -9,6 +9,7 @@ pub mod vault;
 pub mod status;
 pub mod sync_merge;
 pub mod workforce;
+pub mod workforce_zones;
 pub mod workforce_sample;
 
 use chrono::{DateTime, Utc};

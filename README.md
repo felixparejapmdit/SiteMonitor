@@ -300,6 +300,10 @@ Settings are read from environment variables or a `.env` file in the project fol
 
 The modules merged from Service 5 DB each have their own permission (group "Workforce (Service 5)"): Assignments, personnel & project groups; Workforce reports; Overnight duty; Overtime; Visitations; Signatories; Print centre; Backup, restore & snapshots; and Clinic ledger. A page or tab only shows for people who hold its permission, and the server checks the same permission.
 
+Personnel forms include **Deployable to jobsites**. Unchecking it reveals an assignment selector using the estate's zones and sub-zones. **Areas & zones**, personnel work areas, project groups and crew assignment suggestions share the Map Studio hierarchy; saved zone references follow renames and moves. Existing imported area names can be linked on **Areas & zones**. Deployment fields remain encrypted, and the database/profile upgrade runs automatically when the updated backend starts.
+
+The estate map and Map Studio preserve uploaded image proportions, support mouse-wheel zoom and drag panning, and provide a reset-view button. The dashboard's **Tonight's Duty Roster** uses two columns on wider screens and one on phones.
+
 The **Clinic module is switched off** for everyone by default (**Access → Modules**). While it is off nobody has clinic access, whatever their permissions say, and the Clinic ledger page is hidden; its code, routes and records are kept, and each person's clinic permission is preserved. **Access → Modules → Switch on** brings it all back.
 
 ---

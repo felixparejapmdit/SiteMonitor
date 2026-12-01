@@ -1,5 +1,19 @@
 // ===== Bridge: SiteMonitor data in, Service 5 templates out =====
 
+// The profile checkbox is authoritative; department supplies legacy defaults.
+var departmentDeployability = getWorkerDeployability;
+getWorkerDeployability = function (worker) {
+  var result = departmentDeployability(worker);
+  if (!worker || worker.isArchived || !/^present$/i.test(worker.dailyStatus || '') || typeof worker.deployableToJobsites !== 'boolean') return result;
+  if (worker.deployableToJobsites) {
+    return { isDeployable: true, tier: 'JOB_SITE', label: 'Job-Site Deployable', badgeClass: 'badge-deployable', color: '#16a34a' };
+  }
+  if (result.isDeployable) {
+    return { isDeployable: false, tier: 'SHOPS', label: 'Assigned to a zone', badgeClass: 'badge-shop', color: '#4f46e5' };
+  }
+  return result;
+};
+
 function api(path) {
   return fetch('/api' + path, { credentials: 'same-origin' }).then(function (r) {
     if (!r.ok) return r.json().catch(function () { return {}; }).then(function (b) { throw new Error(b.error || ('The server said ' + r.status)); });

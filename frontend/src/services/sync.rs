@@ -44,6 +44,7 @@ pub async fn load(app: AppState, scope: DataScope) {
             if let Ok(v) = api::get("/estate/map").await {
                 if map.peek().as_ref() != Some(&v) {
                     map.set(Some(v));
+                    *crate::views::personnel::REFRESH.write() += 1;
                 }
             }
         }

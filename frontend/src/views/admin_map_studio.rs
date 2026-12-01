@@ -14,7 +14,7 @@ use shared::*;
 use uuid::Uuid;
 
 use crate::api;
-use crate::components::estate_map::{fit, BaseMapLayer, MapButton};
+use crate::components::estate_map::{capture_pointer, fit, map_ratio, surface_point, wheel_factor, zoom_at, BaseMapLayer, MapButton};
 use crate::components::ui::{Icon, Modal, Pill, SkeletonPage, Spinner};
 use crate::services::{media_canvas, sync};
 use crate::state::use_app;
@@ -23,6 +23,7 @@ use crate::util::{self, FlatArea};
 const CANVAS_ID: &str = "studio-canvas";
 /// The zoomable layer inside the canvas (clicks are measured against it).
 const STAGE_ID: &str = "studio-stage";
+const SURFACE_ID: &str = "studio-surface";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -53,9 +54,15 @@ pub fn MapStudio() -> Element {
     let mut replacing = use_signal(|| None::<BaseMapVersion>);
     let mut show_archived = use_signal(|| false);
     let mut show_labels = use_signal(|| true);
+    let mut panning = use_signal(|| None::<(f64, f64, f32, f32)>);
+    let mut moved = use_signal(|| false);
+    let mut dimensions = use_signal(|| None::<(Uuid, f32)>);
+    let mut wheeling = use_signal(|| false);
 
     let Some(map) = app.map.read().clone() else { return rsx! { SkeletonPage {} } };
     let flat = util::flatten(&map);
+    let ratio = map_ratio(&map.base_map, dimensions());
+    let map_id = map.base_map.id;
     let drawing = mode() == Mode::Draw;
     let sel = if drawing { None } else { selected().and_then(|id| util::find(&flat, id).cloned()) };
     let sel_id = sel.as_ref().map(|s| s.area.id);
@@ -95,9 +102,7 @@ pub fn MapStudio() -> Element {
     let mut zoom_by = move |f: f32| {
         let (s, tx, ty) = view();
         let ns = (s * f).clamp(1.0, 12.0);
-        let (cx, cy) = ((50.0 - tx) / s, (50.0 - ty) / s);
-        let keep = |t: f32| t.clamp(100.0 - 100.0 * ns, 0.0);
-        view.set((ns, keep(50.0 - cx * ns), keep(50.0 - cy * ns)));
+        view.set(zoom_at((s, tx, ty), ns, (50.0, 50.0)));
     };
 
     // ---- layers: parents under children, the selection on top
@@ -169,20 +174,44 @@ pub fn MapStudio() -> Element {
                 // ------------------------------------------- canvas
                 div {
                     id: "{CANVAS_ID}",
-                    class: if drawing { "relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-2xl overflow-hidden border border-line map-bg select-none touch-none cursor-crosshair shadow-float" } else { "relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-2xl overflow-hidden border border-line map-bg select-none touch-none shadow-float" },
+                    class: "map-viewport relative w-full aspect-[4/3] sm:aspect-[16/10] rounded-2xl overflow-hidden border border-line map-bg select-none touch-none shadow-float",
+                    style: if panning().is_some() && moved() { "cursor:grabbing" } else if drawing { "cursor:crosshair" } else { "cursor:grab" },
                     "data-testid": "studio-canvas",
                     onclick: move |e: MouseEvent| {
+                        if moved() { return; }
                         let c = e.client_coordinates();
                         if mode() == Mode::Draw {
-                            if let Some((x, y)) = util::percent_in(STAGE_ID, c.x, c.y) {
+                            if let Some((x, y)) = surface_point(STAGE_ID, c.x, c.y).filter(|(x, y)| (0.0..=100.0).contains(x) && (0.0..=100.0).contains(y)) {
                                 draft_points.write().push(Point2D { x: snap(x), y: snap(y) });
                             }
                         } else if edit_points.peek().is_none() {
                             selected.set(None);
                         }
                     },
+                    onpointerdown: move |e: PointerEvent| {
+                        if !e.is_primary() || e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
+                        let c = e.client_coordinates();
+                        let (_, tx, ty) = view();
+                        panning.set(Some((c.x, c.y, tx, ty)));
+                        moved.set(false);
+                    },
                     onpointermove: move |e: PointerEvent| {
+                        if let Some((sx, sy, tx, ty)) = panning() {
+                            let c = e.client_coordinates();
+                            let (dx, dy) = (c.x - sx, c.y - sy);
+                            if dx.abs() + dy.abs() > 4.0 {
+                                moved.set(true);
+                                capture_pointer(CANVAS_ID, e.pointer_id());
+                            }
+                            if moved() {
+                                if let Some((_, _, w, h)) = util::rect_of(SURFACE_ID).filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0) {
+                                    view.set((view().0, tx + (dx / w * 100.0) as f32, ty + (dy / h * 100.0) as f32));
+                                }
+                            }
+                            return;
+                        }
                         let Some(i) = dragging() else { return };
+                        capture_pointer(CANVAS_ID, e.pointer_id());
                         let c = e.client_coordinates();
                         let Some((x, y)) = util::percent_in(STAGE_ID, c.x, c.y) else { return };
                         let base = edit_points.peek().clone().or_else(|| {
@@ -196,10 +225,27 @@ pub fn MapStudio() -> Element {
                             }
                         }
                     },
-                    onpointerup: move |_| dragging.set(None),
-                    onpointerleave: move |_| dragging.set(None),
-                    div { id: "{STAGE_ID}", class: "map-stage absolute inset-0", style: "transform: translate({ztx}%, {zty}%) scale({zs});",
-                    BaseMapLayer { map: map.base_map.clone(), viewport: CANVAS_ID, scale: zs, tx: ztx, ty: zty }
+                    onpointerup: move |_| { dragging.set(None); panning.set(None); },
+                    onpointercancel: move |_| { dragging.set(None); panning.set(None); moved.set(true); },
+                    onlostpointercapture: move |e: PointerEvent| {
+                        if !util::document().get_element_by_id(CANVAS_ID).is_some_and(|el| el.has_pointer_capture(e.pointer_id())) {
+                            dragging.set(None);
+                            panning.set(None);
+                        }
+                    },
+                    onpointerleave: move |_| { if !moved() { panning.set(None); } },
+                    onwheel: move |e: WheelEvent| {
+                        e.prevent_default();
+                        let c = e.client_coordinates();
+                        let anchor = surface_point(SURFACE_ID, c.x, c.y).unwrap_or((50.0, 50.0));
+                        let current = view();
+                        view.set(zoom_at(current, (current.0 * wheel_factor(&e)).clamp(1.0, 12.0), anchor));
+                        wheeling.set(true);
+                        spawn(async move { gloo_timers::future::TimeoutFuture::new(180).await; wheeling.set(false); });
+                    },
+                    div { id: "{SURFACE_ID}", class: "map-surface", style: "--map-ratio:{ratio}",
+                    div { id: "{STAGE_ID}", class: if panning().is_some() && moved() || dragging().is_some() { "map-stage dragging absolute inset-0" } else if wheeling() { "map-stage moving wheeling absolute inset-0" } else { "map-stage absolute inset-0" }, style: "transform: translate({ztx}%, {zty}%) scale({zs});",
+                    BaseMapLayer { map: map.base_map.clone(), viewport: CANVAS_ID, surface: SURFACE_ID, scale: zs, tx: ztx, ty: zty, on_dimensions: move |ratio| dimensions.set(Some((map_id, ratio))) }
                     svg { class: "absolute inset-0 w-full h-full", view_box: "0 0 100 100", preserve_aspect_ratio: "none",
                         for (a, class) in layers.iter().cloned() {
                             {
@@ -213,6 +259,7 @@ pub fn MapStudio() -> Element {
                                         "data-testid": "studio-zone-{a.area.name}",
                                         onclick: move |e: MouseEvent| {
                                             e.stop_propagation();
+                                            if moved() { return; }
                                             if mode() == Mode::Select && selected() != Some(a.area.id) {
                                                 selected.set(Some(a.area.id));
                                                 edit_points.set(None);
@@ -264,11 +311,15 @@ pub fn MapStudio() -> Element {
                                 onpointerdown: move |e: PointerEvent| {
                                     e.stop_propagation();
                                     e.prevent_default();
+                                    // Canvas capture also receives the click: keep this gesture from deselecting the zone.
+                                    moved.set(true);
                                     dragging.set(Some(i));
+                                    capture_pointer(CANVAS_ID, e.pointer_id());
                                 },
                                 onclick: move |e| e.stop_propagation(),
                             }
                         }
+                    }
                     }
 
                     }

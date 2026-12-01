@@ -9,7 +9,7 @@ const ROOT = join(__dirname, "..", "..");
 
 /** Drops and re-seeds the database so every spec starts from the same estate. */
 export function resetDatabase() {
-  const exe = join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
   if (existsSync(exe)) {
     // The suite works on the sample estate (a fresh install starts empty).
     execFileSync(exe, ["reset-sample"], { cwd: ROOT, stdio: "pipe" });
@@ -172,7 +172,7 @@ export const toast = (page: Page) => page.getByTestId("toast");
 
 /** Counts personnel data readable in the database without the key (`backend audit-data`). */
 export function auditData(): { workers: number; workers_plain: number; records: number; records_plain: number; snapshots_plain: number } {
-  const exe = join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
   const out = existsSync(exe)
     ? execFileSync(exe, ["audit-data"], { cwd: ROOT, encoding: "utf8" })
     : execFileSync("cargo", ["run", "-q", "-p", "backend", "--release", "--", "audit-data"], { cwd: ROOT, encoding: "utf8" });
@@ -192,6 +192,6 @@ export async function setClinic(on: boolean) {
 
 /** The default state of a fresh install: sign-in accounts only, empty estate and workforce. */
 export function resetDatabaseEmpty() {
-  const exe = join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
   execFileSync(existsSync(exe) ? exe : "cargo", existsSync(exe) ? ["reset"] : ["run", "-p", "backend", "--release", "--", "reset"], { cwd: ROOT, stdio: "pipe" });
 }

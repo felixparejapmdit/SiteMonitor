@@ -81,24 +81,43 @@ pub fn DashboardTab() -> Element {
 
 // ------------------------------------------------------------ areas & zones
 
-/// Service 5 keeps a worker's area as free text; mapping each one to a zone lets
-/// Site Monitors see the people working in their zones.
+/// The map owns the zone hierarchy; imported free-text areas can be linked to it.
 #[component]
 pub fn AreasTab() -> Element {
     let app = use_app();
     let workers = use_workers();
     let links = use_records("area_zones");
     let flat = app.flat_areas();
+    let people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     let mut areas: BTreeMap<String, usize> = BTreeMap::new();
-    for w in workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived && !w.area.is_empty()) {
-        *areas.entry(w.area).or_default() += 1;
+    for w in people.iter().filter(|w| w.work_area_id.is_none() && !w.area.is_empty()) {
+        *areas.entry(w.area.clone()).or_default() += 1;
     }
     let mapped: HashMap<String, String> = links.read().clone().unwrap_or_default().iter().map(|v| (s(v, "id"), s(v, "zone_id"))).collect();
-    if areas.is_empty() {
-        return rsx! { div { class: "card", EmptyState { icon: "map", title: "No areas yet", body: "Areas come from each person's area in Personnel." } } };
+    for alias in mapped.keys() {
+        areas.entry(alias.clone()).or_insert_with(|| {
+            let zone = mapped.get(alias).and_then(|s| Uuid::parse_str(s).ok());
+            people.iter().filter(|w| zone.is_some() && w.work_area_id == zone).count()
+        });
     }
     rsx! {
-        p { class: "text-sm text-muted", "Map each Service 5 area to a zone. Site Monitors then see (and can mark) only the people working in their zones." }
+        p { class: "text-sm text-muted", "Zones and sub-zones come directly from Map Studio. Use the same locations in personnel assignments, project groups and crew allocation." }
+        section { class: "card divide-y divide-line", "data-testid": "workforce-map-zones",
+            div { class: "p-4", p { class: "font-semibold", "Estate zones & sub-zones" } p { class: "text-xs text-muted", "Names and hierarchy stay synchronized with the map." } }
+            if flat.is_empty() { EmptyState { icon: "map", title: "No map zones yet", body: "Draw zones and sub-zones in Map Studio to make them available throughout Workforce & Crew." } }
+            for z in flat.iter().filter(|z| util::path_to(&flat, z.area.id).iter().all(|p| !p.area.is_archived)) {
+                div { key: "{z.area.id}", class: "flex items-center gap-3 px-4 py-2.5", "data-testid": "workforce-map-zone", "data-zone-id": "{z.area.id}",
+                    div { class: "flex-1 min-w-0", style: "padding-left:{z.depth * 16}px",
+                        p { class: "font-medium", "{z.area.name}" }
+                        if z.depth > 0 { p { class: "text-xs text-muted", {util::area_path_label(&flat, z.area.id)} } }
+                    }
+                    span { class: "text-xs text-muted tabular", {util::plural(people.iter().filter(|w| w.work_area_id == Some(z.area.id) || (!w.deployable_to_jobsites && w.assigned_zone_id == Some(z.area.id))).count(), "person")} }
+                }
+            }
+        }
+        if !areas.is_empty() {
+        p { class: "text-sm font-semibold", "Imported area names" }
+        p { class: "text-xs text-muted", "Link legacy area names to an estate zone so existing records use the same locations." }
         ul { class: "card divide-y divide-line", "data-testid": "area-list",
             for (area, n) in areas {
                 li { key: "{area}", class: "flex flex-wrap items-center gap-3 px-4 py-2.5", "data-testid": "area-row",
@@ -113,19 +132,20 @@ pub fn AreasTab() -> Element {
                                 let area = area.clone();
                                 async move {
                                     match save_record(app, "area_zones", &area, &json!({ "zone_id": e.value() })).await {
-                                        Ok(_) => app.success("Area mapped"),
+                                        Ok(_) => { *WORKERS_CHANGED.write() += 1; app.success("Area mapped"); },
                                         Err(err) => app.error(err),
                                     }
                                 }
                             }
                         },
                         option { value: "", "Not mapped" }
-                        for z in flat.iter().filter(|z| !z.area.is_archived) {
+                        for z in flat.iter().filter(|z| util::path_to(&flat, z.area.id).iter().all(|p| !p.area.is_archived)) {
                             option { key: "{z.area.id}", value: "{z.area.id}", selected: mapped.get(&area) == Some(&z.area.id.to_string()), "{\"\u{2003}\".repeat(z.depth)}{z.area.name}" }
                         }
                     }
                 }
             }
+        }
         }
     }
 }

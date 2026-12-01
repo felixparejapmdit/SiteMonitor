@@ -123,7 +123,14 @@ pub struct SaveWorkerRequest {
     pub phone: String,
     pub trade: String,
     pub department: String,
+    /// Omitted by older clients; existing deployment details are preserved.
+    #[serde(default)]
+    pub deployable_to_jobsites: Option<bool>,
+    #[serde(default)]
+    pub assigned_zone_id: Option<Uuid>,
     pub area: String,
+    #[serde(default)]
+    pub work_area_id: Option<Uuid>,
     pub project_group: String,
     pub group_role: String,
     pub status: WorkerStatus,

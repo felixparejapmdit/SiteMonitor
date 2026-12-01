@@ -184,9 +184,7 @@ pub fn Encoder() -> Element {
     groups.sort_by_key(|g| g.to_lowercase());
     groups.dedup();
     let filtered: Vec<Worker> = people.iter().filter(|w| group_filter().is_empty() || w.project_group == group_filter()).cloned().collect();
-    let mut areas: Vec<String> = people.iter().map(|w| w.area.clone()).filter(|x| !x.is_empty()).collect();
-    areas.sort();
-    areas.dedup();
+    let areas = crate::views::workforce_ops::work_area_choices(app, people.iter().map(|w| w.area.clone()).collect());
     let mut projects: Vec<String> = people.iter().map(|w| w.project.clone()).filter(|x| !x.is_empty()).collect();
     projects.sort();
     projects.dedup();

@@ -156,10 +156,10 @@ test("pick lists, visitation groups and ministers, duty swaps", async ({ page, r
   const day0 = await page.evaluate(() => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 10); });
   await expect.poll(async () => ((await records(request, "duty_schedules")) as any[]).some((d) => d.dateStr === day0 && d.assignments.length > 0), { timeout: 20_000 }).toBe(true);
   await page.getByTestId("tab-Duty History").click();
-  await page.getByTestId("duty-swap").first().selectOption("202");
+  // Gen Week fills Monday to Sunday and history is newest first, so pick today's card.
+  await page.getByTestId("duty-history").locator("section").filter({ hasText: day0 }).getByTestId("duty-swap").first().selectOption("202");
   await expect(page.getByText("Swapped").first()).toBeVisible();
-  const day = await page.evaluate(() => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 10); });
-  const today = (await records(request, "duty_schedules")).find((d: any) => d.dateStr === day);
+  const today = (await records(request, "duty_schedules")).find((d: any) => d.dateStr === day0);
   expect(today.assignments[0].aNumber).toBe("202");
 });
 

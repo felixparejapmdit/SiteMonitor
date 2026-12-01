@@ -11,6 +11,7 @@ mod m20261116_000006_report_photo_and_author;
 mod m20261116_000007_report_office_note;
 mod m20261119_000008_workforce;
 mod m20261120_000009_username;
+mod m20261126_000010_worker_deployment;
 
 pub struct Migrator;
 
@@ -27,6 +28,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261116_000007_report_office_note::Migration),
             Box::new(m20261119_000008_workforce::Migration),
             Box::new(m20261120_000009_username::Migration),
+            Box::new(m20261126_000010_worker_deployment::Migration),
         ]
     }
 }

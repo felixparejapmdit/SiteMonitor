@@ -29,6 +29,87 @@ const WORK_RESIDENCES: &[&str] = &[
 const CRITICAL_AREAS: &[(&str, &str)] = &[("CC", "CC Interior"), ("Station 1", "Station 1"), ("Mall", "Mall")];
 const ADD_SHOP: &str = "__ADD_NEW_SHOP__";
 
+/// Both personnel editors use the estate's live zone tree for deployment.
+#[component]
+pub fn DeploymentFields(draft: Signal<Value>, #[props(default = "pf")] prefix: &'static str) -> Element {
+    let app = use_app();
+    let mut draft = draft;
+    let value = draft();
+    let deployable = value["deployableToJobsites"].as_bool().unwrap_or_else(|| s(&value, "department") == "Job-site Construction");
+    let assigned = s(&value, "assignedZoneId");
+    let flat = app.flat_areas();
+    let choices: Vec<_> = flat.iter().filter(|a| crate::util::path_to(&flat, a.area.id).iter().all(|p| !p.area.is_archived)).collect();
+    let existing_missing = !assigned.is_empty() && !choices.iter().any(|a| a.area.id.to_string() == assigned);
+    rsx! {
+        div { class: "space-y-3 sm:col-span-2", "data-testid": "{prefix}-deployment",
+            label { class: "flex items-center gap-2 text-sm cursor-pointer",
+                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "{prefix}-deployableToJobsites", checked: deployable,
+                    onchange: move |e| {
+                        let mut value = draft.write();
+                        value["deployableToJobsites"] = json!(e.checked());
+                        if e.checked() { value["assignedZoneId"] = Value::Null; }
+                    }
+                }
+                "Deployable to jobsites"
+            }
+            if !deployable {
+                div {
+                    label { class: "label", r#for: "{prefix}-assignedZoneId", "If no, where is he assigned:" }
+                    select { id: "{prefix}-assignedZoneId", class: "field", "data-testid": "{prefix}-assignedZoneId",
+                        onchange: move |e| draft.write()["assignedZoneId"] = if e.value().is_empty() { Value::Null } else { json!(e.value()) },
+                        option { value: "", selected: assigned.is_empty(), "-- Select a zone or sub-zone --" }
+                        if existing_missing {
+                            option { value: "{assigned}", selected: true, "Previously assigned zone (unavailable)" }
+                        }
+                        for a in choices {
+                            option { key: "{a.area.id}", value: "{a.area.id}", selected: a.area.id.to_string() == assigned,
+                                {crate::util::area_path_label(&flat, a.area.id)}
+                            }
+                        }
+                    }
+                    if flat.is_empty() { p { class: "text-xs text-muted mt-1", "Create zones in Map Studio to make them available here." } }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CurrentWorkArea(draft: Signal<Value>) -> Element {
+    let app = use_app();
+    let mut draft = draft;
+    let value = draft();
+    let current = s(&value, "workAreaId");
+    let area = s(&value, "area");
+    let flat = app.flat_areas();
+    let choices: Vec<_> = flat.iter().filter(|a| a.area.id.to_string() == current
+        || crate::util::path_to(&flat, a.area.id).iter().all(|p| !p.area.is_archived)).collect();
+    rsx! {
+        div {
+            label { class: "label", r#for: "pf-workAreaId", "Current work area" }
+            select { id: "pf-workAreaId", class: "field", "data-testid": "pf-workAreaId",
+                onchange: move |e| {
+                    let value = e.value();
+                    if value == "legacy" { return; }
+                    let id = Uuid::parse_str(&value).ok();
+                    let mut data = draft.write();
+                    data["workAreaId"] = json!(id);
+                    data["area"] = json!(id.map(|id| crate::util::area_path_label(&app.flat_areas(), id)).unwrap_or_default());
+                },
+                option { value: "", selected: current.is_empty() && area.is_empty(), "-- No assigned area --" }
+                if current.is_empty() && !area.is_empty() {
+                    option { value: "legacy", selected: true, "{area} (imported area)" }
+                }
+                for a in choices {
+                    option { key: "{a.area.id}", value: "{a.area.id}", selected: a.area.id.to_string() == current,
+                        {crate::util::area_path_label(&flat, a.area.id)}
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whole years since a `YYYY-MM-DD` date, if it is one.
 pub fn age(birthday: &str) -> Option<i32> {
     let b = chrono::NaiveDate::parse_from_str(birthday.get(..10)?, "%Y-%m-%d").ok()?;
@@ -439,6 +520,7 @@ pub fn ProfileModal(worker: Worker, on_close: EventHandler<()>) -> Element {
                     },
                     "residence" => rsx! {
                         div { class: "grid sm:grid-cols-2 gap-4",
+                            CurrentWorkArea { draft }
                             PField { draft, k: "workResidence", label: "Work residence", kind: "select", options: options_with(&[""], &[WORK_RESIDENCES.iter().map(|x| x.to_string()).collect::<Vec<_>>(), residences.clone()].concat(), &s(&d, "workResidence")) }
                             PField { draft, k: "assignedUnit", label: "Assigned unit" }
                             PField { draft, k: "visitationHousing", label: "Visitation housing group" }
@@ -480,6 +562,7 @@ pub fn ProfileModal(worker: Worker, on_close: EventHandler<()>) -> Element {
                     },
                     "trade" => rsx! {
                         div { class: "grid sm:grid-cols-2 gap-4",
+                            DeploymentFields { draft }
                             PField { draft, k: "department", label: "Department / category", kind: "select", options: options_with(&[""], &DEPARTMENTS.iter().map(|x| x.to_string()).collect::<Vec<_>>(), &s(&d, "department")) }
                             div {
                                 label { class: "label", r#for: "pf-subDepartment", "Shop specialty" }

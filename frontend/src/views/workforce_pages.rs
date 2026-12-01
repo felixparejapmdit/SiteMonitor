@@ -214,7 +214,9 @@ pub fn OtEncoder(day: String) -> Element {
                     for w in people.iter() { option { key: "{w.id}", value: "{w.a_number}", selected: who() == w.a_number, "{w.name} · {w.trade}" } }
                 }
             }
-            div { label { class: "label", r#for: "ote-area", "Area" } input { id: "ote-area", class: "field", "data-testid": "ote-area", placeholder: "e.g. Hall", value: "{area}", oninput: move |e| area.set(e.value()) } }
+            div { label { class: "label", r#for: "ote-area", "Area" } input { id: "ote-area", class: "field", list: "ote-zone-areas", "data-testid": "ote-area", placeholder: "e.g. Hall", value: "{area}", oninput: move |e| area.set(e.value()) }
+                crate::views::workforce_ops::WorkAreaSuggestions { id: "ote-zone-areas", legacy: vec![] }
+            }
             div { label { class: "label", r#for: "ote-task", "Task" } input { id: "ote-task", class: "field", "data-testid": "ote-task", placeholder: "e.g. Painting", value: "{task}", oninput: move |e| task.set(e.value()) } }
             div { class: "w-24", label { class: "label", r#for: "ote-hours", "Hours" } input { id: "ote-hours", r#type: "number", step: "0.5", class: "field tabular", "data-testid": "ote-hours", value: "{hours}", oninput: move |e| hours.set(e.value()) } }
             button { class: "btn-primary", "data-testid": "ote-add", onclick: add, Icon { name: "plus" } "Add entry" }
@@ -254,7 +256,7 @@ pub fn ReallocationPanel() -> Element {
     let mut notice = use_signal(|| None::<Notice>);
     let people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     let projects: Vec<String> = people.iter().flat_map(|w| [w.project.clone(), w.project_group.clone()]).filter(|p| !p.is_empty()).collect::<BTreeSet<_>>().into_iter().collect();
-    let areas: Vec<String> = people.iter().map(|w| w.area.clone()).filter(|p| !p.is_empty()).collect::<BTreeSet<_>>().into_iter().collect();
+    let areas = crate::views::workforce_ops::work_area_choices(app, people.iter().map(|w| w.area.clone()).collect());
     let ql = q().trim().to_lowercase();
     let matches: Vec<Worker> = if ql.is_empty() {
         vec![]

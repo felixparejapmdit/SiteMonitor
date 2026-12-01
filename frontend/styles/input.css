@@ -143,6 +143,17 @@
 .map-stage { transition: transform .55s cubic-bezier(.22,1,.36,1); transform-origin: 0 0; }
 .map-stage.moving, .map-stage.dragging { will-change: transform; }
 .map-stage.dragging { transition: none; }
+.map-stage.wheeling { transition-duration: .14s; }
+.map-viewport { container-type: size; }
+/* Image, tiles, polygons and handles share this undistorted coordinate space. */
+.map-surface {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(100cqw, calc(100cqh * var(--map-ratio, 1.6)));
+  height: min(100cqh, calc(100cqw / var(--map-ratio, 1.6)));
+  transform: translate(-50%, -50%);
+}
 .map-bg { background: #e9ede4; }
 .poly { stroke-width: 1.5; vector-effect: non-scaling-stroke; cursor: pointer; transition: fill .3s ease, stroke .3s ease, stroke-width .15s ease, opacity .2s ease; }
 .poly:hover { stroke-width: 2.5; }

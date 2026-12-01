@@ -24,15 +24,38 @@ use crate::views::personnel::REFRESH as WORKERS_CHANGED;
 pub static RECORDS: GlobalSignal<u32> = Signal::global(|| 0);
 
 pub fn use_workers() -> Resource<Vec<Worker>> {
-    use_resource(|| async {
+    let app = use_app();
+    use_resource(move || async move {
         let _ = WORKERS_CHANGED();
+        // A map rename changes the current workforce labels too.
+        let _ = app.map.read().clone();
         api::get::<Vec<Worker>>("/workers").await.unwrap_or_default()
     })
 }
 
+/// All live map zones, including empty sub-zones, plus any imported area text.
+pub fn work_area_choices(app: AppState, legacy: Vec<String>) -> Vec<String> {
+    let flat = app.flat_areas();
+    let mut choices: Vec<String> = flat.iter()
+        .filter(|a| util::path_to(&flat, a.area.id).iter().all(|p| !p.area.is_archived))
+        .map(|a| util::area_path_label(&flat, a.area.id)).collect();
+    for name in legacy.into_iter().filter(|s| !s.is_empty()) {
+        if !choices.contains(&name) { choices.push(name); }
+    }
+    choices
+}
+
+#[component]
+pub fn WorkAreaSuggestions(id: &'static str, legacy: Vec<String>) -> Element {
+    let choices = work_area_choices(use_app(), legacy);
+    rsx! { datalist { id, for name in choices { option { key: "{name}", value: "{name}" } } } }
+}
+
 pub fn use_records(list: &'static str) -> Resource<Vec<Value>> {
+    let app = use_app();
     use_resource(move || async move {
         let _ = RECORDS();
+        if list == "project_groups_meta" { let _ = app.map.read().clone(); }
         api::get::<Vec<Value>>(&format!("/workforce/records/{list}")).await.unwrap_or_default()
     })
 }
@@ -1428,7 +1451,9 @@ pub fn ReassignModal(worker: Worker, on_close: EventHandler<()>) -> Element {
         Modal { title: format!("Reassign {}", worker.name), on_close: move |_| on_close.call(()),
             div { class: "space-y-4", "data-testid": "reassign-form",
                 div { label { class: "label", r#for: "ra-group", "Project group" } input { id: "ra-group", class: "field", "data-testid": "ra-group", value: "{r.project_group}", oninput: move |e| req.write().project_group = e.value() } }
-                div { label { class: "label", r#for: "ra-area", "Area" } input { id: "ra-area", class: "field", value: "{r.area}", oninput: move |e| req.write().area = e.value() } }
+                div { label { class: "label", r#for: "ra-area", "Area" } input { id: "ra-area", class: "field", list: "ra-zone-areas", value: "{r.area}", oninput: move |e| req.write().area = e.value() }
+                    WorkAreaSuggestions { id: "ra-zone-areas", legacy: vec![r.area.clone()] }
+                }
                 div { label { class: "label", r#for: "ra-dept", "Department" } input { id: "ra-dept", class: "field", value: "{r.department}", oninput: move |e| req.write().department = e.value() } }
                 div { label { class: "label", r#for: "ra-reason", "Why (kept in the history)" } input { id: "ra-reason", class: "field", value: "{r.reason}", oninput: move |e| req.write().reason = e.value() } }
                 div { class: "modal-actions",

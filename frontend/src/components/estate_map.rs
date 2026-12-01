@@ -5,6 +5,7 @@
 use dioxus::prelude::*;
 use shared::*;
 use uuid::Uuid;
+use wasm_bindgen::JsCast;
 
 use crate::components::ui::{Icon, Pill};
 use crate::state::{use_app, MapLayer};
@@ -12,6 +13,40 @@ use crate::util::{self, FlatArea};
 use crate::Route;
 
 const STAGE_ID: &str = "estate-map-stage";
+const SURFACE_ID: &str = "estate-map-surface";
+
+/// Uploaded maps carry their size; older pictures report it after loading.
+pub fn map_ratio(map: &BaseMapVersion, loaded: Option<(Uuid, f32)>) -> f32 {
+    map.tiles.as_ref().filter(|t| t.width > 0 && t.height > 0).map(|t| t.width as f32 / t.height as f32)
+        .or_else(|| loaded.filter(|(id, ratio)| *id == map.id && ratio.is_finite() && *ratio > 0.0).map(|(_, ratio)| ratio))
+        .unwrap_or(1.6)
+}
+
+/// Zoom around a point in the untransformed map surface, keeping it under the cursor.
+pub fn zoom_at(view: (f32, f32, f32), next: f32, anchor: (f32, f32)) -> (f32, f32, f32) {
+    let (scale, tx, ty) = view;
+    let factor = next / scale;
+    (next, anchor.0 - (anchor.0 - tx) * factor, anchor.1 - (anchor.1 - ty) * factor)
+}
+
+pub fn surface_point(id: &str, x: f64, y: f64) -> Option<(f32, f32)> {
+    let (l, t, w, h) = util::rect_of(id)?;
+    (w > 0.0 && h > 0.0).then_some((((x - l) / w * 100.0) as f32, ((y - t) / h * 100.0) as f32))
+}
+
+pub fn capture_pointer(id: &str, pointer: i32) {
+    if let Some(el) = util::document().get_element_by_id(id) { let _ = el.set_pointer_capture(pointer); }
+}
+
+pub fn wheel_factor(event: &WheelEvent) -> f32 {
+    use dioxus::html::geometry::WheelDelta;
+    let delta = match event.delta() {
+        WheelDelta::Pixels(v) => v.y,
+        WheelDelta::Lines(v) => v.y * 16.0,
+        WheelDelta::Pages(v) => v.y * 400.0,
+    };
+    (-delta.clamp(-200.0, 200.0) as f32 * 0.002).exp()
+}
 
 fn poly_class(status: AreaStatus) -> &'static str {
     match status {
@@ -51,11 +86,15 @@ pub fn EstateMap() -> Element {
     let mut drag = use_signal(|| None::<(f64, f64, f32, f32)>);
     let mut moved = use_signal(|| false);
     let mut hovered = use_signal(|| None::<Uuid>);
+    let mut dimensions = use_signal(|| None::<(Uuid, f32)>);
+    let mut wheeling = use_signal(|| false);
 
     let Some(map) = app.map.read().clone() else {
         return rsx! { div { class: "skeleton aspect-[16/10] w-full" } };
     };
     let flat = util::flatten(&map);
+    let ratio = map_ratio(&map.base_map, dimensions());
+    let map_id = map.base_map.id;
     let parent_id = active_parent();
     let parent = parent_id.and_then(|id| util::find(&flat, id).cloned());
     let current_layer = layer();
@@ -169,10 +208,11 @@ pub fn EstateMap() -> Element {
             // ------------------------------------------------ the map
             div {
                 id: "{STAGE_ID}",
-                class: "relative w-full aspect-[16/10] rounded-xl overflow-hidden border border-line map-bg select-none touch-none contain-paint",
+                class: "map-viewport relative w-full aspect-[16/10] rounded-xl overflow-hidden border border-line map-bg select-none touch-none contain-paint",
                 style: if dragging { "cursor:grabbing" } else { "cursor:grab" },
                 "data-testid": "estate-map",
                 onpointerdown: move |e: PointerEvent| {
+                    if !e.is_primary() || e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
                     let c = e.client_coordinates();
                     let (px, py) = pan();
                     drag.set(Some((c.x, c.y, px, py)));
@@ -184,8 +224,10 @@ pub fn EstateMap() -> Element {
                         let (dx, dy) = (c.x - sx, c.y - sy);
                         if dx.abs() + dy.abs() > 4.0 {
                             moved.set(true);
+                            capture_pointer(STAGE_ID, e.pointer_id());
                         }
-                        if let Some((_, _, w, h)) = util::rect_of(STAGE_ID) {
+                        if !moved() { return; }
+                        if let Some((_, _, w, h)) = util::rect_of(SURFACE_ID) {
                             let limit = 50.0 * zoom();
                             let nx = (ox + (dx / w * 100.0) as f32).clamp(-limit, limit);
                             let ny = (oy + (dy / h * 100.0) as f32).clamp(-limit, limit);
@@ -194,23 +236,34 @@ pub fn EstateMap() -> Element {
                     }
                 },
                 onpointerup: move |_| drag.set(None),
+                onpointercancel: move |_| { drag.set(None); moved.set(true); },
+                onlostpointercapture: move |e: PointerEvent| {
+                    if !util::document().get_element_by_id(STAGE_ID).is_some_and(|el| el.has_pointer_capture(e.pointer_id())) {
+                        drag.set(None);
+                    }
+                },
                 onpointerleave: move |_| {
-                    drag.set(None);
+                    if !moved() { drag.set(None); }
                     hovered.set(None);
                 },
                 onwheel: move |e: WheelEvent| {
-                    let m = e.modifiers();
-                    if m.ctrl() || m.meta() {
-                        e.prevent_default();
-                        let dy = e.delta().strip_units().y;
-                        let next = if dy < 0.0 { zoom() * 1.12 } else { zoom() / 1.12 };
-                        zoom.set(next.clamp(1.0, 4.0));
-                    }
+                    e.prevent_default();
+                    let c = e.client_coordinates();
+                    let anchor = surface_point(SURFACE_ID, c.x, c.y).unwrap_or((50.0, 50.0));
+                    let z = zoom();
+                    let next = (z * wheel_factor(&e)).clamp(1.0, 4.0);
+                    let (px, py) = pan();
+                    let (_, nx, ny) = zoom_at((base_s * z, 50.0 + z * (base_tx - 50.0) + px, 50.0 + z * (base_ty - 50.0) + py), base_s * next, anchor);
+                    pan.set((nx - (50.0 + next * (base_tx - 50.0)), ny - (50.0 + next * (base_ty - 50.0))));
+                    zoom.set(next);
+                    wheeling.set(true);
+                    spawn(async move { gloo_timers::future::TimeoutFuture::new(180).await; wheeling.set(false); });
                 },
+                div { id: "{SURFACE_ID}", class: "map-surface", style: "--map-ratio:{ratio}",
                 div {
-                    class: if dragging { "map-stage dragging absolute inset-0" } else if moving() { "map-stage moving absolute inset-0" } else { "map-stage absolute inset-0" },
+                    class: if dragging { "map-stage dragging absolute inset-0" } else if wheeling() { "map-stage moving wheeling absolute inset-0" } else if moving() { "map-stage moving absolute inset-0" } else { "map-stage absolute inset-0" },
                     style: "{stage_style}",
-                    BaseMapLayer { map: map.base_map.clone(), viewport: STAGE_ID, scale, tx, ty }
+                    BaseMapLayer { map: map.base_map.clone(), viewport: STAGE_ID, surface: SURFACE_ID, scale, tx, ty, on_dimensions: move |ratio| dimensions.set(Some((map_id, ratio))) }
                     svg {
                         class: "absolute inset-0 w-full h-full",
                         view_box: "0 0 100 100",
@@ -258,6 +311,7 @@ pub fn EstateMap() -> Element {
                             }
                         }
                     }
+                }
                 }
                 // Hover info (fixed corner, never jitters)
                 if let Some(h) = hovered_area {
@@ -325,7 +379,7 @@ pub fn EstateMap() -> Element {
                 LegendDot { color: "#476585", label: "Work in progress" }
                 LegendDot { color: "#d97706", label: "Needs attention" }
                 LegendDot { color: "#9e2a2b", label: "Urgent issue" }
-                span { class: "hidden sm:inline ml-auto", "Tap a zone to look inside · drag to move" }
+                span { class: "hidden sm:inline ml-auto", "Tap a zone to look inside · scroll to zoom · drag to move" }
             }
 
             if let Some(p) = parent {
@@ -394,23 +448,36 @@ fn ZoneSummary(area: FlatArea) -> Element {
 /// overview so the map is never blank while they load. `scale`/`tx`/`ty` are the
 /// stage transform (`translate(tx%, ty%) scale(scale)` from the top-left).
 #[component]
-pub fn BaseMapLayer(map: BaseMapVersion, viewport: &'static str, scale: f32, tx: f32, ty: f32) -> Element {
+pub fn BaseMapLayer(map: BaseMapVersion, viewport: &'static str, surface: &'static str, scale: f32, tx: f32, ty: f32, on_dimensions: EventHandler<f32>) -> Element {
     // Width of the map on screen; unknown on the very first draw, so measure once it's shown.
     let mut measured = use_signal(|| 0.0f64);
+    let image_id = format!("{viewport}-image");
+    let loaded = move |_| {
+        if let Some(image) = util::document().get_element_by_id(&image_id).and_then(|el| el.dyn_into::<web_sys::HtmlImageElement>().ok()) {
+            if image.natural_width() > 0 && image.natural_height() > 0 {
+                on_dimensions.call(image.natural_width() as f32 / image.natural_height() as f32);
+            }
+        }
+        if let Some(r) = util::rect_of(surface) { measured.set(r.2); }
+    };
     let Some(t) = map.tiles.clone() else {
         // Drawings (SVG) stay sharp at any zoom on their own.
         return rsx! {
-            img { src: "{map.orthographic_image_url}", alt: "Map of the estate", class: "absolute inset-0 w-full h-full object-fill pointer-events-none", draggable: "false" }
+            img { id: "{viewport}-image", src: "{map.orthographic_image_url}", alt: "Map of the estate", class: "absolute inset-0 w-full h-full object-contain pointer-events-none", draggable: "false", onload: loaded }
         };
     };
-    let view_w = util::rect_of(viewport).map(|r| r.2).filter(|w| *w > 0.0).unwrap_or(measured());
+    let view_w = util::rect_of(surface).map(|r| r.2).filter(|w| *w > 0.0).unwrap_or(measured());
     let dpr = util::window().device_pixel_ratio().max(1.0);
     let level = t.level_for(view_w * scale as f64 * dpr);
     let (lw, lh) = t.level_size(level);
     let (cols, rows) = t.grid(level);
     // The part of the map on screen, in % of the map.
-    let (x0, x1) = (-tx / scale, (100.0 - tx) / scale);
-    let (y0, y1) = (-ty / scale, (100.0 - ty) / scale);
+    // Include the viewport's letterbox margins when choosing visible tiles.
+    let bounds = util::rect_of(viewport).zip(util::rect_of(surface)).filter(|(_, (_, _, w, h))| *w > 0.0 && *h > 0.0)
+        .map(|((vl, vt, vw, vh), (sl, st, sw, sh))| (((vl - sl) / sw * 100.0) as f32, ((vt - st) / sh * 100.0) as f32, ((vl + vw - sl) / sw * 100.0) as f32, ((vt + vh - st) / sh * 100.0) as f32))
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let (x0, x1) = ((bounds.0 - tx) / scale, (bounds.2 - tx) / scale);
+    let (y0, y1) = ((bounds.1 - ty) / scale, (bounds.3 - ty) / scale);
     let ts = t.tile_size as f32;
     let mut tiles = vec![];
     if view_w > 0.0 && lw > MapTiles::PREVIEW_WIDTH {
@@ -427,9 +494,9 @@ pub fn BaseMapLayer(map: BaseMapVersion, viewport: &'static str, scale: f32, tx:
         }
     }
     rsx! {
-        img { src: "{t.preview_url()}", alt: "Map of the estate", class: "absolute inset-0 w-full h-full object-fill pointer-events-none", draggable: "false",
+        img { id: "{viewport}-image", src: "{t.preview_url()}", alt: "Map of the estate", class: "absolute inset-0 w-full h-full object-contain pointer-events-none", draggable: "false", onload: loaded,
             onmounted: move |_| {
-                if let Some(r) = util::rect_of(viewport) {
+                if let Some(r) = util::rect_of(surface) {
                     measured.set(r.2);
                 }
             },

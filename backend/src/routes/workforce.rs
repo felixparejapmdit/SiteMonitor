@@ -56,7 +56,11 @@ async fn visible_ids(state: &AppState, user: &CurrentUser, people: &[Person]) ->
         .filter(|v| zone_of(v, "work_item_id").and_then(|j| job_zone.get(&j).copied()).is_some_and(mine))
         .filter_map(|v| v["id"].as_str().map(str::to_string))
         .collect();
-    Ok(Some(people.iter().filter(|x| areas.contains(&text(&x.p, "area")) || groups.contains(&text(&x.p, "projectGroup"))).map(|x| x.id).collect()))
+    Ok(Some(people.iter().filter(|x| {
+        zone_of(&x.p, "workAreaId").is_some_and(mine)
+            || (x.p["deployableToJobsites"].as_bool() == Some(false) && zone_of(&x.p, "assignedZoneId").is_some_and(mine))
+            || areas.contains(&text(&x.p, "area")) || groups.contains(&text(&x.p, "projectGroup"))
+    }).map(|x| x.id).collect()))
 }
 
 async fn require_visible(state: &AppState, user: &CurrentUser, id: Uuid) -> AppResult<()> {
@@ -76,7 +80,7 @@ const PROFILE_FIELDS: &[&str] = &[
     "jOrder", "trades", "tradeGroup", "assignedUnit", "disableStaleAlerts",
     // Service 5's personnel modal also edits these (Personal, Residence and Trade tabs).
     "name", "aNumber", "phone", "trade", "department", "projectGroup", "projectRole", "tradeRole", "caEligible",
-    "spouseKasalSaIglesia", "spouseNagsasama",
+    "spouseKasalSaIglesia", "spouseNagsasama", "deployableToJobsites", "assignedZoneId", "workAreaId", "area",
 ];
 /// Clinic details inside attendance history entries (kept for the clinic only).
 const HEALTH_ENTRY_FIELDS: &[&str] = &["chiefComplaint", "diagnosis", "medicalLogId", "vitals"];
@@ -93,7 +97,7 @@ async fn one(state: &AppState, user: &CurrentUser, id: Uuid) -> AppResult<Worker
 /// Merges fields into a stored person (`profile || patch`) and saves it encrypted.
 /// Profile edits read the whole (encrypted) record and write it back, so two at
 /// once would lose one of them; they take turns.
-static PATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn patch(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
     let _turn = PATCH_LOCK.lock().await;
@@ -103,6 +107,11 @@ async fn patch(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
 /// `patch` for a caller that already holds `PATCH_LOCK`.
 async fn patch_locked(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
     let mut x = person(state, id).await?;
+    let mut patch = patch.clone();
+    if let Some(fields) = patch.as_object_mut() {
+        crate::services::workforce_zones::normalize_assignment(&state.db, fields, &x.p).await?;
+        validate_deployment(state, fields, &x.p).await?;
+    }
     if let (Some(p), Some(add)) = (x.p.as_object_mut(), patch.as_object()) {
         for (k, v) in add {
             p.insert(k.clone(), v.clone());
@@ -110,6 +119,45 @@ async fn patch_locked(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Pe
     }
     workforce::save_person(&state.db, id, &x.p).await?;
     Ok(x)
+}
+
+/// Canonical zone IDs are checked at the write boundary; the whole deployment
+/// remains in the encrypted personnel profile alongside the other personal data.
+async fn validate_deployment(state: &AppState, fields: &mut Map<String, Value>, current: &Value) -> AppResult<()> {
+    if !fields.contains_key("deployableToJobsites") && !fields.contains_key("assignedZoneId") {
+        return Ok(());
+    }
+    if fields.get("deployableToJobsites").is_some_and(|v| !v.is_boolean()) {
+        return Err(AppError::bad("Deployable to jobsites must be Yes or No."));
+    }
+    let deployable = fields.get("deployableToJobsites").and_then(Value::as_bool)
+        .or_else(|| current["deployableToJobsites"].as_bool())
+        .unwrap_or_else(|| text(current, "department") == "Job-site Construction");
+    if deployable {
+        fields.insert("assignedZoneId".into(), Value::Null);
+        return Ok(());
+    }
+    let value = fields.get("assignedZoneId").unwrap_or(&current["assignedZoneId"]);
+    if value.is_null() || value.as_str() == Some("") {
+        fields.insert("assignedZoneId".into(), Value::Null);
+        return Ok(());
+    }
+    let id = value.as_str().and_then(|v| Uuid::parse_str(v).ok())
+        .ok_or_else(|| AppError::bad("Choose an existing zone or sub-zone for this volunteer."))?;
+    let zones = crate::entities::spatial_area::Entity::find().all(&state.db).await?;
+    let mut cursor = Some(id);
+    let mut seen = HashSet::new();
+    let unchanged = current["assignedZoneId"].as_str().and_then(|v| Uuid::parse_str(v).ok()) == Some(id);
+    while let Some(zone_id) = cursor {
+        let zone = zones.iter().find(|a| a.id == zone_id)
+            .ok_or_else(|| AppError::bad("That zone no longer exists. Choose an existing zone or sub-zone."))?;
+        if !seen.insert(zone_id) || (zone.is_archived && !unchanged) {
+            return Err(AppError::bad("Choose an active zone or sub-zone for this volunteer."));
+        }
+        cursor = zone.parent_id;
+    }
+    fields.insert("assignedZoneId".into(), json!(id));
+    Ok(())
 }
 
 /// `GET /api/workers/{id}/photo` — the photo kept in the worker's record.
@@ -450,11 +498,29 @@ async fn check(state: &AppState, req: &SaveWorkerRequest, id: Option<Uuid>) -> A
             return Err(AppError::bad(format!("A# {a} already belongs to {}.", text(&other.p, "name"))));
         }
     }
-    Ok(json!({
+    let mut fields = json!({
         "aNumber": a, "name": name, "phone": req.phone.trim(), "trade": req.trade.trim(), "department": req.department.trim(),
         "area": req.area.trim(), "projectGroup": req.project_group.trim(), "groupRole": req.group_role.trim(),
         "dailyStatus": legacy(req.status), "status": legacy(req.status), "archived": req.archived, "isArchived": req.archived,
-    }))
+    });
+    if let Some(area_id) = req.work_area_id {
+        fields["workAreaId"] = json!(area_id);
+    }
+    if id.is_none() {
+        crate::services::workforce_zones::normalize_assignment(&state.db, fields.as_object_mut().unwrap(), &Value::Null).await?;
+    }
+    if let Some(deployable) = req.deployable_to_jobsites {
+        fields["deployableToJobsites"] = json!(deployable);
+        fields["assignedZoneId"] = json!(req.assigned_zone_id);
+        // Updates are checked while holding PATCH_LOCK, against the current record.
+        if id.is_none() {
+            validate_deployment(state, fields.as_object_mut().unwrap(), &Value::Null).await?;
+        }
+    } else if id.is_none() {
+        fields["deployableToJobsites"] = json!(req.department.trim() == "Job-site Construction");
+        fields["assignedZoneId"] = Value::Null;
+    }
+    Ok(fields)
 }
 
 /// `POST /api/workers`
@@ -652,7 +718,11 @@ async fn audit_clinic(state: &AppState, user: &CurrentUser, collection: &str, id
 /// `GET /api/workforce/records/{collection}`
 pub async fn records(State(state): State<AppState>, user: CurrentUser, Path(collection): Path<String>) -> AppResult<Json<Vec<Value>>> {
     check_collection(&user, &collection, false)?;
-    Ok(Json(workforce::list_records(&state.db, &collection).await?))
+    let mut records = workforce::list_records(&state.db, &collection).await?;
+    if collection == "project_groups_meta" {
+        for record in &mut records { crate::services::workforce_zones::group_areas(&state.db, record, false).await?; }
+    }
+    Ok(Json(records))
 }
 
 /// `PUT /api/workforce/records/{collection}/{id}` — last write wins.
@@ -661,9 +731,15 @@ pub async fn put_record(
     user: CurrentUser,
     Path((collection, id)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(data): Json<Value>,
+    Json(mut data): Json<Value>,
 ) -> AppResult<Json<Value>> {
     check_collection(&user, &collection, true)?;
+    if collection == "area_zones" {
+        crate::services::workforce_zones::validate_link(&state.db, &data).await?;
+    }
+    if collection == "project_groups_meta" {
+        crate::services::workforce_zones::group_areas(&state.db, &mut data, true).await?;
+    }
     let client = headers.get("x-client-id").and_then(|v| v.to_str().ok());
     let saved = workforce::put_record(&state.db, &collection, &id, data, client).await?;
     audit_clinic(&state, &user, &collection, &id, "saved").await?;
@@ -767,7 +843,7 @@ pub async fn start_day(State(state): State<AppState>, user: CurrentUser, headers
         let area = text(&x.p, "area");
         let tm = x.p.get("tomorrowAssignment").cloned().unwrap_or(Value::Null);
         let due = staged(&tm, &today);
-        let fields = match &due {
+        let mut fields = match &due {
             Some(st) => {
                 applied += 1;
                 let field = |k: &str, cur: &str| st.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| cur.to_string());
@@ -778,6 +854,10 @@ pub async fn start_day(State(state): State<AppState>, user: CurrentUser, headers
             }
             None => json!({ "isAssignedToday": false }),
         };
+        if let Some(zone) = due.as_ref().and_then(|st| st.get("workAreaId")) {
+            fields["workAreaId"] = zone.clone();
+        }
+        crate::services::workforce_zones::normalize_assignment(&state.db, fields.as_object_mut().unwrap(), &x.p).await?;
         if let Some(p) = x.p.as_object_mut() {
             // A staging dated after today stays put for its own day.
             if due.is_some() {
@@ -941,6 +1021,24 @@ pub async fn restore_snapshot(State(state): State<AppState>, user: CurrentUser, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deployment_validation_clears_assignment_on_yes_and_leaves_unrelated_patches_alone() {
+        let state = AppState {
+            db: Default::default(), hub: Default::default(), upload_dir: std::env::temp_dir(), throttle: Default::default(),
+        };
+        let current = json!({ "deployableToJobsites": false, "assignedZoneId": Uuid::new_v4(), "department": "Garden" });
+        let mut unrelated = json!({ "phone": "123" }).as_object().unwrap().clone();
+        validate_deployment(&state, &mut unrelated, &current).await.unwrap();
+        assert_eq!(unrelated, json!({ "phone": "123" }).as_object().unwrap().clone());
+        let mut yes = json!({ "deployableToJobsites": true }).as_object().unwrap().clone();
+        validate_deployment(&state, &mut yes, &current).await.unwrap();
+        assert!(yes["assignedZoneId"].is_null());
+        let mut invalid = json!({ "deployableToJobsites": "false" }).as_object().unwrap().clone();
+        assert!(validate_deployment(&state, &mut invalid, &current).await.is_err());
+        let mut invalid_id = json!({ "deployableToJobsites": false, "assignedZoneId": "unknown" }).as_object().unwrap().clone();
+        assert!(validate_deployment(&state, &mut invalid_id, &current).await.is_err());
+    }
 
     #[test]
     fn start_day_applies_due_or_undated_stagings_only() {
