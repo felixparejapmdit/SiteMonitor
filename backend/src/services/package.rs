@@ -42,11 +42,19 @@ const TABLES: &[&str] = &[
     "notifications",
     "domain_reviews",
     "domain_changes",
+    // Maintenance, parents before children.
+    "maint_monitor_assignments",
+    "maint_templates",
+    "maint_schedules",
+    "maint_occurrences",
+    "maint_serials",
+    "maint_forms",
+    "maint_form_events",
 ];
 
 /// Older package schemas that restore safely into this one: the newer columns
 /// are additive and nullable, and workspaces are reclassified after restoring.
-const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment"];
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces"];
 
 /// Columns that point at a login account.
 const USER_REFS: &[(&str, &str)] = &[("manpower_ledger_entries", "logged_by"), ("decision_alerts", "reported_by"), ("asset_transfer_logs", "moved_by"), ("site_photos", "uploaded_by")];

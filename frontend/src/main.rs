@@ -70,6 +70,10 @@ pub enum Route {
         Settings {},
         #[route("/archive")]
         Archive {},
+        #[route("/maintenance/monitors")]
+        MaintMonitors {},
+        #[route("/maintenance/forms")]
+        MaintForms {},
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
 }
@@ -366,6 +370,11 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             v.push(item(Route::Crew {}, "Crew", "hard-hat", here, Hue::Sky));
             if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
                 v.push(item(Route::Assignments {}, "Assignments", "check", here, Hue::Emerald));
+            }
+            // Maintenance's own pages, for people with a maintenance permission.
+            if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
+                v.push(item(Route::MaintMonitors {}, "Monitor assignments", "users", here, Hue::Teal));
+                v.push(item(Route::MaintForms {}, "Paper forms", "archive", here, Hue::Indigo));
             }
             const SHARED: &str = "Shared services";
             if app.can(Permission::ManageMap) {
@@ -1085,6 +1094,16 @@ fn Clinic() -> Element {
         return no_access("info", "the clinic ledger", "Clinic ledger (medical records)");
     }
     rsx! { views::clinic::ClinicView {} }
+}
+
+#[component]
+fn MaintMonitors() -> Element {
+    rsx! { views::maint::monitors::MonitorsPage {} }
+}
+
+#[component]
+fn MaintForms() -> Element {
+    rsx! { views::maint::forms::FormsPage {} }
 }
 
 #[component]

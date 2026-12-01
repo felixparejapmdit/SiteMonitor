@@ -54,9 +54,17 @@ pub enum Permission {
     // Workspaces: entry only; every record still needs its own permission.
     AccessConstruction,
     AccessMaintenance,
+    // Maintenance (internal; off for everyone until granted, never for the owner)
+    ViewMaintenance,
+    AssignMonitors,
+    ManageInspectionTemplates,
+    IssueForms,
 }
 
 use Permission::*;
+
+/// Internal maintenance permissions: denied by default, and never effective for the owner.
+pub const MAINTENANCE: [Permission; 4] = [ViewMaintenance, AssignMonitors, ManageInspectionTemplates, IssueForms];
 
 /// Permissions grouped the way the access matrix shows them.
 pub const GROUPS: &[(&str, &[Permission])] = &[
@@ -72,15 +80,21 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
     ("Estate map", &[ManageMap]),
     ("Administration", &[ManagePeople, ManageAccess, ManageSettings]),
     ("Workspaces", &[AccessConstruction, AccessMaintenance]),
+    ("Maintenance", &MAINTENANCE),
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 29] = [
+    pub const ALL: [Permission; 33] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
         ManageSignatories, PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
-        ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance,
+        ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance, ViewMaintenance, AssignMonitors,
+        ManageInspectionTemplates, IssueForms,
     ];
+
+    pub fn is_maintenance(self) -> bool {
+        MAINTENANCE.contains(&self)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -113,6 +127,10 @@ impl Permission {
             ManageSettings => "Change estate settings",
             AccessConstruction => "Construction workspace",
             AccessMaintenance => "Maintenance workspace",
+            ViewMaintenance => "See maintenance records",
+            AssignMonitors => "Assign zone monitors",
+            ManageInspectionTemplates => "Checklists & inspection schedules",
+            IssueForms => "Issue & reconcile paper forms",
         }
     }
 
@@ -147,6 +165,10 @@ impl Permission {
             ManageSettings => "Change job times, pick lists and automations, and load sample data or clear the estate.",
             AccessConstruction => "Open the Construction workspace and its projects, issues, schedule and history.",
             AccessMaintenance => "Open the Maintenance workspace and its routine and repair work, issues, schedule and history.",
+            ViewMaintenance => "See monitor assignments, inspection schedules and the paper form register (Site Monitors: their zones only).",
+            AssignMonitors => "Assign, end and review zone and sub-zone monitors (effective-dated; history is kept).",
+            ManageInspectionTemplates => "Create and publish checklist versions and set inspection schedules.",
+            IssueForms => "Generate inspections, issue and reprint numbered forms, and record returned, void and missing forms.",
         }
     }
 
@@ -202,6 +224,10 @@ impl AccessOverrides {
     pub fn effective(&self, role: UserRole) -> Vec<Permission> {
         let mut out: Vec<Permission> = role_defaults(role).iter().copied().filter(|p| !self.revoked.contains(p)).collect();
         out.extend(self.granted.iter().copied());
+        // Internal maintenance records never reach the owner, whatever is ticked.
+        if role == UserRole::VipClient {
+            out.retain(|p| !p.is_maintenance());
+        }
         out.sort();
         out.dedup();
         out
@@ -406,5 +432,16 @@ mod tests {
         assert_eq!(Domain::for_stream(WorkStream::ReactiveRepair), None, "reactive repairs go to admin review");
         assert_eq!(Domain::parse("maintenance"), Some(Domain::Maintenance));
         assert_eq!(Permission::ALL.len(), GROUPS.iter().map(|(_, g)| g.len()).sum::<usize>(), "every permission is in one matrix group");
+    }
+
+    #[test]
+    fn maintenance_permissions_start_off_and_never_reach_the_owner() {
+        use super::*;
+        for role in [UserRole::VipClient, UserRole::SiteMonitor, UserRole::OfficeAdmin] {
+            assert!(AccessOverrides::default().effective(role).iter().all(|p| !p.is_maintenance()), "{role:?} starts without maintenance grants");
+        }
+        let granted = AccessOverrides { granted: MAINTENANCE.to_vec(), revoked: vec![] };
+        assert!(granted.effective(UserRole::VipClient).iter().all(|p| !p.is_maintenance()), "even when ticked, the owner gets none");
+        assert!(granted.effective(UserRole::SiteMonitor).contains(&ViewMaintenance));
     }
 }

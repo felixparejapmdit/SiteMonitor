@@ -23,6 +23,8 @@ pub enum DataScope {
     Settings,
     /// Service 5 workforce: workers and their records.
     Workforce,
+    /// Internal maintenance records. Only ever sent to staff connections.
+    Maintenance,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

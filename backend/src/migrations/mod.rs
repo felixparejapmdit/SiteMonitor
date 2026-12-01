@@ -13,6 +13,7 @@ mod m20261119_000008_workforce;
 mod m20261120_000009_username;
 mod m20261126_000010_worker_deployment;
 mod m20261202_000011_workspaces;
+mod m20261203_000012_maintenance_foundation;
 
 pub struct Migrator;
 
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261120_000009_username::Migration),
             Box::new(m20261126_000010_worker_deployment::Migration),
             Box::new(m20261202_000011_workspaces::Migration),
+            Box::new(m20261203_000012_maintenance_foundation::Migration),
         ]
     }
 }

@@ -64,6 +64,11 @@ impl Hub {
         self.send_to(&[UserRole::OfficeAdmin], &event).await;
     }
 
+    /// Silent refresh for staff only: internal data the owner must never hear about.
+    pub async fn changed_staff(&self, scopes: &[DataScope]) {
+        self.send_to(&STAFF, &WsEvent::DataChanged { scopes: scopes.to_vec(), origin: None }).await;
+    }
+
     /// Silent background refresh for everyone.
     pub async fn changed(&self, scopes: &[DataScope]) {
         self.changed_from(scopes, None).await;

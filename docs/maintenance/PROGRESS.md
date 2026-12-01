@@ -3,8 +3,9 @@
 | Phase | Status | Gate |
 |---|---|---|
 | 0: Audit and baseline | **Approved** 2026-12-01 (D1 to D7 as recommended) | Done |
-| 1A: Workspace shell, classification, authorization | **Implemented, awaiting approval** (2026-12-01). See section 14. | Owner review |
-| 1B to 7 | Not started | — |
+| 1A: Workspace shell, classification, authorization | **Approved, committed** `d774029` (2026-12-01) | Done |
+| 1B: Maintenance foundation | **Implemented**, committed on `feature/workspaces`. See section 16. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
+| 2 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -254,6 +255,32 @@ The first baseline attempt reused a live non-demo server on port 8737 and was vo
 
 Packages made after 1A contain `domain_*` keys and won't restore into a pre-1A build (its schema check is strict).
 
-## 15. Next step
+## 15. Phase gates
 
-Waiting for owner approval of Phase 1A before Phase 1B (maintenance foundation).
+- Phase 1A was approved and committed (`d774029`).
+- The owner then pre-approved Phases 1B to 7: "i approved all phase, please proceed to phase 2 to phase 7 after the phase 1B".
+- Each phase is still verified, logged here and committed separately on `feature/workspaces`.
+- Nothing is pushed or deployed without explicit approval.
+
+## 16. Phase 1B: maintenance foundation (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261203_000012_maintenance_foundation`, additive. Tables: `maint_monitor_assignments`, `maint_templates` (unique slug+version), `maint_schedules`, `maint_occurrences` (unique `occurrence_key`), `maint_serials` (counters), `maint_forms` (unique serial; at most one live form per occurrence via a partial unique index), `maint_form_events` (append-only). Included in packages and in Clear data; packages from `000011` still restore. |
+| Permissions | `ViewMaintenance`, `AssignMonitors`, `ManageInspectionTemplates`, `IssueForms` in a new **Maintenance** group. **Denied by default for every role.** Never effective for VIP (filtered in `AccessOverrides::effective`, and again by `need()`). 33 permissions in total. |
+| Locations | The existing nested map areas (estate → zone → sub-zone → room) are reused; no new location registry. Archived zones stay readable and take no new assignments, schedules or forms. |
+| Monitors | Effective-dated primary (zone or sub-zone, by level) and backup assignments. No overlapping primaries of the same role and zone (serialized with a table lock; 409 on conflict). Ending needs a date and a reason; history is never rewritten. Coverage for any day flags gaps and overlaps. Monitoring is a separate record from work-area and crew assignment. |
+| Checklists | Versioned SM-F01. The proposed checklist is seeded as a **draft awaiting approval**. Published versions never change; a new version is a draft; publishing retires the previous one; one draft at a time. |
+| Schedules | Daily or weekly per zone, with a due time and a fixed inspector or the zone monitor on the day. Changes apply going forward: ending a schedule marks later unissued inspections Excepted (kept). |
+| Occurrences | Generated for up to a month at a time, exactly once per schedule and day, pinned to the checklist version in force. The inspector is resolved from the schedule, then the area's or parent zone's primary monitor, then a backup; unassigned ones are reported. "Not applicable" needs a reason. |
+| Paper forms | `SM-F01-YYYY-NNNNNN` serials from an only-increasing counter, never reused. Issue (one live form per inspection), print, reprint (reason, count logged), return (who received it; lateness kept), void (reason; the inspection can be reissued with a new serial), missing (reason; can still be returned later). Every step is in `maint_form_events`. |
+| UI (Maintenance workspace only, for people with a maintenance permission) | **Monitor assignments** (coverage by day with Gap and Overlap flags, history, assign and end). **Paper forms** (Inspections: plan, select, issue and print; Register; Checklists; Schedules). A4 grayscale SM-F01 print with Filipino-first labels, the serial on every page, and the "blank is not OK" rule printed on the form. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **57 passed** (41 backend, 16 shared, incl. the overlap, due-date, serial, VIP-block and deny-by-default tests) |
+| `node scripts/build.mjs` | OK |
+| `24-workspaces` + `25-maintenance-foundation` | **14/14 passed** |
+| Full regression | Run in the background after the commit; result recorded in section 17 |

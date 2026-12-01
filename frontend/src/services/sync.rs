@@ -102,6 +102,9 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
             detail_epoch += 1;
         }
+        DataScope::Maintenance => {
+            *crate::views::maint::EPOCH.write() += 1;
+        }
         DataScope::Workforce => {
             *crate::views::personnel::REFRESH.write() += 1;
             *crate::views::workforce_ops::RECORDS.write() += 1;

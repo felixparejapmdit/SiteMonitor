@@ -22,6 +22,7 @@ pub mod workforce_extra;
 pub mod project_editor;
 pub mod settings;
 pub mod workspaces;
+pub mod maint;
 pub mod staff;
 pub mod sync_review;
 pub mod vip;

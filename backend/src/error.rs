@@ -17,6 +17,9 @@ pub enum AppError {
     Unauthorized(String),
     #[error("{0}")]
     TooMany(String),
+    /// A stale edit or a duplicate: reload, or open the existing record.
+    #[error("{0}")]
+    Conflict(String),
     #[error("database error: {0}")]
     Db(#[from] sea_orm::DbErr),
     #[error("{0}")]
@@ -45,6 +48,7 @@ impl IntoResponse for AppError {
             AppError::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone()),
             AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m.clone()),
             AppError::TooMany(m) => (StatusCode::TOO_MANY_REQUESTS, m.clone()),
+            AppError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
             AppError::Db(e) => {
                 tracing::error!(error = %e, "database error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong saving or loading data. Please try again.".into())
