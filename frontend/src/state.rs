@@ -71,6 +71,8 @@ pub struct AppState {
     pub active_parent_area: Signal<Option<Uuid>>,
     pub map_layer: Signal<MapLayer>,
     pub equipment_zone: Signal<Option<Uuid>>,
+    /// The workspace chosen on this device; see `current_workspace`.
+    pub workspace: Signal<Option<Domain>>,
 }
 
 impl AppState {
@@ -99,7 +101,32 @@ impl AppState {
             active_parent_area: Signal::new(None),
             map_layer: Signal::new(MapLayer::FrontOfHouse),
             equipment_zone: Signal::new(None),
+            workspace: Signal::new(None),
         }
+    }
+
+    /// Construction / Maintenance workspaces are switched on (Access → Modules) and this
+    /// staff member can enter at least one. The owner keeps the Showcase.
+    pub fn workspaces_on(&self) -> bool {
+        self.settings.read().workspaces_enabled
+            && !self.is_vip()
+            && self.current_user.read().as_ref().is_some_and(|u| !u.workspaces().is_empty())
+    }
+
+    /// The open workspace: the one chosen here while still allowed, else the
+    /// remembered or first allowed one. `None` while workspaces are off.
+    pub fn current_workspace(&self) -> Option<Domain> {
+        if !self.workspaces_on() {
+            return None;
+        }
+        let user = self.current_user.read();
+        let u = user.as_ref()?;
+        (*self.workspace.read()).filter(|d| u.can(d.permission())).or(u.home_workspace())
+    }
+
+    /// `?domain=…` for list requests in the open workspace (empty while off).
+    pub fn view_query(&self) -> String {
+        self.current_workspace().map(|d| format!("?domain={}", d.as_str())).unwrap_or_default()
     }
 
     pub fn role(&self) -> Option<UserRole> {

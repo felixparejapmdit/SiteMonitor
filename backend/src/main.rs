@@ -105,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         "reset-sample" => {
             Migrator::fresh(&db).await?;
             seed::seed(&db).await?;
+            services::domains::reconcile(&db).await?;
             tracing::info!("database reset with the sample estate");
             return Ok(());
         }
@@ -154,6 +155,8 @@ async fn main() -> anyhow::Result<()> {
     if seed::seed_if_empty(&db, admin_password).await? {
         tracing::info!("seeded a fresh estate");
     }
+    // Construction / Maintenance: classify by rule, queue the rest for an admin.
+    services::domains::reconcile(&db).await?;
     // Modules switched off in settings (e.g. the clinic) take their permissions with them.
     convert::CLINIC_ON.store(services::load_settings(&db).await?.clinic_enabled, std::sync::atomic::Ordering::Relaxed);
     auth::ensure_passwords(&db).await?;

@@ -43,6 +43,7 @@ pub async fn schedule_quiet_day(state: &AppState, req: QuietDayRequest) -> AppRe
         start_time: Set(req.start_time),
         end_time: Set(req.end_time),
         is_flagged_conflict: Set(false),
+        domain: Set(None),
     }
     .insert(&txn)
     .await?;
@@ -270,6 +271,7 @@ mod tests {
             start_time: start,
             end_time: start + Duration::hours(hours),
             is_flagged_conflict: false,
+            domain: None,
         }
     }
 

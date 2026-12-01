@@ -1,6 +1,7 @@
 //! Business logic and automation engines.
 
 pub mod agenda;
+pub mod domains;
 pub mod media;
 pub mod progress;
 pub mod package;
@@ -71,6 +72,10 @@ pub async fn create_notice<C: ConnectionTrait>(db: &C, notice: NewNotice) -> App
             return Ok(None);
         }
     }
+    let domain = match notice.work_item_id {
+        Some(w) => WorkItems::find_by_id(w).one(db).await?.and_then(|m| m.domain),
+        None => None,
+    };
     let row = notification::ActiveModel {
         id: Set(Uuid::new_v4()),
         audience: Set(enc(&notice.audience)),
@@ -83,6 +88,7 @@ pub async fn create_notice<C: ConnectionTrait>(db: &C, notice: NewNotice) -> App
         created_at: Set(Utc::now()),
         dismissed: Set(false),
         dedupe_key: Set(notice.dedupe_key),
+        domain: Set(domain),
     }
     .insert(db)
     .await?;

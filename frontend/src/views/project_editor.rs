@@ -156,6 +156,7 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
         let (Some(area_id), Some(target)) = (area(), deadline) else { return };
         busy.set(true);
         let req = SaveWorkItemRequest {
+            domain: app.current_workspace(),
             area_id,
             stream: stream(),
             title: title(),

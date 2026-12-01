@@ -17,6 +17,7 @@ pub struct Model {
     pub must_change_password: bool,
     pub permission_overrides: Json,
     pub last_sign_in_at: Option<DateTimeUtc>,
+    pub last_workspace: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -56,12 +56,22 @@ impl CurrentUser {
         }
     }
 
-    /// `require_zone` for the zone a project is in.
+    /// Records of a workspace this person can't enter look exactly like missing ones.
+    pub fn require_domain(&self, domain: Option<shared::Domain>) -> Result<(), AppError> {
+        if self.0.sees_domain(domain) {
+            Ok(())
+        } else {
+            Err(AppError::not_found("record"))
+        }
+    }
+
+    /// The project's workspace for everyone, then `require_zone` for Site Monitors.
     pub async fn require_job(&self, db: &impl ConnectionTrait, work_item: Uuid) -> Result<(), AppError> {
+        let job = work_item::Entity::find_by_id(work_item).one(db).await?.ok_or_else(|| AppError::not_found("project"))?;
+        self.require_domain(job.domain.as_deref().and_then(shared::Domain::parse))?;
         if self.0.role != UserRole::SiteMonitor {
             return Ok(());
         }
-        let job = work_item::Entity::find_by_id(work_item).one(db).await?.ok_or_else(|| AppError::not_found("project"))?;
         self.require_zone(db, job.area_id).await
     }
 }

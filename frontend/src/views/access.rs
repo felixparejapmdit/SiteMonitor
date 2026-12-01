@@ -482,6 +482,7 @@ fn ModulesCard() -> Element {
                     if on { "Switch off" } else { "Switch on" }
                 }
             }
+            crate::views::workspaces::WorkspacesModule {}
         }
     }
 }

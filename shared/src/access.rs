@@ -51,6 +51,9 @@ pub enum Permission {
     ManagePeople,
     ManageAccess,
     ManageSettings,
+    // Workspaces: entry only; every record still needs its own permission.
+    AccessConstruction,
+    AccessMaintenance,
 }
 
 use Permission::*;
@@ -68,14 +71,15 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
     ("Schedule", &[ManageSchedule, BookQuietDays]),
     ("Estate map", &[ManageMap]),
     ("Administration", &[ManagePeople, ManageAccess, ManageSettings]),
+    ("Workspaces", &[AccessConstruction, AccessMaintenance]),
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 27] = [
+    pub const ALL: [Permission; 29] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
         ManageSignatories, PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
-        ManageMap, ManagePeople, ManageAccess, ManageSettings,
+        ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance,
     ];
 
     pub fn label(self) -> &'static str {
@@ -107,6 +111,8 @@ impl Permission {
             ManagePeople => "Add people & reset passwords",
             ManageAccess => "Change access (this matrix)",
             ManageSettings => "Change estate settings",
+            AccessConstruction => "Construction workspace",
+            AccessMaintenance => "Maintenance workspace",
         }
     }
 
@@ -139,6 +145,8 @@ impl Permission {
             ManagePeople => "Add, edit and deactivate accounts, and reset passwords.",
             ManageAccess => "Grant or remove any permission for anyone.",
             ManageSettings => "Change job times, pick lists and automations, and load sample data or clear the estate.",
+            AccessConstruction => "Open the Construction workspace and its projects, issues, schedule and history.",
+            AccessMaintenance => "Open the Maintenance workspace and its routine and repair work, issues, schedule and history.",
         }
     }
 
@@ -152,12 +160,17 @@ impl Permission {
 /// What every person in a role can do unless the matrix says otherwise.
 pub fn role_defaults(role: UserRole) -> &'static [Permission] {
     match role {
-        UserRole::VipClient => &[SignOffProjects, CommentOnPhotos, AnswerDecisions, BookQuietDays],
-        UserRole::SiteMonitor => &[UpdateProgress, UploadPhotos, ManagePhotoNotes, ManageCrew, OperateEquipment, RaiseIssues, ManageSchedule],
+        // Everyone keeps reaching every existing project: the owner's Showcase
+        // shows both kinds of work, and staff could already reach routine jobs.
+        UserRole::VipClient => &[SignOffProjects, CommentOnPhotos, AnswerDecisions, BookQuietDays, AccessConstruction, AccessMaintenance],
+        UserRole::SiteMonitor => &[
+            UpdateProgress, UploadPhotos, ManagePhotoNotes, ManageCrew, OperateEquipment, RaiseIssues, ManageSchedule, AccessConstruction, AccessMaintenance,
+        ],
         UserRole::OfficeAdmin => &[
             ManageProjects, UpdateProgress, UploadPhotos, ManagePhotoNotes, ManageCrew, OperateEquipment, ManageEquipment,
             ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories,
             PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, ManageSchedule, ManageMap, ManagePeople, ManageAccess, ManageSettings,
+            AccessConstruction, AccessMaintenance,
         ],
     }
 }
@@ -322,6 +335,7 @@ mod tests {
                 access,
                 must_change_password: false,
                 last_sign_in_at: None,
+                last_workspace: None,
             }
         };
         let (ana, jun, office, owner) =
@@ -361,5 +375,36 @@ mod tests {
         assert!(password_problem("aaaaaaaaaaaa", "").is_some());
         assert!(password_problem("ana@estate.ph", "ana@estate.ph").is_some());
         assert!(password_problem("correct horse battery", "ana@estate.ph").is_none());
+    }
+
+    #[test]
+    fn workspaces_follow_entry_permissions_and_keep_shared_records_visible() {
+        use super::*;
+        use crate::models::{Domain, WorkStream};
+        let mut u: User = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(1), "name": "Ana", "role": "SiteMonitor", "phone": "", "username": "ana", "assigned_area_ids": []
+        }))
+        .unwrap();
+        u.permissions = AccessOverrides::default().effective(UserRole::SiteMonitor);
+        assert_eq!(u.workspaces(), vec![Domain::Construction, Domain::Maintenance], "existing staff keep both");
+        assert!(u.sees_domain(None) && u.sees_domain(Some(Domain::Maintenance)));
+        u.last_workspace = Some(Domain::Maintenance);
+        assert_eq!(u.home_workspace(), Some(Domain::Maintenance));
+        // Revoking Maintenance hides its records, falls back to Construction, and keeps shared ones.
+        u.access = AccessOverrides { granted: vec![], revoked: vec![AccessMaintenance] };
+        u.permissions = u.access.effective(UserRole::SiteMonitor);
+        assert!(!u.sees_domain(Some(Domain::Maintenance)));
+        assert!(u.sees_domain(Some(Domain::Construction)) && u.sees_domain(None));
+        assert_eq!(u.home_workspace(), Some(Domain::Construction), "a remembered workspace never outlives the permission");
+        // No workspace at all: nothing domain-owned, not even shared records.
+        u.access.revoked.push(AccessConstruction);
+        u.permissions = u.access.effective(UserRole::SiteMonitor);
+        assert!(!u.sees_domain(None) && u.home_workspace().is_none());
+        // Classification rules.
+        assert_eq!(Domain::for_stream(WorkStream::CapitalProject), Some(Domain::Construction));
+        assert_eq!(Domain::for_stream(WorkStream::RoutineMaintenance), Some(Domain::Maintenance));
+        assert_eq!(Domain::for_stream(WorkStream::ReactiveRepair), None, "reactive repairs go to admin review");
+        assert_eq!(Domain::parse("maintenance"), Some(Domain::Maintenance));
+        assert_eq!(Permission::ALL.len(), GROUPS.iter().map(|(_, g)| g.len()).sum::<usize>(), "every permission is in one matrix group");
     }
 }

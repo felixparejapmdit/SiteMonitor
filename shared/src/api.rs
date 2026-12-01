@@ -598,6 +598,9 @@ pub struct PhaseInput {
 /// `POST /api/work-items` and `PUT /api/work-items/{id}` (Office Admin).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SaveWorkItemRequest {
+    /// The workspace it is created in; decides reactive repairs (other streams are fixed).
+    #[serde(default)]
+    pub domain: Option<Domain>,
     pub area_id: Uuid,
     pub stream: WorkStream,
     pub title: String,
@@ -625,4 +628,43 @@ pub struct SaveAssetRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeleteWorkersRequest {
     pub ids: Vec<Uuid>,
+}
+
+/// A record waiting for (or given) a workspace by an admin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DomainReview {
+    pub table_name: String,
+    pub record_id: Uuid,
+    pub title: String,
+    pub reason: String,
+    /// Pending or Decided.
+    pub status: String,
+    #[serde(default)]
+    pub decided_domain: Option<Domain>,
+    #[serde(default)]
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// `POST /api/workspaces/classify`: give a record its workspace (audited).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClassifyRequest {
+    /// `work_items` or `estate_agenda_items`.
+    pub table_name: String,
+    pub record_id: Uuid,
+    pub domain: Domain,
+    pub reason: String,
+}
+
+/// `?domain=` on list endpoints: one workspace's records plus shared and
+/// not-yet-classified ones. Without it every permitted record is returned.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DomainView {
+    #[serde(default)]
+    pub domain: Option<Domain>,
+}
+
+/// `PUT /api/auth/workspace`: remember the workspace this person is using.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceRequest {
+    pub domain: Domain,
 }

@@ -46,11 +46,35 @@ pub struct User {
     pub must_change_password: bool,
     #[serde(default)]
     pub last_sign_in_at: Option<DateTime<Utc>>,
+    /// The workspace this person last used (only honoured while still authorized).
+    #[serde(default)]
+    pub last_workspace: Option<Domain>,
 }
 
 impl User {
     pub fn can(&self, p: crate::access::Permission) -> bool {
         self.permissions.contains(&p)
+    }
+
+    /// Workspaces this person may enter, Construction first.
+    pub fn workspaces(&self) -> Vec<Domain> {
+        Domain::ALL.into_iter().filter(|d| self.can(d.permission())).collect()
+    }
+
+    /// Whether a record of this domain is visible to this person. Shared and
+    /// not-yet-classified records stay visible to anyone with a workspace, so
+    /// classification never hides work people can reach today.
+    pub fn sees_domain(&self, domain: Option<Domain>) -> bool {
+        match domain {
+            Some(d) => self.can(d.permission()),
+            None => !self.workspaces().is_empty(),
+        }
+    }
+
+    /// The workspace to open: the remembered one if still allowed, else the first allowed.
+    pub fn home_workspace(&self) -> Option<Domain> {
+        let allowed = self.workspaces();
+        self.last_workspace.filter(|d| allowed.contains(d)).or(allowed.first().copied())
     }
 }
 
@@ -193,6 +217,70 @@ pub enum WorkStream {
     ReactiveRepair,
 }
 
+/// The two operational workspaces. Shared records (zones, people, equipment,
+/// Quiet Days, system notices) carry no domain; unclassified legacy records
+/// also carry none until an admin reviews them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Domain {
+    Construction,
+    Maintenance,
+}
+
+impl Domain {
+    pub const ALL: [Domain; 2] = [Domain::Construction, Domain::Maintenance];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Domain::Construction => "Construction",
+            Domain::Maintenance => "Maintenance",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.label()
+    }
+
+    pub fn parse(s: &str) -> Option<Domain> {
+        Domain::ALL.into_iter().find(|d| d.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// The workspace-entry permission for this domain.
+    pub fn permission(self) -> crate::access::Permission {
+        match self {
+            Domain::Construction => crate::access::Permission::AccessConstruction,
+            Domain::Maintenance => crate::access::Permission::AccessMaintenance,
+        }
+    }
+
+    /// The unambiguous classification of a work stream. Reactive repairs can
+    /// be construction defects or maintenance, so they need a decision.
+    pub fn for_stream(stream: WorkStream) -> Option<Domain> {
+        match stream {
+            WorkStream::CapitalProject => Some(Domain::Construction),
+            WorkStream::RoutineMaintenance => Some(Domain::Maintenance),
+            WorkStream::ReactiveRepair => None,
+        }
+    }
+
+    /// Agenda items with no project: maintenance event types are Maintenance,
+    /// owner occasions are shared, a deadline without a project needs review.
+    pub fn for_event_type(t: AgendaEventType) -> Option<Domain> {
+        match t {
+            AgendaEventType::RoutineMaintenance | AgendaEventType::IntrusiveMaintenance => Some(Domain::Maintenance),
+            AgendaEventType::TargetDeadline | AgendaEventType::VipSpecialOccasion => None,
+        }
+    }
+
+    /// Whether a record belongs in a workspace view: its own domain, or shared /
+    /// not-yet-classified records, which appear in every workspace.
+    pub fn in_view(view: Option<Domain>, record: Option<Domain>) -> bool {
+        match (view, record) {
+            (Some(v), Some(r)) => v == r,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum WorkStatus {
     Planning,
@@ -232,6 +320,9 @@ pub struct WorkItem {
     pub active_worker_count: u32,
     pub before_photo_url: Option<String>,
     pub after_photo_url: Option<String>,
+    /// Construction or Maintenance; `None` while awaiting admin review.
+    #[serde(default)]
+    pub domain: Option<Domain>,
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +583,9 @@ pub struct EstateAgendaItem {
     pub start_time: DateTime<Utc>,
     pub end_time: DateTime<Utc>,
     pub is_flagged_conflict: bool,
+    /// From its project or event type; `None` for shared items (Quiet Days, occasions).
+    #[serde(default)]
+    pub domain: Option<Domain>,
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +641,9 @@ pub struct Notification {
     pub visible_from: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub dismissed: bool,
+    /// From its project; `None` for system notices shown in every workspace.
+    #[serde(default)]
+    pub domain: Option<Domain>,
 }
 
 /// Books a piece of mobile machinery to an agenda slot so the Master
@@ -583,6 +680,10 @@ pub struct EstateSettings {
     /// the records stay and come back when it is switched on.
     #[serde(default)]
     pub clinic_enabled: bool,
+    /// Construction and Maintenance workspaces (Access → Modules). Off by
+    /// default: while off every page shows all work as before.
+    #[serde(default)]
+    pub workspaces_enabled: bool,
 }
 
 impl Default for EstateSettings {
@@ -606,6 +707,7 @@ impl Default for EstateSettings {
             category_labels: Default::default(),
             event_type_labels: Default::default(),
             clinic_enabled: false,
+            workspaces_enabled: false,
         }
     }
 }

@@ -2,8 +2,8 @@
 
 | Phase | Status | Gate |
 |---|---|---|
-| 0: Audit and baseline | **Done, awaiting approval** (2026-12-01) | Owner review of this file |
-| 1A: Workspace shell, classification, authorization | Not started | — |
+| 0: Audit and baseline | **Approved** 2026-12-01 (D1 to D7 as recommended) | Done |
+| 1A: Workspace shell, classification, authorization | **Implemented, awaiting approval** (2026-12-01). See section 14. | Owner review |
 | 1B to 7 | Not started | — |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
@@ -198,6 +198,62 @@ The first baseline attempt reused a live non-demo server on port 8737 and was vo
 | D6 | Database to use afterwards | Restore the empty 2026-12-01 state, the 2026-11-28 data (174 people), or keep the sample estate for development |
 | D7 | Estate timezone | Server local time today; confirm Asia/Manila |
 
-## 13. Next step
+## 13. Phase 0 decisions as applied
 
-Phase 1A starts only after approval of D1 to D7.
+- **D1:** the superseded v2 code is saved in `~/tools/sitemonitor-superseded-v2-20261201/` and the tree is restored. Afterwards the tree built again, at exactly the owner's 25 files.
+- **D2:** Office Admin, Site Monitor and VIP default to both workspaces (no regression). New maintenance capabilities will be deny-by-default (from 1B).
+- **D3:** reactive repairs go to the admin review queue.
+- **D4:** issue registry extension is deferred to Phase 2 (no schema change in 1A).
+- **D5:** checkpoint commit `2246bf9` on branch `checkpoint/pre-workspaces`; `main` untouched. Phase 1A work is on `feature/workspaces`, uncommitted.
+- **D6:** the sample estate is kept for development; data restore is to be confirmed by the owner at the gate.
+- **D7:** estate time = server local time (Asia/Manila).
+- **Owner rule added:** existing Construction report formats are not modified. Verified: no print, report, digest or scheduler file is in the 1A diff.
+
+## 14. Phase 1A: implementation record (2026-12-01)
+
+### What was built
+
+| Area | Change |
+|---|---|
+| Schema | `m20261202_000011_workspaces`, additive only. Nullable `domain` on `work_items`, `estate_agenda_items` and `notifications`; `users.last_workspace`; tables `domain_reviews` (review queue) and `domain_changes` (append-only audit); 4 indexes. |
+| Classification | `services/domains.rs` `reconcile()` is idempotent and runs at start-up, after sample load, reset-sample, package restore, and project or schedule-item creation. Rules: `CapitalProject` → Construction; `RoutineMaintenance` → Maintenance; `ReactiveRepair` → review queue; schedule items and notices follow their project; unlinked maintenance event types → Maintenance; unlinked deadlines → review; owner occasions and Quiet Days are shared. |
+| Classification by an admin | `POST /api/workspaces/classify` (ManageSettings, reason required): logged in `domain_changes`; children follow. Linked schedule items must be classified through their project. |
+| Permissions | `AccessConstruction` and `AccessMaintenance` in a new "Workspaces" matrix group (29 permissions). Defaults: all three roles get both. |
+| Server enforcement | `User::sees_domain` / `CurrentUser::require_domain`. `require_job` now checks the project's workspace for every role (404 when not allowed). Lists filtered: `/work-items`, `/decisions`, `/agenda`, `/estate/map` (zone status), `/activity`, `/photos/updates`, `/callouts/open`, `/notifications`. Detail and mutations checked: work items (detail, update, cancel, delete, sign-off, phases, tasks, delays), issues (update, review, publish, respond, delete), photos and call-outs, agenda (create linked, update, delete, reschedule). |
+| View filter | `?domain=Construction|Maintenance` returns that workspace plus shared and unreviewed records; always intersected with permissions. |
+| Workspace memory | `PUT /api/auth/workspace` (only an allowed workspace; switching grants nothing) → `users.last_workspace`. |
+| UI | Access → Modules → **Construction and Maintenance workspaces** switch (off by default, like Clinic). While on: the switcher under the brand (desktop sidebar and phone drawer, a radio group), a workspace chip on the phone top bar, the workspace in the browser tab title, and a sidebar with the open workspace's pages (Overview/Today, Issues, Schedule, History, Crew) followed by **Shared services** (Map Studio, Equipment, Personnel, Workforce records, Operations, Clinic). Lists reload for the workspace. A deep link to a project opens its workspace. Settings → **Workspaces** holds the review queue (reason per decision). Ctrl+K follows the sidebar. |
+| Owner | VIP keeps the Showcase unchanged: no switcher, both kinds of work as before. |
+| Backup | `domain_reviews` and `domain_changes` are in packages and in Clear data. Packages from schema `000009`/`000010` now restore and are reclassified. |
+
+**Not in 1A (by design or deferred):**
+- No new maintenance features are exposed.
+- The notification centre doesn't yet show a domain badge (notices are filtered by permission; shared notices show everywhere). Planned with Phase 6 alerts.
+- Changing a project's stream later does not change its domain; domain changes go through the audited classify endpoint.
+
+### Verification (actual results)
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **53 passed** (41 backend, 12 shared incl. the new workspace rules test) |
+| `node scripts/build.mjs` (WASM + release backend) | OK |
+| `e2e/tests/24-workspaces.spec.ts` | **7/7 passed**: classification when off; per-workspace lists plus unreviewed in both; switcher, title, sidebar, remembered across reload; deep link switches workspace; admin classify with required reason, 403 for non-admin, decision kept; revoked Maintenance gives 404 on detail and mutations, hidden from lists and the map, 403 on switching, label-only UI; VIP unchanged |
+| Migration rehearsal on a scratch copy of the 2026-11-28 data (174 workers, no estate records) | Migrated to `000011`; 174 workers intact; `audit-data`: 13,686 records, 0 plain |
+| Rollback rehearsal | The pre-1A binary **refuses to start** on a migrated DB ("migration … is missing"), so a binary-only rollback is not possible. The `down()` SQL plus deleting the `seaql_migrations` row let the pre-1A binary start with 174 workers intact. The scratch DB was then dropped. |
+| Old package (`000010`, made by the pre-1A binary from the sample estate) into 1A | Restored (HTTP 200); 5 Construction, 4 Maintenance, 2 queued |
+| New package round trip | Restored; the classified record and its `domain_changes` reason are kept |
+| Full regression, run 1 (`npx playwright test`, all 24 specs) | **172 passed / 0 failed** (165 baseline runs plus 7 new), 32.7 min, Chromium plus WebKit `@safari`. Workspaces off for every spec except 24, so 1–23 confirm that nothing changes while the module is off. |
+| Browser check (Playwright MCP, desktop 1440×860, Maintenance) | **Found a defect:** right after sign-in, the overview showed a Construction owner note and an unscoped crew count. Cause: the first list load ran before the settings arrived (unscoped) and was never reloaded; `/photos/updates` and `/callouts/open` had no view filter. **Fixed:** one `use_workspace_reload` effect reloads the scoped lists whenever the open workspace changes (including when the settings first arrive), and both endpoints take `?domain=`. Re-checked: 5 crew across 5 jobs, 0 Construction notes. "Parking Conversion" still appears only as the shared zone's own name, which is correct. Spec 24 gained this check (7/7). |
+| Full regression, run 2 (after the fix) | **172 passed / 0 failed**, 37.3 min. Unit tests re-run on the final code: **53 passed**. |
+
+### Rollback procedure (Phase 1A)
+
+1. Stop the app.
+2. Run the migration's `down()` statements, then `DELETE FROM seaql_migrations WHERE version = 'm20261202_000011_workspaces'`. Alternatively, restore the pre-upgrade `pg_dump`.
+3. Start the previous build.
+
+Packages made after 1A contain `domain_*` keys and won't restore into a pre-1A build (its schema check is strict).
+
+## 15. Next step
+
+Waiting for owner approval of Phase 1A before Phase 1B (maintenance foundation).

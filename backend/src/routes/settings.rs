@@ -83,6 +83,7 @@ pub async fn update(State(state): State<AppState>, me: CurrentUser, Json(req): J
 pub async fn load_sample(State(state): State<AppState>, me: CurrentUser) -> AppResult<StatusCode> {
     me.require(Permission::ManageSettings)?;
     crate::seed::load_sample(&state.db, me.0.id).await?;
+    crate::services::domains::reconcile(&state.db).await?;
     // The workforce sample comes with it, linked to the sample zones and jobs.
     crate::services::workforce_sample::load(&state.db).await?;
     after_reset(&state).await;

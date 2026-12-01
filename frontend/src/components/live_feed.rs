@@ -20,7 +20,8 @@ pub fn use_activity() -> Resource<Vec<ActivityItem>> {
     let app = use_app();
     use_resource(move || async move {
         let _ = (app.work_items.read().clone(), app.photo_updates.read().len(), app.decisions.read().as_ref().map(|d| d.len()));
-        api::get::<Vec<ActivityItem>>("/activity").await.unwrap_or_default()
+        let view = app.view_query();
+        api::get::<Vec<ActivityItem>>(&format!("/activity{view}")).await.unwrap_or_default()
     })
 }
 

@@ -67,7 +67,7 @@ pub async fn seed_if_empty(db: &DatabaseConnection, admin_password: Option<&str>
 /// access log are not listed, so they always survive a clear.
 const ESTATE_TABLES: &str = "equipment_reservations, asset_transfer_logs, photo_call_outs, site_photos, decision_alerts, \
      executive_handover_reports, estate_agenda_items, notifications, manpower_ledger_entries, timeline_event_records, \
-     project_phases, work_items, assets, spatial_areas, base_map_versions";
+     project_phases, work_items, assets, spatial_areas, base_map_versions, domain_reviews, domain_changes";
 
 /// The workforce merged from Service 5: people, every list (duty, attendance,
 /// overtime, visitations, signatories, clinic, pick lists) and its snapshots.
@@ -228,6 +228,7 @@ impl Ctx<'_> {
             active_worker_count: Set(crew),
             before_photo_url: Set(before.map(Into::into)),
             after_photo_url: Set(None),
+            domain: Set(None),
         }
         .insert(self.txn)
         .await?;
@@ -349,6 +350,7 @@ impl Ctx<'_> {
             start_time: Set(start),
             end_time: Set(end),
             is_flagged_conflict: Set(false),
+            domain: Set(None),
         }
         .insert(self.txn)
         .await?;
@@ -404,6 +406,7 @@ async fn accounts(txn: &DatabaseTransaction, admin_password: Option<&str>) -> an
             must_change_password: Set(admin_password.is_some() && enabled),
             permission_overrides: Set(serde_json::json!({})),
             last_sign_in_at: Set(None),
+            last_workspace: Set(None),
         };
         people.push(person.insert(txn).await?);
     }

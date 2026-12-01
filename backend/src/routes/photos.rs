@@ -23,6 +23,7 @@ pub async fn upload(
 ) -> AppResult<Json<SitePhoto>> {
     user.require(Permission::UploadPhotos)?;
     let item = WorkItems::find_by_id(req.work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    user.require_domain(item.domain.as_deref().and_then(Domain::parse))?;
     user.require_zone(&state.db, item.area_id).await?;
     let url = media::save_data_url(&state.upload_dir, "photos", &req.image_data_url).await?;
     let txn = state.db.begin().await?;
@@ -53,6 +54,7 @@ pub async fn upload(
 pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<axum::http::StatusCode> {
     use sea_orm::ModelTrait;
     let row = SitePhotos::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     if !user.0.can(Permission::ManageProjects) {
         user.require(Permission::UploadPhotos)?;
         if row.uploaded_by != user.0.id {
@@ -82,10 +84,19 @@ pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): 
 }
 
 /// `GET /api/photos/updates` — photos the owner hasn't acknowledged yet.
-pub async fn unacknowledged(State(state): State<AppState>) -> AppResult<Json<Vec<PhotoUpdate>>> {
+pub async fn unacknowledged(State(state): State<AppState>, user: CurrentUser, axum::extract::Query(view): axum::extract::Query<DomainView>) -> AppResult<Json<Vec<PhotoUpdate>>> {
     use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
     let items: std::collections::HashMap<Uuid, String> =
-        WorkItems::find().all(&state.db).await?.into_iter().map(|w| (w.id, w.title)).collect();
+        WorkItems::find()
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .filter(|w| {
+                let d = w.domain.as_deref().and_then(Domain::parse);
+                user.0.sees_domain(d) && Domain::in_view(view.domain, d)
+            })
+            .map(|w| (w.id, w.title))
+            .collect();
     let list = SitePhotos::find()
         .filter(site_photo::Column::ClientAcknowledged.eq(false))
         .order_by_desc(site_photo::Column::UploadedAt)
@@ -93,16 +104,25 @@ pub async fn unacknowledged(State(state): State<AppState>) -> AppResult<Json<Vec
         .await?
         .into_iter()
         .map(convert::photo)
-        .map(|p| PhotoUpdate { work_item_title: items.get(&p.work_item_id).cloned().unwrap_or_default(), photo: p })
+        .filter_map(|p| Some(PhotoUpdate { work_item_title: items.get(&p.work_item_id).cloned()?, photo: p }))
         .collect();
     Ok(Json(list))
 }
 
 /// `GET /api/callouts/open` — every unresolved owner note, oldest first.
-pub async fn open_callouts(State(state): State<AppState>) -> AppResult<Json<Vec<OpenCallOut>>> {
+pub async fn open_callouts(State(state): State<AppState>, user: CurrentUser, axum::extract::Query(view): axum::extract::Query<DomainView>) -> AppResult<Json<Vec<OpenCallOut>>> {
     use sea_orm::QueryOrder;
     let items: std::collections::HashMap<Uuid, String> =
-        WorkItems::find().all(&state.db).await?.into_iter().map(|w| (w.id, w.title)).collect();
+        WorkItems::find()
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .filter(|w| {
+                let d = w.domain.as_deref().and_then(Domain::parse);
+                user.0.sees_domain(d) && Domain::in_view(view.domain, d)
+            })
+            .map(|w| (w.id, w.title))
+            .collect();
     let photos: std::collections::HashMap<Uuid, SitePhoto> =
         SitePhotos::find().all(&state.db).await?.into_iter().map(convert::photo).map(|p| (p.id, p)).collect();
     let list = PhotoCallOuts::find()
@@ -114,7 +134,7 @@ pub async fn open_callouts(State(state): State<AppState>) -> AppResult<Json<Vec<
         .filter(|c| c.status != CallOutStatus::Resolved)
         .filter_map(|c| {
             let photo = photos.get(&c.photo_id)?.clone();
-            Some(OpenCallOut { work_item_title: items.get(&photo.work_item_id).cloned().unwrap_or_default(), photo, callout: c })
+            Some(OpenCallOut { work_item_title: items.get(&photo.work_item_id).cloned()?, photo, callout: c })
         })
         .collect();
     Ok(Json(list))
@@ -124,6 +144,7 @@ pub async fn open_callouts(State(state): State<AppState>) -> AppResult<Json<Vec<
 pub async fn acknowledge(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<SitePhoto>> {
     user.require(Permission::CommentOnPhotos)?;
     let row = SitePhotos::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let mut a = row.into_active_model();
     a.client_acknowledged = Set(true);
     let saved = a.update(&state.db).await?;
@@ -146,6 +167,7 @@ pub async fn create_callout(
         return Err(AppError::bad("Please tap inside the photo."));
     }
     let photo = SitePhotos::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo"))?;
+    user.require_job(&state.db, photo.work_item_id).await?;
     let item = WorkItems::find_by_id(photo.work_item_id).one(&state.db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
     let txn = state.db.begin().await?;
     let row = photo_call_out::ActiveModel {
@@ -205,6 +227,9 @@ pub async fn create_callout(
 pub async fn review_callout(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<PhotoCallOut>> {
     user.require(Permission::ManagePhotoNotes)?;
     let row = PhotoCallOuts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo note"))?;
+    if let Some(p) = SitePhotos::find_by_id(row.photo_id).one(&state.db).await? {
+        user.require_job(&state.db, p.work_item_id).await?;
+    }
     let current: CallOutStatus = convert::dec(&row.status);
     if current == CallOutStatus::Resolved {
         return Ok(Json(convert::callout(row)));
@@ -228,6 +253,9 @@ pub async fn resolve_callout(
         return Err(AppError::bad("Please tell the owner what was done."));
     }
     let row = PhotoCallOuts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo note"))?;
+    if let Some(p) = SitePhotos::find_by_id(row.photo_id).one(&state.db).await? {
+        user.require_job(&state.db, p.work_item_id).await?;
+    }
     let mut a = row.into_active_model();
     a.status = Set(enc(&CallOutStatus::Resolved));
     a.staff_reply = Set(Some(req.reply.trim().to_string()));

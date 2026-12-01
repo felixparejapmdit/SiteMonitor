@@ -41,7 +41,7 @@ pub async fn load(app: AppState, scope: DataScope) {
     } = app;
     match scope {
         DataScope::Map => {
-            if let Ok(v) = api::get("/estate/map").await {
+            if let Ok(v) = api::get(&format!("/estate/map{}", app.view_query())).await {
                 if map.peek().as_ref() != Some(&v) {
                     map.set(Some(v));
                     *crate::views::personnel::REFRESH.write() += 1;
@@ -49,7 +49,7 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
         }
         DataScope::WorkItems => {
-            if let Ok(v) = api::get("/work-items").await {
+            if let Ok(v) = api::get(&format!("/work-items{}", app.view_query())).await {
                 if work_items.peek().as_ref() != Some(&v) {
                     work_items.set(Some(v));
                 }
@@ -64,7 +64,7 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
         }
         DataScope::Decisions => {
-            if let Ok(v) = api::get::<Vec<shared::DecisionAlert>>("/decisions").await {
+            if let Ok(v) = api::get::<Vec<shared::DecisionAlert>>(&format!("/decisions{}", app.view_query())).await {
                 if decisions.peek().as_ref() != Some(&v) {
                     if let Some(old) = decisions.peek().as_ref() {
                         tell_reporter(app, old, &v);
@@ -74,7 +74,7 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
         }
         DataScope::Agenda => {
-            if let Ok(v) = api::get("/agenda").await {
+            if let Ok(v) = api::get(&format!("/agenda{}", app.view_query())).await {
                 if agenda.peek().as_ref() != Some(&v) {
                     agenda.set(Some(v));
                 }
@@ -88,7 +88,8 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
         }
         DataScope::Photos => {
-            let (updates, callouts) = futures::join!(api::get("/photos/updates"), api::get("/callouts/open"));
+            let (updates_url, callouts_url) = (format!("/photos/updates{}", app.view_query()), format!("/callouts/open{}", app.view_query()));
+            let (updates, callouts) = futures::join!(api::get(&updates_url), api::get(&callouts_url));
             if let Ok(v) = updates {
                 if *photo_updates.peek() != v {
                     photo_updates.set(v);

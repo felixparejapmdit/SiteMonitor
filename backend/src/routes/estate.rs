@@ -56,7 +56,11 @@ fn check_nesting(areas: &[SpatialArea], id: Option<Uuid>, parent: Option<Uuid>, 
 }
 
 /// `GET /api/estate/map`
-pub async fn get_map(State(state): State<AppState>) -> AppResult<Json<EstateMapResponse>> {
+pub async fn get_map(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    axum::extract::Query(view): axum::extract::Query<DomainView>,
+) -> AppResult<Json<EstateMapResponse>> {
     let history: Vec<BaseMapVersion> = BaseMapVersions::find()
         .order_by_desc(base_map_version::Column::CreatedAt)
         .all(&state.db)
@@ -69,7 +73,12 @@ pub async fn get_map(State(state): State<AppState>) -> AppResult<Json<EstateMapR
         .find(|b| b.is_active)
         .cloned()
         .ok_or_else(|| AppError::not_found("estate base map"))?;
-    let snapshot = EstateSnapshot::load(&state.db).await?;
+    let mut snapshot = EstateSnapshot::load(&state.db).await?;
+    // Zone status comes only from work this person may see in this workspace.
+    snapshot.items.retain(|w| user.0.sees_domain(w.domain) && Domain::in_view(view.domain, w.domain));
+    let kept: std::collections::HashSet<Uuid> = snapshot.items.iter().map(|w| w.id).collect();
+    snapshot.decisions.retain(|d| kept.contains(&d.work_item_id));
+    snapshot.open_callouts_by_item.retain(|id, _| kept.contains(id));
     Ok(Json(EstateMapResponse { base_map, base_map_history: history, areas: snapshot.tree() }))
 }
 

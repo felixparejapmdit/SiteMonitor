@@ -18,14 +18,20 @@ use crate::services::agenda;
 use crate::state::{AppState, CurrentUser};
 
 /// `GET /api/agenda`
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<AgendaResponse>> {
-    let items: Vec<EstateAgendaItem> = EstateAgendaItems::find()
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    axum::extract::Query(view): axum::extract::Query<DomainView>,
+) -> AppResult<Json<AgendaResponse>> {
+    let mut items: Vec<EstateAgendaItem> = EstateAgendaItems::find()
         .order_by_asc(estate_agenda_item::Column::StartTime)
         .all(&state.db)
         .await?
         .into_iter()
         .map(convert::agenda)
         .collect();
+    // Shared items (Quiet Days, occasions) appear in every workspace.
+    items.retain(|i| user.0.sees_domain(i.domain) && Domain::in_view(view.domain, i.domain));
     let reservations: Vec<EquipmentReservation> =
         EquipmentReservations::find().all(&state.db).await?.into_iter().map(convert::reservation).collect();
     let assets: Vec<Asset> = Assets::find().all(&state.db).await?.into_iter().map(convert::asset).collect();
@@ -44,6 +50,9 @@ pub async fn create(
     if let Some(area) = req.area_id {
         user.require_zone(&state.db, area).await?;
     }
+    if let Some(job) = req.work_item_id {
+        user.require_job(&state.db, job).await?;
+    }
     let txn = state.db.begin().await?;
     let conflict = clashes_with_quiet_day(&txn, &req).await?;
     let row = estate_agenda_item::ActiveModel {
@@ -57,10 +66,15 @@ pub async fn create(
         start_time: Set(req.start_time),
         end_time: Set(req.end_time),
         is_flagged_conflict: Set(conflict),
+        domain: Set(match req.work_item_id {
+            Some(_) => None,
+            None => Domain::for_event_type(req.event_type).map(|d| d.as_str().to_string()),
+        }),
     }
     .insert(&txn)
     .await?;
     book(&txn, row.id, &req.asset_ids).await?;
+    crate::services::domains::reconcile(&txn).await?;
     txn.commit().await?;
     state.hub.changed(&[DataScope::Agenda, DataScope::Map]).await;
     Ok(Json(convert::agenda(row)))
@@ -124,6 +138,7 @@ fn check(req: &CreateAgendaItemRequest) -> Result<(), AppError> {
 /// Owner's Quiet Days and project handover dates aren't edited here.
 async fn editable(state: &AppState, user: &CurrentUser, id: Uuid) -> AppResult<estate_agenda_item::Model> {
     let row = EstateAgendaItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("schedule item"))?;
+    user.require_domain(row.domain.as_deref().and_then(Domain::parse))?;
     match convert::agenda(row.clone()).event_type {
         AgendaEventType::VipSpecialOccasion => return Err(AppError::bad("This is the owner's Quiet Day. Only the owner can change it.")),
         AgendaEventType::TargetDeadline => {
@@ -176,6 +191,7 @@ pub async fn reschedule(
 ) -> AppResult<Json<EstateAgendaItem>> {
     user.require(Permission::ManageSchedule)?;
     let item = EstateAgendaItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("schedule item"))?;
+    user.require_domain(item.domain.as_deref().and_then(Domain::parse))?;
     if let Some(area) = item.area_id {
         user.require_zone(&state.db, area).await?;
     }

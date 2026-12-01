@@ -136,6 +136,12 @@ pub fn SettingsView() -> Element {
                 }
             }
 
+            if tab == "Workspaces" {
+                Section { title: "Workspace review", hint: "Records the rules can't place in Construction or Maintenance. Each decision is kept with its reason; schedule items and notices follow their project.",
+                    crate::views::workspaces::WorkspaceReview {}
+                }
+            }
+
             if tab == "Estate data" {
             Section { title: "Estate data", hint: "Try SiteMonitor with a ready-made estate, or wipe it and set up your own. People, their sign-ins and these settings are always kept.",
                 div { class: "divide-y divide-line border-y border-line", "data-testid": "estate-data",

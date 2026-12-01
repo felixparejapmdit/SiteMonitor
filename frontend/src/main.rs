@@ -354,6 +354,37 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             }
             v.push(item(Route::Archive {}, "History", "archive", "Your estate", Hue::Stone));
         }
+        // Construction / Maintenance: the open workspace's own pages, then the shared
+        // services both workspaces use. (While workspaces are off, the branch below applies.)
+        Some(r) if app.workspaces_on() => {
+            let admin = r == UserRole::OfficeAdmin;
+            let here: &'static str = app.current_workspace().map(|d| d.label()).unwrap_or("Construction");
+            v.push(item(Route::Home {}, if admin { "Overview" } else { "Today" }, "home", "", Hue::Emerald));
+            v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", here, Hue::Rose));
+            v.push(item(Route::Agenda {}, "Schedule", "calendar", here, Hue::Violet));
+            v.push(item(Route::Archive {}, "History", "archive", here, Hue::Stone));
+            v.push(item(Route::Crew {}, "Crew", "hard-hat", here, Hue::Sky));
+            if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
+                v.push(item(Route::Assignments {}, "Assignments", "check", here, Hue::Emerald));
+            }
+            const SHARED: &str = "Shared services";
+            if app.can(Permission::ManageMap) {
+                v.push(item(Route::Studio {}, "Map Studio", "pen-tool", SHARED, Hue::Teal));
+            }
+            v.push(item(Route::Equipment {}, "Equipment", "truck", SHARED, Hue::Amber));
+            if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
+                v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
+            }
+            if !views::page_tabs(app, "workforce").is_empty() {
+                v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
+            }
+            if !views::page_tabs(app, "operations").is_empty() {
+                v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+            }
+            if app.can(Permission::ManageClinic) {
+                v.push(item(Route::Clinic {}, "Clinic ledger", "info", SHARED, Hue::Rose));
+            }
+        }
         Some(r) => {
             // One platform: the estate, the workforce, operations, and the system.
             let admin = r == UserRole::OfficeAdmin;
@@ -412,6 +443,7 @@ fn Shell() -> Element {
     let app = use_app();
     let route: Route = use_route();
     let nav = nav_for(app);
+    views::workspaces::use_workspace_reload();
     // Sidebar open (names) or folded to an icon strip; remembered on this device.
     let mut folded = use_signal(|| util::storage_get(SIDEBAR_KEY).as_deref() == Some("folded"));
     let fold = folded();
@@ -462,6 +494,9 @@ fn Shell() -> Element {
 
     rsx! {
         div { class: "min-h-screen flex flex-col", style: "--sidebar-w: {side_w}",
+            if let Some(d) = app.current_workspace() {
+                document::Title { "{d.label()} \u{b7} SiteMonitor" }
+            }
             MobileTopBar { menu_open: drawer(), on_menu: move |_| drawer.set(true) }
             if drawer() {
                 MobileDrawer { on_close: move |_| drawer.set(false) }
@@ -496,6 +531,7 @@ fn Shell() -> Element {
                             Icon { name: toggle_icon }
                         }
                     }
+                    crate::views::workspaces::WorkspaceSwitcher { fold }
                     NavTree { fold, prefix: "nav" }
                     LiveStatus { class: live_class, compact: fold }
                     if let Some(u) = user.clone() {
@@ -666,6 +702,7 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
                     p { class: "text-sm font-semibold flex-1", "SiteMonitor" }
                     button { class: "btn-icon btn-ghost h-9 w-9", "aria-label": "Close the menu", "data-testid": "menu-close", onclick: move |_| on_close.call(()), Icon { name: "x" } }
                 }
+                crate::views::workspaces::WorkspaceSwitcher { fold: false }
                 NavTree { fold: false, prefix: "drawer", on_navigate: move |_| on_close.call(()) }
                 LiveStatus { class: "px-4 pb-2 text-xs text-muted" }
                 if let Some(u) = user {
@@ -788,6 +825,7 @@ fn MobileTopBar(menu_open: bool, on_menu: EventHandler<()>) -> Element {
                 }
                 div { class: "w-7 h-7 rounded-md chip-on flex items-center justify-center font-serif text-sm shrink-0", "S" }
                 p { class: "text-sm font-semibold truncate flex-1", "SiteMonitor" }
+                crate::views::workspaces::WorkspaceChip {}
                 LiveStatus { class: "text-xs text-muted" }
                 button { class: "btn-icon btn-ghost", "aria-label": "Account", "data-testid": "account-menu", onclick: move |_| open.toggle(),
                     Avatar { name: user.as_ref().map(|u| u.name.clone()).unwrap_or_default(), size: 26 }
@@ -947,6 +985,16 @@ fn Zone(id: Uuid) -> Element {
 
 #[component]
 fn Project(id: Uuid) -> Element {
+    // A link to a project opens the workspace it belongs to (when this person may enter it).
+    let app = use_app();
+    use_effect(move || {
+        let domain = app.details.read().get(&id).and_then(|d| d.item.domain);
+        if let Some(d) = domain {
+            if app.workspaces_on() && app.current_workspace() != Some(d) && app.can(d.permission()) {
+                views::workspaces::switch_workspace(app, d);
+            }
+        }
+    });
     rsx! { ProjectPage { key: "{id}", id } }
 }
 

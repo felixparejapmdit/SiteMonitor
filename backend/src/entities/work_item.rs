@@ -23,6 +23,7 @@ pub struct Model {
     pub active_worker_count: i32,
     pub before_photo_url: Option<String>,
     pub after_photo_url: Option<String>,
+    pub domain: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -18,7 +18,11 @@ use crate::state::{AppState, CurrentUser};
 
 /// `GET /api/decisions` — the office sees every report, the owner what was sent
 /// to them, and each member of the site team only the reports they wrote.
-pub async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<DecisionAlert>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    axum::extract::Query(view): axum::extract::Query<DomainView>,
+) -> AppResult<Json<Vec<DecisionAlert>>> {
     let mut all: Vec<DecisionAlert> = DecisionAlerts::find()
         .order_by_desc(decision_alert::Column::CreatedAt)
         .all(&state.db)
@@ -27,6 +31,13 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult
         .map(convert::decision)
         .collect();
     all.retain(|d| shared::access::can_see_report(&user.0, d));
+    // An issue belongs to its project's workspace.
+    let domains: std::collections::HashMap<Uuid, Option<Domain>> =
+        WorkItems::find().all(&state.db).await?.into_iter().map(|w| (w.id, w.domain.as_deref().and_then(Domain::parse))).collect();
+    all.retain(|d| {
+        let dom = domains.get(&d.work_item_id).copied().flatten();
+        user.0.sees_domain(dom) && Domain::in_view(view.domain, dom)
+    });
     Ok(Json(all))
 }
 
@@ -81,6 +92,7 @@ pub async fn update(
     Json(req): Json<UpdateDecisionRequest>,
 ) -> AppResult<Json<DecisionAlert>> {
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let d = convert::decision(row.clone());
     let office = user.0.can(Permission::PublishDecisions);
     let author = user.0.can(Permission::RaiseIssues) && d.reported_by == Some(user.0.id);
@@ -128,6 +140,7 @@ pub async fn update(
 pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<serde_json::Value>> {
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let status: DecisionStatus = convert::dec(&row.status);
     if status.is_resolved() {
         return Err(AppError::bad("The owner has already answered this, so it stays in the project history."));
@@ -147,6 +160,7 @@ pub async fn review(
 ) -> AppResult<Json<DecisionAlert>> {
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let current: DecisionStatus = convert::dec(&row.status);
     let next = current
         .after_review(req.action)
@@ -180,6 +194,7 @@ pub async fn publish(
 ) -> AppResult<Json<DecisionAlert>> {
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("decision"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let current: DecisionStatus = convert::dec(&row.status);
     if !current.is_open() {
         return Err(AppError::bad("This item has already been dealt with."));
@@ -221,6 +236,7 @@ pub async fn respond(
 ) -> AppResult<Json<DecisionAlert>> {
     user.require(Permission::AnswerDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("decision"))?;
+    user.require_job(&state.db, row.work_item_id).await?;
     let d = convert::decision(row.clone());
     if d.status != DecisionStatus::PublishedPendingClient {
         return Err(AppError::bad("This decision has already been answered."));

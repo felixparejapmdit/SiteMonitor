@@ -40,7 +40,13 @@ const TABLES: &[&str] = &[
     "timeline_event_records",
     "executive_handover_reports",
     "notifications",
+    "domain_reviews",
+    "domain_changes",
 ];
+
+/// Older package schemas that restore safely into this one: the newer columns
+/// are additive and nullable, and workspaces are reclassified after restoring.
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment"];
 
 /// Columns that point at a login account.
 const USER_REFS: &[(&str, &str)] = &[("manpower_ledger_entries", "logged_by"), ("decision_alerts", "reported_by"), ("asset_transfer_logs", "moved_by"), ("site_photos", "uploaded_by")];
@@ -114,7 +120,8 @@ pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> 
         return Err(AppError::bad("This file isn't a SiteMonitor database package."));
     }
     let here = schema(db).await?;
-    if pkg["schema"].as_str() != Some(here.as_str()) {
+    let theirs = pkg["schema"].as_str().unwrap_or_default();
+    if theirs != here && !RESTORABLE_OLDER.contains(&theirs) {
         return Err(AppError::bad("This package was made by a different version of SiteMonitor. Update both machines to the same version first."));
     }
     let txn = db.begin().await?;
@@ -166,6 +173,7 @@ pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> 
         txn.execute_unprepared("DELETE FROM estate_settings").await?;
         txn.execute(stmt("INSERT INTO estate_settings SELECT * FROM jsonb_populate_record(NULL::estate_settings, $1)", vec![s.clone().into()])).await?;
     }
+    crate::services::domains::reconcile(&txn).await?;
     txn.commit().await?;
 
     // The workforce, through the usual importer (snapshot first; stored encrypted).

@@ -21,6 +21,7 @@ pub mod workforce_pages;
 pub mod workforce_extra;
 pub mod project_editor;
 pub mod settings;
+pub mod workspaces;
 pub mod staff;
 pub mod sync_review;
 pub mod vip;
@@ -47,6 +48,7 @@ pub fn settings_tabs(app: AppState) -> Vec<&'static str> {
         t.extend(["Backup DB", "Restore DB", "Daily Snapshot"]);
     }
     t.push("Estate data");
+    t.push("Workspaces");
     t
 }
 

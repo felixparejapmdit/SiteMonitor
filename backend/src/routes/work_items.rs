@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{Duration, Local};
 use sea_orm::{
@@ -24,8 +24,9 @@ use crate::services::{all_areas, log_timeline, media, progress, subtree_ids};
 use crate::state::{AppState, CurrentUser};
 
 /// `GET /api/work-items`
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<WorkItem>>> {
+pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(view): Query<DomainView>) -> AppResult<Json<Vec<WorkItem>>> {
     let mut items: Vec<WorkItem> = WorkItems::find().all(&state.db).await?.into_iter().map(convert::work_item).collect();
+    items.retain(|w| user.0.sees_domain(w.domain) && Domain::in_view(view.domain, w.domain));
     items.sort_by(|a, b| a.current_target_deadline.cmp(&b.current_target_deadline).then(a.title.cmp(&b.title)));
     Ok(Json(items))
 }
@@ -37,6 +38,7 @@ pub async fn detail(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<WorkItemDetail>> {
     let item = WorkItems::find_by_id(id).one(&state.db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
+    user.require_domain(item.domain)?;
     let areas = all_areas(&state.db).await?;
     let area = areas.iter().find(|a| a.id == item.area_id).cloned().ok_or_else(|| AppError::not_found("zone"))?;
     let phases = ProjectPhases::find()
@@ -214,6 +216,7 @@ pub async fn cancel(
     Json(req): Json<CancelProjectRequest>,
 ) -> AppResult<Json<WorkItem>> {
     user.require(Permission::ManageProjects)?;
+    user.require_job(&state.db, id).await?;
     let reason = req.reason.trim();
     if reason.is_empty() {
         return Err(AppError::bad("Please say why the project is being cancelled."));
@@ -243,6 +246,7 @@ pub async fn cancel(
 /// nothing done yet, no photos and no reports. Anything else is cancelled instead.
 pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<axum::http::StatusCode> {
     user.require(Permission::ManageProjects)?;
+    user.require_job(&state.db, id).await?;
     let txn = state.db.begin().await?;
     let row = WorkItems::find_by_id(id).one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
     let photos = SitePhotos::find().filter(site_photo::Column::WorkItemId.eq(id)).count(&txn).await?;
@@ -274,6 +278,7 @@ pub async fn sign_off(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<ExecutiveHandoverReport>> {
     user.require(Permission::SignOffProjects)?;
+    user.require_job(&state.db, id).await?;
     Ok(Json(progress::sign_off(&state, id).await?))
 }
 
@@ -342,6 +347,11 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
     if capital {
         check_phases(&req.phases)?;
     }
+    let domain = Domain::for_stream(req.stream).or(req.domain);
+    if let Some(d) = domain {
+        user.require(d.permission())?;
+    }
+    let domain = domain.map(|d| d.as_str().to_string());
     let id = Uuid::new_v4();
     let txn = state.db.begin().await?;
     let mut a = work_item::ActiveModel {
@@ -357,6 +367,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
         active_worker_count: Set(0),
         before_photo_url: Set(None),
         after_photo_url: Set(None),
+        domain: Set(domain.clone()),
         ..Default::default()
     };
     set_personnel(&mut a, &req.personnel);
@@ -387,6 +398,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
             start_time: Set(req.target_deadline - Duration::hours(1)),
             end_time: Set(req.target_deadline),
             is_flagged_conflict: Set(false),
+            domain: Set(domain.clone()),
         }
         .insert(&txn)
         .await?;
@@ -401,6 +413,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
         0,
     )
     .await?;
+    crate::services::domains::reconcile(&txn).await?;
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
@@ -415,6 +428,7 @@ pub async fn update(
     Json(req): Json<SaveWorkItemRequest>,
 ) -> AppResult<Json<WorkItem>> {
     user.require(Permission::ManageProjects)?;
+    user.require_job(&state.db, id).await?;
     let row = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
     let current = convert::work_item(row.clone());
     let title = check_form(&state, &req).await?;

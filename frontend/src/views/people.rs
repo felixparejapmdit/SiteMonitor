@@ -113,7 +113,7 @@ fn PersonRow(user: User, zones: String, is_me: bool, on_edit: EventHandler<User>
 fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
     let app = use_app();
     let (id, start) = match &editing {
-        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None }),
+        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None }),
         Editing::Existing(u) => (Some(u.id), u.clone()),
     };
     let is_me = id.is_some() && id == app.user_id();

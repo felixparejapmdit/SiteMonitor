@@ -15,6 +15,7 @@ pub struct Model {
     pub start_time: DateTimeUtc,
     pub end_time: DateTimeUtc,
     pub is_flagged_conflict: bool,
+    pub domain: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

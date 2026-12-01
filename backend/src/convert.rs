@@ -64,6 +64,7 @@ pub fn user(m: user::Model) -> User {
         access,
         must_change_password: m.must_change_password,
         last_sign_in_at: m.last_sign_in_at,
+        last_workspace: m.last_workspace.as_deref().and_then(Domain::parse),
     }
 }
 
@@ -112,6 +113,7 @@ pub fn work_item(m: work_item::Model) -> WorkItem {
         active_worker_count: m.active_worker_count.max(0) as u32,
         before_photo_url: m.before_photo_url,
         after_photo_url: m.after_photo_url,
+        domain: m.domain.as_deref().and_then(Domain::parse),
     }
 }
 
@@ -240,6 +242,7 @@ pub fn agenda(m: estate_agenda_item::Model) -> EstateAgendaItem {
         start_time: m.start_time,
         end_time: m.end_time,
         is_flagged_conflict: m.is_flagged_conflict,
+        domain: m.domain.as_deref().and_then(Domain::parse),
     }
 }
 
@@ -270,6 +273,7 @@ pub fn notification(m: notification::Model) -> Notification {
         visible_from: m.visible_from,
         created_at: m.created_at,
         dismissed: m.dismissed,
+        domain: m.domain.as_deref().and_then(Domain::parse),
     }
 }
 

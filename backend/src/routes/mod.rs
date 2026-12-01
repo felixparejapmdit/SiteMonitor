@@ -10,6 +10,7 @@ pub mod settings;
 pub mod workforce;
 pub mod users;
 pub mod work_items;
+pub mod workspaces;
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -123,6 +124,10 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/notifications", get(notifications))
         .route("/notifications/{id}/dismiss", post(dismiss_notification))
         .route("/admin/jobs/{job}/run", post(run_job))
+        // Construction / Maintenance workspaces
+        .route("/auth/workspace", put(workspaces::remember))
+        .route("/workspaces/reviews", get(workspaces::reviews))
+        .route("/workspaces/classify", post(workspaces::classify))
         .route_layer(middleware::from_fn_with_state(state, crate::auth::guard));
     // Full-resolution map pictures arrive base64-encoded (60 MB file ≈ 80 MB body).
     public.merge(private).layer(DefaultBodyLimit::max(90 * 1024 * 1024))
@@ -149,8 +154,11 @@ async fn users(State(state): State<AppState>) -> AppResult<Json<Vec<User>>> {
 
 /// `GET /api/activity` — the latest happenings across the estate (project
 /// history and site photos), newest first, for the live feed.
-async fn activity(State(state): State<AppState>, _user: CurrentUser) -> AppResult<Json<Vec<ActivityItem>>> {
+async fn activity(State(state): State<AppState>, user: CurrentUser, axum::extract::Query(view): axum::extract::Query<DomainView>) -> AppResult<Json<Vec<ActivityItem>>> {
     let now = Utc::now();
+    let domains: std::collections::HashMap<Uuid, Option<Domain>> =
+        WorkItems::find().all(&state.db).await?.into_iter().map(|w| (w.id, w.domain.as_deref().and_then(Domain::parse))).collect();
+    let shown = |id: &Uuid| domains.get(id).is_some_and(|d| user.0.sees_domain(*d) && Domain::in_view(view.domain, *d));
     let events = TimelineEventRecords::find()
         .filter(timeline_event_record::Column::Timestamp.lte(now))
         .order_by_desc(timeline_event_record::Column::Timestamp)
@@ -193,6 +201,7 @@ async fn activity(State(state): State<AppState>, _user: CurrentUser) -> AppResul
         image_url: Some(p.image_url),
         at: p.uploaded_at,
     }));
+    out.retain(|a| shown(&a.work_item_id));
     out.sort_by_key(|a| std::cmp::Reverse(a.at));
     out.truncate(30);
     Ok(Json(out))
@@ -209,6 +218,8 @@ async fn notifications(State(state): State<AppState>, user: CurrentUser) -> AppR
         .await?
         .into_iter()
         .map(convert::notification)
+        // Notices from a workspace this person can't enter stay hidden; shared notices always show.
+        .filter(|n: &Notification| n.domain.is_none() || user.0.sees_domain(n.domain))
         .collect();
     Ok(Json(list))
 }

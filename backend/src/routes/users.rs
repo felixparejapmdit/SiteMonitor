@@ -71,6 +71,7 @@ pub async fn create(State(state): State<AppState>, me: CurrentUser, Json(req): J
         must_change_password: Set(true),
         permission_overrides: Set(serde_json::json!({})),
         last_sign_in_at: Set(None),
+        last_workspace: Set(None),
     }
     .insert(&state.db)
     .await?;
