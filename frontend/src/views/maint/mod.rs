@@ -13,6 +13,7 @@ pub mod concerns;
 pub mod forms;
 pub mod inspections;
 pub mod monitors;
+pub mod work;
 
 /// Bumped by live updates (`DataScope::Maintenance`) so the pages reload.
 pub static EPOCH: GlobalSignal<u32> = Signal::global(|| 0);

@@ -5,8 +5,9 @@
 | 0: Audit and baseline | **Approved** 2026-12-01 (D1 to D7 as recommended) | Done |
 | 1A: Workspace shell, classification, authorization | **Approved, committed** `d774029` (2026-12-01) | Done |
 | 1B: Maintenance foundation | **Committed** `88a0888`; full regression 179/179. See sections 16 and 17. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
-| 2: Inspection encoding and the shared issue registry | **Implemented**, committed on `feature/workspaces`. See section 18. | Pre-approved |
-| 3 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
+| 2: Inspection encoding and the shared issue registry | **Committed** `5cc3173`; full regression 185/185. See section 18. | Pre-approved |
+| 3: Work orders and accountability | **Committed** on `feature/workspaces`. See section 19. | Pre-approved |
+| 4 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -310,6 +311,27 @@ Packages made after 1A contain `domain_*` keys and won't restore into a pre-1A b
 | `cargo test -p shared -p backend` | **60 passed** (41 backend, 19 shared, incl. the checklist-answer rules) |
 | `node scripts/build.mjs` | OK |
 | `24` + `25` + `26-inspections-concerns` | First run 19/20: the encoder UI test typed today 08:00, which was still in the future before 08:00 local, and the server correctly refused it. The test now uses yesterday. Re-run: spec 26 **6/6 passed**. |
-| Full regression | Run after the commit; result recorded in the next section. |
+| Full regression (after the commit `5cc3173`) | **185 passed / 0 failed**, 36.8 min |
 
 Phase 3 and 4 shared types and permissions (`AssignWork`, `LogWork`, `VerifyWork`, `ManagePlans`, `RecordReadings`) are already in `shared`, because the frontend and backend read lists are shared. Their routes, pages and migrations are not registered in this commit.
+
+## 19. Phase 3: work orders and individual accountability (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261205_000014_work_orders`, additive: `maint_work_orders` (numbered `WO-YYYY-NNNNNN` from the shared counter), `maint_work_order_issues` (a work order covers one or more concerns), `maint_work_assignees`, `maint_work_logs` (SM-F05), `maint_work_materials`, `maint_verifications` (SM-F06), `maint_work_events` (append-only). In packages and Clear data; packages from `000013` restore. |
+| Assignment is not participation | Assignees and the lead are recorded separately from contributions. Only a logged contribution (who, what, start and end, never in the future) counts as work, and a work order can't be completed without one. A person's contributions are listed by `/maintenance/work-logs?worker=`. |
+| Stages | Awaiting assessment, assigned (needs a lead), in progress, waiting for materials, approval or a contractor (reason required), made safe (reason required), awaiting verification. Optimistic versions (409 on a stale change). Closing happens only through verification. |
+| Verification | Recorded by someone with Verify work. The verifier must not have contributed to or led the work (403), and the account that completed it can't record its verification (403). A fail needs the remaining defects and sends the work back. |
+| Reopen and cancel | Reopening a closed work order needs a reason, keeps the earlier closure in the history and brings its concerns back to in progress. Cancelling needs a reason and both Assign work and Manage concerns; the canceller is recorded as approver. |
+| Concerns follow their work | Each linked concern's status is derived from all of its live work orders (assigned, waiting, made safe, in progress, awaiting verification, closed) and every change lands on the concern's history. A cancelled work order doesn't close its concern. |
+| UI | **Work orders**: list (open only by default), new work order from open concerns, detail with stage buttons, assign-a-lead step, contributions and materials, independent verification, reopen, cancel, history, and an A4 SM-F04/05/06 print. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **60 passed** |
+| `node scripts/build.mjs` | OK |
+| `24` to `27` | 24 to 26: **20/20**. 27: first run failed in the test itself (it read `row.order.id`, but the row flattens the order into `row.id`); after fixing the test, **4/4 passed**. |
+| Full regression | Deferred to the Phase 4 build, to cover Phases 3 and 4 together. |

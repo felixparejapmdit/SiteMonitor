@@ -25,9 +25,10 @@ use crate::state::{AppState, CurrentUser};
 pub mod concerns;
 pub mod foundation;
 pub mod inspections;
+pub mod work;
 
 pub fn routes() -> Router<AppState> {
-    foundation::routes().merge(concerns::routes()).merge(inspections::routes())
+    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes())
 }
 
 // ------------------------------------------------------------------ SQL helpers

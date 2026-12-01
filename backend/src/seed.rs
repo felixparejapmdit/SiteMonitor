@@ -68,6 +68,7 @@ pub async fn seed_if_empty(db: &DatabaseConnection, admin_password: Option<&str>
 const ESTATE_TABLES: &str = "equipment_reservations, asset_transfer_logs, photo_call_outs, site_photos, decision_alerts, \
      executive_handover_reports, estate_agenda_items, notifications, manpower_ledger_entries, timeline_event_records, \
      project_phases, work_items, assets, spatial_areas, base_map_versions, domain_reviews, domain_changes, \
+     maint_work_events, maint_verifications, maint_work_materials, maint_work_logs, maint_work_assignees, maint_work_order_issues, maint_work_orders, \
      maint_inspection_answers, maint_inspections, maint_concern_events, maint_concern_details, \
      maint_form_events, maint_forms, maint_serials, maint_occurrences, maint_schedules, maint_templates, maint_monitor_assignments";
 

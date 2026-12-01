@@ -15,6 +15,7 @@ mod m20261126_000010_worker_deployment;
 mod m20261202_000011_workspaces;
 mod m20261203_000012_maintenance_foundation;
 mod m20261204_000013_inspections_concerns;
+mod m20261205_000014_work_orders;
 
 pub struct Migrator;
 
@@ -35,6 +36,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000011_workspaces::Migration),
             Box::new(m20261203_000012_maintenance_foundation::Migration),
             Box::new(m20261204_000013_inspections_concerns::Migration),
+            Box::new(m20261205_000014_work_orders::Migration),
         ]
     }
 }
