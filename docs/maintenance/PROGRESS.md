@@ -7,8 +7,9 @@
 | 1B: Maintenance foundation | **Committed** `88a0888`; full regression 179/179. See sections 16 and 17. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
 | 2: Inspection encoding and the shared issue registry | **Committed** `5cc3173`; full regression 185/185. See section 18. | Pre-approved |
 | 3: Work orders and accountability | **Committed** `445ebdb`. See section 19. | Pre-approved |
-| 4: Preventive maintenance and specialized equipment | **Committed** on `feature/workspaces`. See section 20. | Pre-approved |
-| 5 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
+| 4: Preventive maintenance and specialized equipment | **Committed** `8fe4eac`; full regression (3 and 4) 193/193. See sections 20 and 21. | Pre-approved |
+| 5: Emergency response and Overnight Duty | **Committed** on `feature/workspaces`. See section 22. | Pre-approved |
+| 6 and 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -356,4 +357,32 @@ Phase 3 and 4 shared types and permissions (`AssignWork`, `LogWork`, `VerifyWork
 | `cargo test -p shared -p backend` | **60 passed** (incl. `limits_and_pm_dates`) |
 | `node scripts/build.mjs` | OK |
 | `24` to `28` | 24 to 27: **21/21**. 28: first run failed in the test setup (`/api/assets` returns `{ assets: [...] }`); after fixing the test, **4/4 passed**. |
-| Full regression (Phases 3 and 4) | Running after this commit; result recorded in section 21. |
+| Full regression (Phases 3 and 4) | **193 passed / 0 failed** (specs 01 to 28), 38.7 min. See section 21. |
+
+## 21. Phases 3 and 4 regression (2026-12-02)
+
+`npx playwright test` on `8fe4eac` (spec files 01 to 28; the later specs belong to phases not yet registered): **193 passed / 0 failed**, 38.7 min. Workspaces stay off for specs 01 to 23, so Construction is unchanged.
+
+## 22. Phase 5: emergency response linked to Overnight Duty (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261207_000016_incidents`, additive: `maint_incidents` (numbered `INC-YYYY-NNNNNN`; an SM-F07 serial is recorded once), `maint_incident_responders`, `maint_incident_events` (append-only timeline), `maint_turnovers` (SM-F12). It also widens the `decision_alerts.origin` check to allow `Incident`; `down()` maps those back to `Paper` before restoring the old check. In packages and Clear data; packages from `000015` restore. |
+| Permissions | `ViewIncidents` and `ManageIncidents` (Maintenance group, 43 permissions in total). Denied by default, never effective for the owner, and **not** implied by View maintenance: incident records are restricted. |
+| Roster link | Each incident belongs to its duty night: the night runs from the evening into the morning, so anything before noon belongs to the previous day's night (an incident at 02:15 is the previous evening's duty). The people rostered that night are read from the existing Overnight Duty records and kept with the incident as a snapshot, so later roster edits don't rewrite it. Incidents outside the covered hours (earliest rostered shift start to 06:00) are flagged. The roster is read through the workforce service because personnel records are encrypted at rest. |
+| Timeline | Dispatch, acknowledgment, arrival, made safe and closing times must follow each other and can't be in the future. Correcting a time already recorded needs a note. Responding needs a dispatch time; made safe needs the time and how; closing needs the time and the turnover notes. Closed incidents don't change. Every change is on the timeline with what changed. |
+| Follow-up | An incident can open one linked maintenance concern for the repair (origin `Incident`), which then follows the normal concern and work order flow. |
+| Turnover | The morning turnover (SM-F12) names the outgoing and incoming duty and lists every incident still open automatically. The incoming duty acknowledges it under their own account; the writer can't. |
+| Not in the app | No rescue instructions and no alarm: the page says to call through DECT, security and emergency services first. Coverage from 18:00 to 21:00 is an open decision for the owner (see RUNBOOK section 7). |
+| UI | **Emergency response** (shown only with an incident permission): incidents list with duty night and out-of-hours flag; record an incident; the record with roster, responders, time buttons, actions, made safe, close, open a concern, timeline and an A4 SM-F07 print. **Turnover** tab: tonight's Overnight Duty, record the turnover, acknowledge. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **62 passed** (41 backend, 21 shared, incl. `nights_cross_midnight` and `timeline_and_status_rules`) |
+| `node scripts/build.mjs` | OK |
+| `24` to `29` | 24 to 28 and the first three tests of 29: **31/31**. The page test in 29 first timed out in the test itself: it pressed Escape twice, but after the print preview closes the incident dialog doesn't have focus, so the second Escape did nothing. The test now clicks Close. Re-run: **4/4 passed**. |
+| Found before testing | Overnight Duty and personnel records are encrypted at rest, so filtering them in SQL (`data->>'dateStr'`) would never match. The roster (and the Phase 6 vacant-post rule) read them through the workforce service instead. |
+
+Follow-up (not blocking): when a dialog opened on top of another closes, focus should return to the one underneath so Escape keeps working from the keyboard.

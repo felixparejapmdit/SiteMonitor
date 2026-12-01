@@ -67,14 +67,16 @@ pub enum Permission {
     VerifyWork,
     ManagePlans,
     RecordReadings,
+    ViewIncidents,
+    ManageIncidents,
 }
 
 use Permission::*;
 
 /// Internal maintenance permissions: denied by default, and never effective for the owner.
-pub const MAINTENANCE: [Permission; 12] = [
+pub const MAINTENANCE: [Permission; 14] = [
     ViewMaintenance, AssignMonitors, ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork,
-    VerifyWork, ManagePlans, RecordReadings,
+    VerifyWork, ManagePlans, RecordReadings, ViewIncidents, ManageIncidents,
 ];
 
 /// Permissions grouped the way the access matrix shows them.
@@ -95,13 +97,13 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 41] = [
+    pub const ALL: [Permission; 43] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
         ManageSignatories, PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
         ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance, ViewMaintenance, AssignMonitors,
         ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork, VerifyWork,
-        ManagePlans, RecordReadings,
+        ManagePlans, RecordReadings, ViewIncidents, ManageIncidents,
     ];
 
     pub fn is_maintenance(self) -> bool {
@@ -151,6 +153,8 @@ impl Permission {
             VerifyWork => "Verify completed work",
             ManagePlans => "Preventive plans, asset profiles & limits",
             RecordReadings => "Record readings & service logs",
+            ViewIncidents => "See night incidents",
+            ManageIncidents => "Record incidents & turnovers",
         }
     }
 
@@ -197,6 +201,8 @@ impl Permission {
             VerifyWork => "Record an independent verification (SM-F06). Nobody verifies work they did or led.",
             ManagePlans => "Set up preventive maintenance plans, equipment maintenance profiles and the limits a qualified operator approved.",
             RecordReadings => "Record pool, elevator and utility readings (SM-F08/09/10), service, breakdowns and returns to service.",
+            ViewIncidents => "See night incident records (SM-F07) and duty turnovers. Restricted: not part of general maintenance viewing.",
+            ManageIncidents => "Record night incidents against the Overnight Duty roster, their response times, and the morning turnover (SM-F12).",
         }
     }
 

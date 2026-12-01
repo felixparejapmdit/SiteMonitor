@@ -6,6 +6,7 @@
 pub mod access;
 pub mod api;
 pub mod geometry;
+pub mod incidents;
 pub mod labels;
 pub mod maintenance;
 pub mod models;

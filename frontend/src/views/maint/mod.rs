@@ -12,6 +12,7 @@ use crate::state::{use_app, AppState};
 pub mod assets;
 pub mod concerns;
 pub mod forms;
+pub mod incidents;
 pub mod inspections;
 pub mod monitors;
 pub mod work;

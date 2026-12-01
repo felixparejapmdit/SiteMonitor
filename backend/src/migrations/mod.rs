@@ -17,6 +17,7 @@ mod m20261203_000012_maintenance_foundation;
 mod m20261204_000013_inspections_concerns;
 mod m20261205_000014_work_orders;
 mod m20261206_000015_preventive_assets;
+mod m20261207_000016_incidents;
 
 pub struct Migrator;
 
@@ -39,6 +40,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204_000013_inspections_concerns::Migration),
             Box::new(m20261205_000014_work_orders::Migration),
             Box::new(m20261206_000015_preventive_assets::Migration),
+            Box::new(m20261207_000016_incidents::Migration),
         ]
     }
 }
