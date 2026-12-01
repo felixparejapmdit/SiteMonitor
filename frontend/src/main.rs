@@ -74,6 +74,10 @@ pub enum Route {
         MaintMonitors {},
         #[route("/maintenance/forms")]
         MaintForms {},
+        #[route("/maintenance/inspections")]
+        MaintInspections {},
+        #[route("/maintenance/concerns")]
+        MaintConcerns {},
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
 }
@@ -375,6 +379,8 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
                 v.push(item(Route::MaintMonitors {}, "Monitor assignments", "users", here, Hue::Teal));
                 v.push(item(Route::MaintForms {}, "Paper forms", "archive", here, Hue::Indigo));
+                v.push(item(Route::MaintInspections {}, "Inspections", "check", here, Hue::Emerald));
+                v.push(item(Route::MaintConcerns {}, "Concerns", "alert", here, Hue::Rose));
             }
             const SHARED: &str = "Shared services";
             if app.can(Permission::ManageMap) {
@@ -1104,6 +1110,16 @@ fn MaintMonitors() -> Element {
 #[component]
 fn MaintForms() -> Element {
     rsx! { views::maint::forms::FormsPage {} }
+}
+
+#[component]
+fn MaintInspections() -> Element {
+    rsx! { views::maint::inspections::InspectionsPage {} }
+}
+
+#[component]
+fn MaintConcerns() -> Element {
+    rsx! { views::maint::concerns::ConcernsPage {} }
 }
 
 #[component]

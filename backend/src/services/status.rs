@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use shared::api::AreaNode;
 use shared::*;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ impl EstateSnapshot {
         let items = WorkItems::find().all(db).await?.into_iter().map(convert::work_item).collect();
         // Retired equipment no longer affects a zone's status.
         let assets = Assets::find().all(db).await?.into_iter().map(convert::asset).filter(|a: &Asset| !a.is_retired).collect();
-        let decisions = DecisionAlerts::find().all(db).await?.into_iter().map(convert::decision).collect();
+        let decisions = DecisionAlerts::find().filter(crate::entities::decision_alert::Column::WorkItemId.is_not_null()).all(db).await?.into_iter().map(convert::decision).collect();
 
         let photos: HashMap<Uuid, Uuid> = SitePhotos::find()
             .all(db)

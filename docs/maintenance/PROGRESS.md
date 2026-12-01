@@ -4,8 +4,9 @@
 |---|---|---|
 | 0: Audit and baseline | **Approved** 2026-12-01 (D1 to D7 as recommended) | Done |
 | 1A: Workspace shell, classification, authorization | **Approved, committed** `d774029` (2026-12-01) | Done |
-| 1B: Maintenance foundation | **Implemented**, committed on `feature/workspaces`. See section 16. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
-| 2 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
+| 1B: Maintenance foundation | **Committed** `88a0888`; full regression 179/179. See sections 16 and 17. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
+| 2: Inspection encoding and the shared issue registry | **Implemented**, committed on `feature/workspaces`. See section 18. | Pre-approved |
+| 3 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -283,4 +284,32 @@ Packages made after 1A contain `domain_*` keys and won't restore into a pre-1A b
 | `cargo test -p shared -p backend` | **57 passed** (41 backend, 16 shared, incl. the overlap, due-date, serial, VIP-block and deny-by-default tests) |
 | `node scripts/build.mjs` | OK |
 | `24-workspaces` + `25-maintenance-foundation` | **14/14 passed** |
-| Full regression | Run in the background after the commit; result recorded in section 17 |
+| Full regression | **179 passed / 0 failed** (33.3 min, all 25 spec files). See section 17. |
+
+## 17. Phase 1B regression (2026-12-02)
+
+`npx playwright test` on the committed 1B tree (`88a0888`): **179 passed / 0 failed**, 33.3 min. Workspaces stay off for specs 1 to 23, so they confirm that Construction is unchanged.
+
+## 18. Phase 2: inspection encoding and the shared issue registry (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261204_000013_inspections_concerns`, additive. `decision_alerts.work_item_id` becomes nullable and gains nullable `domain` and `origin` columns. New tables: `maint_concern_details` (1:1 with the issue; SM-F02 serial unique when present), `maint_concern_events` (append-only history), `maint_inspections` (one row per form revision), `maint_inspection_answers`. `down()` deletes the project-less rows before restoring NOT NULL. Included in packages and in Clear data; packages from `000011` and `000012` still restore. |
+| One issue registry (D4) | A maintenance concern is a `decision_alerts` row with no project, `domain = Maintenance` and `origin = Paper`, plus its details row. Every Construction list, count and status query filters `work_item_id IS NOT NULL`, so concerns never appear in Construction, in the owner's view, or in Construction reports. Construction report formats are unchanged. |
+| Permissions | `EncodeInspections`, `ReviewInspections`, `ManageIssues`. Denied by default; never effective for VIP. |
+| Encoding | Only a returned paper form can be encoded, under the encoder's own account. "Blank is not OK": N/A and Not inspected need the reason written on the form; a defect needs an observation. Drafts save idempotently with an optimistic version (409 on a stale edit). Times can't be in the future. Submitting needs the inspector and the start time; the form and the inspection become Encoded. |
+| Defects to concerns | Each defect either links to an open concern a person picked (same place suggestions; never automatic), joins the concern of the same SM-F02 slip, or opens a new concern (P3 unless a priority was written). The observation, form serial and line stay on the concern's history. |
+| Review | Never by the encoder (403). Returning needs a reason; the correction is a new revision and the original is kept. |
+| Concerns | SM-F02 slips are encoded once (409 on a repeat serial). Triage sets priority, owner and target; changing the priority or an existing target needs a reason, and every change is in the history. **Send to owner** is explicit (ManageIssues plus PublishDecisions), links a project and puts the issue in the existing office review queue as a draft; nothing is published automatically and the maintenance status is unchanged. |
+| UI | **Inspections** (to encode, submitted, accepted; the encoder modal mirrors the paper lines) and **Concerns** (list, new SM-F02 slip, detail with observations, history and triage). The send-to-owner action is API-only in this phase. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **60 passed** (41 backend, 19 shared, incl. the checklist-answer rules) |
+| `node scripts/build.mjs` | OK |
+| `24` + `25` + `26-inspections-concerns` | First run 19/20: the encoder UI test typed today 08:00, which was still in the future before 08:00 local, and the server correctly refused it. The test now uses yesterday. Re-run: spec 26 **6/6 passed**. |
+| Full regression | Run after the commit; result recorded in the next section. |
+
+Phase 3 and 4 shared types and permissions (`AssignWork`, `LogWork`, `VerifyWork`, `ManagePlans`, `RecordReadings`) are already in `shared`, because the frontend and backend read lists are shared. Their routes, pages and migrations are not registered in this commit.

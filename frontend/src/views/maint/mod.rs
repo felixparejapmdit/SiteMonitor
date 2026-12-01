@@ -9,14 +9,29 @@ use uuid::Uuid;
 
 use crate::state::{use_app, AppState};
 
+pub mod concerns;
 pub mod forms;
+pub mod inspections;
 pub mod monitors;
 
 /// Bumped by live updates (`DataScope::Maintenance`) so the pages reload.
 pub static EPOCH: GlobalSignal<u32> = Signal::global(|| 0);
 
 /// Seeing any maintenance page needs one of these.
-pub const READERS: [Permission; 4] = [Permission::ViewMaintenance, Permission::AssignMonitors, Permission::ManageInspectionTemplates, Permission::IssueForms];
+pub const READERS: [Permission; 12] = [
+    Permission::ViewMaintenance,
+    Permission::AssignMonitors,
+    Permission::ManageInspectionTemplates,
+    Permission::IssueForms,
+    Permission::EncodeInspections,
+    Permission::ReviewInspections,
+    Permission::ManageIssues,
+    Permission::AssignWork,
+    Permission::LogWork,
+    Permission::VerifyWork,
+    Permission::ManagePlans,
+    Permission::RecordReadings,
+];
 
 pub fn can_read(app: AppState) -> bool {
     READERS.iter().any(|p| app.can(*p))

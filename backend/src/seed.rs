@@ -68,6 +68,7 @@ pub async fn seed_if_empty(db: &DatabaseConnection, admin_password: Option<&str>
 const ESTATE_TABLES: &str = "equipment_reservations, asset_transfer_logs, photo_call_outs, site_photos, decision_alerts, \
      executive_handover_reports, estate_agenda_items, notifications, manpower_ledger_entries, timeline_event_records, \
      project_phases, work_items, assets, spatial_areas, base_map_versions, domain_reviews, domain_changes, \
+     maint_inspection_answers, maint_inspections, maint_concern_events, maint_concern_details, \
      maint_form_events, maint_forms, maint_serials, maint_occurrences, maint_schedules, maint_templates, maint_monitor_assignments";
 
 /// The workforce merged from Service 5: people, every list (duty, attendance,
@@ -697,7 +698,7 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
     // ------------------------------------------------------------ decisions
     decision_alert::ActiveModel {
         id: Set(Uuid::new_v4()),
-        work_item_id: Set(parking),
+        work_item_id: Set(Some(parking)),
         area_id: Set(hall),
         urgency: Set(enc(&UrgencyLevel::High)),
         category: Set(enc(&AlertCategory::MaterialDelay)),
@@ -712,12 +713,14 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
         photo_url: Set(None),
         reported_by: Set(None),
         office_note: Set(None),
+        domain: Set(None),
+        origin: Set(None),
     }
     .insert(&txn)
     .await?;
     decision_alert::ActiveModel {
         id: Set(Uuid::new_v4()),
-        work_item_id: Set(pool_clean),
+        work_item_id: Set(Some(pool_clean)),
         area_id: Set(pool),
         urgency: Set(enc(&UrgencyLevel::Standard)),
         category: Set(enc(&AlertCategory::RoutineUpdate)),
@@ -732,12 +735,14 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
         photo_url: Set(None),
         reported_by: Set(None),
         office_note: Set(None),
+        domain: Set(None),
+        origin: Set(None),
     }
     .insert(&txn)
     .await?;
     decision_alert::ActiveModel {
         id: Set(Uuid::new_v4()),
-        work_item_id: Set(roof),
+        work_item_id: Set(Some(roof)),
         area_id: Set(villa2),
         urgency: Set(enc(&UrgencyLevel::High)),
         category: Set(enc(&AlertCategory::DesignDecision)),
@@ -752,6 +757,8 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
         photo_url: Set(None),
         reported_by: Set(Some(monitor)),
         office_note: Set(None),
+        domain: Set(None),
+        origin: Set(None),
     }
     .insert(&txn)
     .await?;

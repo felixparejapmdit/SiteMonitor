@@ -59,12 +59,23 @@ pub enum Permission {
     AssignMonitors,
     ManageInspectionTemplates,
     IssueForms,
+    EncodeInspections,
+    ReviewInspections,
+    ManageIssues,
+    AssignWork,
+    LogWork,
+    VerifyWork,
+    ManagePlans,
+    RecordReadings,
 }
 
 use Permission::*;
 
 /// Internal maintenance permissions: denied by default, and never effective for the owner.
-pub const MAINTENANCE: [Permission; 4] = [ViewMaintenance, AssignMonitors, ManageInspectionTemplates, IssueForms];
+pub const MAINTENANCE: [Permission; 12] = [
+    ViewMaintenance, AssignMonitors, ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork,
+    VerifyWork, ManagePlans, RecordReadings,
+];
 
 /// Permissions grouped the way the access matrix shows them.
 pub const GROUPS: &[(&str, &[Permission])] = &[
@@ -84,12 +95,13 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 33] = [
+    pub const ALL: [Permission; 41] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
         ManageSignatories, PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
         ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance, ViewMaintenance, AssignMonitors,
-        ManageInspectionTemplates, IssueForms,
+        ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork, VerifyWork,
+        ManagePlans, RecordReadings,
     ];
 
     pub fn is_maintenance(self) -> bool {
@@ -131,6 +143,14 @@ impl Permission {
             AssignMonitors => "Assign zone monitors",
             ManageInspectionTemplates => "Checklists & inspection schedules",
             IssueForms => "Issue & reconcile paper forms",
+            EncodeInspections => "Encode inspections & concerns",
+            ReviewInspections => "Review encoded inspections",
+            ManageIssues => "Triage maintenance concerns",
+            AssignWork => "Create & assign work orders",
+            LogWork => "Record work done & materials",
+            VerifyWork => "Verify completed work",
+            ManagePlans => "Preventive plans, asset profiles & limits",
+            RecordReadings => "Record readings & service logs",
         }
     }
 
@@ -169,6 +189,14 @@ impl Permission {
             AssignMonitors => "Assign, end and review zone and sub-zone monitors (effective-dated; history is kept).",
             ManageInspectionTemplates => "Create and publish checklist versions and set inspection schedules.",
             IssueForms => "Generate inspections, issue and reprint numbered forms, and record returned, void and missing forms.",
+            EncodeInspections => "Encode returned checklists (SM-F01) and concern slips (SM-F02) exactly as written on paper.",
+            ReviewInspections => "Accept encoded inspections or return them for correction (never your own).",
+            ManageIssues => "Set priority, owner and target date for maintenance concerns, and send one to the owner's decision queue when needed.",
+            AssignWork => "Create work orders for concerns, assign the lead and crew, move work between stages, cancel (with approval) and reopen.",
+            LogWork => "Record each person's actual contribution (SM-F05) and the materials used.",
+            VerifyWork => "Record an independent verification (SM-F06). Nobody verifies work they did or led.",
+            ManagePlans => "Set up preventive maintenance plans, equipment maintenance profiles and the limits a qualified operator approved.",
+            RecordReadings => "Record pool, elevator and utility readings (SM-F08/09/10), service, breakdowns and returns to service.",
         }
     }
 

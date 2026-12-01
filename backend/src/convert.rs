@@ -146,7 +146,8 @@ pub fn ledger(m: manpower_ledger_entry::Model) -> ManpowerLedgerEntry {
 pub fn decision(m: decision_alert::Model) -> DecisionAlert {
     DecisionAlert {
         id: m.id,
-        work_item_id: m.work_item_id,
+        // Only project reports reach the Construction screens (they filter on a project).
+        work_item_id: m.work_item_id.unwrap_or_default(),
         area_id: m.area_id,
         urgency: dec(&m.urgency),
         category: dec(&m.category),

@@ -22,10 +22,12 @@ use crate::error::{AppError, AppResult};
 use crate::services::{all_areas, workforce_zones};
 use crate::state::{AppState, CurrentUser};
 
+pub mod concerns;
 pub mod foundation;
+pub mod inspections;
 
 pub fn routes() -> Router<AppState> {
-    foundation::routes()
+    foundation::routes().merge(concerns::routes()).merge(inspections::routes())
 }
 
 // ------------------------------------------------------------------ SQL helpers
@@ -80,6 +82,19 @@ pub(crate) async fn update<T: Serialize>(db: &impl ConnectionTrait, table: &str,
         vals.push(ver.into());
     }
     if db.execute(st(&sql, vals)).await?.rows_affected() == 0 {
+        return Err(AppError::Conflict("Someone else changed this record. Reload it and try again.".into()));
+    }
+    Ok(())
+}
+
+/// `update` for tables keyed by another column (e.g. a 1:1 extension keyed by
+/// `issue_id`), always with an optimistic version check.
+pub(crate) async fn update_where<T: Serialize>(db: &impl ConnectionTrait, table: &str, key: &str, id: Uuid, v: &T, expect_version: i32) -> AppResult<()> {
+    let j = serde_json::to_value(v).map_err(internal)?;
+    let cols: Vec<String> = j.as_object().map(|o| o.keys().filter(|k| k.as_str() != key).cloned().collect()).unwrap_or_default();
+    let set = cols.iter().map(|c| format!("{c} = r.{c}")).collect::<Vec<_>>().join(", ");
+    let sql = format!("UPDATE {table} t SET {set} FROM jsonb_populate_record(NULL::{table}, $1) r WHERE t.{key} = $2 AND t.version = $3");
+    if db.execute(st(&sql, vec![j.into(), id.into(), expect_version.into()])).await?.rows_affected() == 0 {
         return Err(AppError::Conflict("Someone else changed this record. Reload it and try again.".into()));
     }
     Ok(())

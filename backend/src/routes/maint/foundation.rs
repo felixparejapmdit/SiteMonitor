@@ -40,7 +40,20 @@ pub fn routes() -> Router<AppState> {
         .route("/maintenance/forms/{id}/events", get(form_events))
 }
 
-const READERS: &[Permission] = &[Permission::ViewMaintenance, Permission::AssignMonitors, Permission::ManageInspectionTemplates, Permission::IssueForms];
+pub(crate) const READERS: &[Permission] = &[
+    Permission::ViewMaintenance,
+    Permission::AssignMonitors,
+    Permission::ManageInspectionTemplates,
+    Permission::IssueForms,
+    Permission::EncodeInspections,
+    Permission::ReviewInspections,
+    Permission::ManageIssues,
+    Permission::AssignWork,
+    Permission::LogWork,
+    Permission::VerifyWork,
+    Permission::ManagePlans,
+    Permission::RecordReadings,
+];
 
 // ------------------------------------------------------------------ monitors
 

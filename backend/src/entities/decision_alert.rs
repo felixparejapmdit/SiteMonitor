@@ -6,7 +6,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    pub work_item_id: Uuid,
+    /// `None` for a maintenance concern, which belongs to a zone, not a project.
+    pub work_item_id: Option<Uuid>,
     pub area_id: Uuid,
     pub urgency: String,
     pub category: String,
@@ -21,6 +22,8 @@ pub struct Model {
     pub photo_url: Option<String>,
     pub reported_by: Option<Uuid>,
     pub office_note: Option<String>,
+    pub domain: Option<String>,
+    pub origin: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
