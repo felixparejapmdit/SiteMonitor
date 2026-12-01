@@ -8,8 +8,9 @@
 | 2: Inspection encoding and the shared issue registry | **Committed** `5cc3173`; full regression 185/185. See section 18. | Pre-approved |
 | 3: Work orders and accountability | **Committed** `445ebdb`. See section 19. | Pre-approved |
 | 4: Preventive maintenance and specialized equipment | **Committed** `8fe4eac`; full regression (3 and 4) 193/193. See sections 20 and 21. | Pre-approved |
-| 5: Emergency response and Overnight Duty | **Committed** on `feature/workspaces`. See section 22. | Pre-approved |
-| 6 and 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
+| 5: Emergency response and Overnight Duty | **Committed** `3d5fb42`. See section 22. | Pre-approved |
+| 6: Alerts, dashboard and report snapshots | **Committed** on `feature/workspaces`. See section 23. | Pre-approved |
+| 7: Security, backup and readiness | In progress | Production/NAS deployment still needs explicit approval | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -386,3 +387,24 @@ Phase 3 and 4 shared types and permissions (`AssignWork`, `LogWork`, `VerifyWork
 | Found before testing | Overnight Duty and personnel records are encrypted at rest, so filtering them in SQL (`data->>'dateStr'`) would never match. The roster (and the Phase 6 vacant-post rule) read them through the workforce service instead. |
 
 Follow-up (not blocking): when a dialog opened on top of another closes, focus should return to the one underneath so Escape keeps working from the keyboard.
+
+## 23. Phase 6: alerts, dashboard and report snapshots (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261208_000017_alerts_snapshots`, additive: `maint_alerts` (unique `rule:record:window` key; a snooze must carry a reason) and `maint_report_snapshots` (unique kind and period). In packages and Clear data; packages from `000016` restore. |
+| Rules | Missed inspection; concern not yet triaged; concern past its target date; work order with no progress for a week; completed work not verified after two days; service due within 7 days; certificate expiring within 30 days; reading outside limits with no retest; missed preventive task; incident open for more than 12 hours; Overnight Duty post with fewer people than it needs tonight. |
+| Alert life | One alert per rule, record and window, ever (re-running finds nothing new). The escalation level counts whole acknowledgment-target periods since the condition began (escalating never resets the age), up to 3, and stops once someone acknowledges it. Snoozing needs a reason and lasts at most 7 days; P1 alerts can't be snoozed. When the condition clears, the alert is resolved and kept. |
+| Targets | Proposed P1 5 min, P2 30 min, P3 1 day, P4 3 days, stored in the estate settings (`maint_alert_targets`; defaults apply to existing settings). |
+| Who sees what | Alerts follow the zone scope; incident alerts need the incident permissions. Alerts stay on the maintenance page and refresh live over the WebSocket; they are not sent through the role-wide notification centre, which would show them to Construction-only office staff. |
+| Scheduler | The existing minute tick gains a maintenance block, only while the workspaces module is on: a sweep every five minutes, and snapshots at 06:00 (plus the week on Mondays and the month on the 1st) and 18:00. The 00:00, 07:00, 07:30 and 17:00 jobs are unchanged. |
+| Snapshots | Frozen estate-wide counts (concerns by priority, overdue, closed; work orders open, awaiting verification, closed; inspections due, encoded, missed; preventive due, done, missed; incidents; readings outside limits; equipment out of service; live and escalated alerts). One per period, whether taken by the scheduler or the office's "take now". Office only: zone-limited monitors don't read estate-wide counts. Construction reports are untouched. |
+| UI | **Alerts & reports**: today's counts, alerts with acknowledge, snooze (with a reason) and a link to the record, "Check now", and snapshots with an A4 print. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **65 passed** (41 backend, 24 shared, incl. escalation age, snapshot periods and snooze expiry) |
+| `node scripts/build.mjs` | OK |
+| `24` to `30` | **36/36 passed** on the first run |

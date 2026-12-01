@@ -684,6 +684,9 @@ pub struct EstateSettings {
     /// default: while off every page shows all work as before.
     #[serde(default)]
     pub workspaces_enabled: bool,
+    /// Maintenance alert acknowledgment targets by priority.
+    #[serde(default)]
+    pub maint_alert_targets: crate::maint_alerts::AlertTargets,
 }
 
 impl Default for EstateSettings {
@@ -708,6 +711,7 @@ impl Default for EstateSettings {
             event_type_labels: Default::default(),
             clinic_enabled: false,
             workspaces_enabled: false,
+            maint_alert_targets: Default::default(),
         }
     }
 }

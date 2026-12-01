@@ -84,6 +84,8 @@ pub enum Route {
         MaintEquipmentCare {},
         #[route("/maintenance/emergency")]
         MaintEmergency {},
+        #[route("/maintenance/alerts-reports")]
+        MaintAlertsReports {},
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
 }
@@ -383,6 +385,7 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             }
             // Maintenance's own pages, for people with a maintenance permission.
             if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
+                v.push(item(Route::MaintAlertsReports {}, "Alerts & reports", "bell", here, Hue::Rose));
                 v.push(item(Route::MaintMonitors {}, "Monitor assignments", "users", here, Hue::Teal));
                 v.push(item(Route::MaintForms {}, "Paper forms", "archive", here, Hue::Indigo));
                 v.push(item(Route::MaintInspections {}, "Inspections", "check", here, Hue::Emerald));
@@ -1146,6 +1149,11 @@ fn MaintEquipmentCare() -> Element {
 #[component]
 fn MaintEmergency() -> Element {
     rsx! { views::maint::incidents::EmergencyPage {} }
+}
+
+#[component]
+fn MaintAlertsReports() -> Element {
+    rsx! { views::maint::overview::AlertsReportsPage {} }
 }
 
 #[component]

@@ -60,6 +60,17 @@ async fn tick(state: &AppState) {
     if now == settings.digest_time {
         log_run(run(state, AutomationJob::VipDailyDigest).await);
     }
+    // Maintenance has its own jobs (the ones above are unchanged): alerts every
+    // five minutes, report snapshots at 06:00 and 18:00.
+    if settings.workspaces_enabled {
+        if Local::now().minute() % 5 == 0 {
+            match crate::routes::maint::alerts::sweep(state).await {
+                Ok(summary) => tracing::debug!(%summary, "maintenance alert sweep"),
+                Err(e) => tracing::warn!(error = %e, "maintenance alert sweep failed"),
+            }
+        }
+        crate::routes::maint::alerts::scheduled_snapshots(state, &now).await;
+    }
 }
 
 /// Parses a saved "HH:MM" into (hour, minute).

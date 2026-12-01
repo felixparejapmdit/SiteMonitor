@@ -22,6 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::services::{all_areas, workforce_zones};
 use crate::state::{AppState, CurrentUser};
 
+pub mod alerts;
 pub mod concerns;
 pub mod foundation;
 pub mod incidents;
@@ -30,7 +31,7 @@ pub mod assets;
 pub mod work;
 
 pub fn routes() -> Router<AppState> {
-    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes())
+    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes()).merge(alerts::routes())
 }
 
 // ------------------------------------------------------------------ SQL helpers

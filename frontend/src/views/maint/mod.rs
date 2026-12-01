@@ -15,6 +15,7 @@ pub mod forms;
 pub mod incidents;
 pub mod inspections;
 pub mod monitors;
+pub mod overview;
 pub mod work;
 
 /// Bumped by live updates (`DataScope::Maintenance`) so the pages reload.

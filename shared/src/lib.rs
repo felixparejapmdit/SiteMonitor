@@ -8,6 +8,7 @@ pub mod api;
 pub mod geometry;
 pub mod incidents;
 pub mod labels;
+pub mod maint_alerts;
 pub mod maintenance;
 pub mod models;
 pub mod ws;
