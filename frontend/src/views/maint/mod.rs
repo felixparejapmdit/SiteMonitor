@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::state::{use_app, AppState};
 
+pub mod assets;
 pub mod concerns;
 pub mod forms;
 pub mod inspections;

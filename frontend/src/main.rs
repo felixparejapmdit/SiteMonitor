@@ -80,6 +80,8 @@ pub enum Route {
         MaintConcerns {},
         #[route("/maintenance/work-orders")]
         MaintWorkOrders {},
+        #[route("/maintenance/equipment-care")]
+        MaintEquipmentCare {},
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
 }
@@ -384,6 +386,7 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
                 v.push(item(Route::MaintInspections {}, "Inspections", "check", here, Hue::Emerald));
                 v.push(item(Route::MaintConcerns {}, "Concerns", "alert", here, Hue::Rose));
                 v.push(item(Route::MaintWorkOrders {}, "Work orders", "wrench", here, Hue::Amber));
+                v.push(item(Route::MaintEquipmentCare {}, "Equipment care", "battery", here, Hue::Sky));
             }
             const SHARED: &str = "Shared services";
             if app.can(Permission::ManageMap) {
@@ -1128,6 +1131,11 @@ fn MaintConcerns() -> Element {
 #[component]
 fn MaintWorkOrders() -> Element {
     rsx! { views::maint::work::WorkOrdersPage {} }
+}
+
+#[component]
+fn MaintEquipmentCare() -> Element {
+    rsx! { views::maint::assets::EquipmentCarePage {} }
 }
 
 #[component]

@@ -6,8 +6,9 @@
 | 1A: Workspace shell, classification, authorization | **Approved, committed** `d774029` (2026-12-01) | Done |
 | 1B: Maintenance foundation | **Committed** `88a0888`; full regression 179/179. See sections 16 and 17. | Pre-approved by owner ("approved all phase … proceed to phase 2 to phase 7 after the phase 1B") |
 | 2: Inspection encoding and the shared issue registry | **Committed** `5cc3173`; full regression 185/185. See section 18. | Pre-approved |
-| 3: Work orders and accountability | **Committed** on `feature/workspaces`. See section 19. | Pre-approved |
-| 4 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
+| 3: Work orders and accountability | **Committed** `445ebdb`. See section 19. | Pre-approved |
+| 4: Preventive maintenance and specialized equipment | **Committed** on `feature/workspaces`. See section 20. | Pre-approved |
+| 5 to 7 | In progress, one commit per phase | Pre-approved; production/NAS deployment still needs explicit approval |
 
 Spec: `WORKSPACE_ARCHITECTURE.md` (governs), `PLAN.md`, `PAPER_FORMS.md`, `CLAUDE_INTEGRATION.md`.
 
@@ -335,3 +336,24 @@ Phase 3 and 4 shared types and permissions (`AssignWork`, `LogWork`, `VerifyWork
 | `node scripts/build.mjs` | OK |
 | `24` to `27` | 24 to 26: **20/20**. 27: first run failed in the test itself (it read `row.order.id`, but the row flattens the order into `row.id`); after fixing the test, **4/4 passed**. |
 | Full regression | Deferred to the Phase 4 build, to cover Phases 3 and 4 together. |
+
+## 20. Phase 4: preventive maintenance and specialized equipment (2026-12-02)
+
+| Area | Change |
+|---|---|
+| Schema | `m20261206_000015_preventive_assets`, additive: `maint_asset_profiles` (1:1 with the shared equipment registry), `maint_reading_limits` (versioned), `maint_readings`, `maint_service_records`, `maint_pm_plans`, `maint_pm_occurrences` (unique key per plan and day). In packages and Clear data; packages from `000014` restore. |
+| Equipment stays canonical | Pools, elevators, UPS, gensets and water purification are the existing Equipment records plus a maintenance profile (kind, indoor or outdoor pool, model, contractor, certificate, next service). No second registry. |
+| Limits | No built-in "safe" values. Each set of limits is approved by a named qualified operator, versioned, and applies to readings from then on; earlier readings keep the version they were checked against. Suggested parameters per kind (indoor pools: humidity; outdoor pools: stabilizer) are only prompts. |
+| Readings | Recorded as written (operator, time, values, observations, chemical additions, form serial) and never corrected. Values outside the limits in force are flagged for a retest and follow-up; a retest must follow a reading of the same equipment. Not in the future; numbers only. |
+| Service and status | Service, inspection, breakdown, return to service and certificate records. A breakdown takes the equipment out of service; only a return to service with a named authorizer puts it back, and the profile form can't change that status. Certificates update the profile's number and expiry. Nothing controls equipment. |
+| Preventive plans | Plans by zone (and optionally equipment) with an interval, a window and a qualified role. Tasks are generated once per plan and day (re-running creates nothing new); tasks past their window are marked Missed and kept, and can still be recorded as done late. Deferring needs a reason. Disruptive plans are flagged when a task falls on a Quiet Day (the owner's booked occasions); emergencies are handled outside plans. |
+| UI | **Equipment care**: equipment with kind, zone, next service and certificate (amber within 30 days, red when past), out-of-service flag and last reading; a card per item with the profile, approved limits, a reading form (SM-F08/09/10), service records and history. **Preventive plans** tab: add a plan, generate the next 30 days, tasks with done (by whom) and defer. |
+
+**Verification:**
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **60 passed** (incl. `limits_and_pm_dates`) |
+| `node scripts/build.mjs` | OK |
+| `24` to `28` | 24 to 27: **21/21**. 28: first run failed in the test setup (`/api/assets` returns `{ assets: [...] }`); after fixing the test, **4/4 passed**. |
+| Full regression (Phases 3 and 4) | Running after this commit; result recorded in section 21. |
