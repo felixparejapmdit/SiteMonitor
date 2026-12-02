@@ -289,7 +289,7 @@ fn StaffHome() -> Element {
             // -------------------------------------------- notices
             if !other_notices.is_empty() {
                 section {
-                    h2 { class: "section-title mb-3", "Notices" }
+                    h2 { class: "section-title mb-3", "data-testid": "notices-title", "Notices ({other_notices.len()} open)" }
                     div { class: "space-y-2",
                         for n in other_notices.into_iter().take(6) {
                             NoticeRow { key: "{n.id}", notice: n }
@@ -459,7 +459,14 @@ fn NoticeRow(notice: Notification) -> Element {
         div { class: "card px-4 py-3 flex items-start gap-3 fade-in", "data-testid": "notice-row",
             span { class: "mt-0.5 text-muted", Icon { name: match notice.kind { NotificationKind::DeadlineWarning => "clock", _ => "bell" } } }
             div { class: "flex-1 min-w-0",
-                p { class: "text-[15px] font-medium", "{notice.title}" }
+                p { class: "text-[15px] font-medium", "{notice.title}"
+                    // With workspaces on, each notice says which workspace it belongs to.
+                    if app.workspaces_on() {
+                        span { class: "pill text-xs ml-2 align-middle", "data-testid": "notice-domain",
+                            {notice.domain.map(|d| d.label()).unwrap_or("Shared")}
+                        }
+                    }
+                }
                 p { class: "text-sm text-muted mt-0.5", "{notice.body}" }
                 if !notice.lines.is_empty() {
                     p { class: "text-xs text-muted mt-1", "{notice.lines.join(\" · \")}" }

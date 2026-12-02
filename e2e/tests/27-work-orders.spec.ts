@@ -79,7 +79,7 @@ test("a work order covers concerns; assignment alone is not participation", asyn
   expect(full.row.contributors, "nobody has worked yet").toEqual([]);
   expect(await concernStatus(request, 0)).toBe("Assigned");
 
-  const early = await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { version: wo.version } });
+  const early = await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { results: "Done", version: wo.version } });
   expect(early.status(), "no recorded contribution, no completion").toBe(400);
   expect(await early.text()).toContain("SM-F05");
 
@@ -99,7 +99,9 @@ test("a work order covers concerns; assignment alone is not participation", asyn
   expect((await request.post(`/api/maintenance/work-orders/${wo.id}/materials`, { data: { item: "Washer", quantity: 0, unit: "pc" } })).status()).toBe(400);
   expect((await request.post(`/api/maintenance/work-orders/${wo.id}/materials`, { data: { item: "Washer", quantity: 2, unit: "pc" } })).ok()).toBeTruthy();
 
-  const done = await (await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { version: moved.row.version } })).json();
+  expect((await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { version: moved.row.version } })).status(), "SM-F05 results are required").toBe(400);
+  const done = await (await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { results: "Washer replaced; hinge refitted", version: moved.row.version } })).json();
+  expect(done.row.completion_results).toBe("Washer replaced; hinge refitted");
   expect(done.row.status).toBe("AwaitingVerification");
   expect(await concernStatus(request, 0)).toBe("AwaitingVerification");
   wo.version = done.row.version;
@@ -120,9 +122,14 @@ test("verification is independent: not by a contributor or the lead, not recorde
   expect(back.row).toMatchObject({ status: "FailedVerification", status_reason: "Still dripping" });
   expect(await concernStatus(request, 0)).toBe("InProgress");
 
-  const again = await (await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { version: back.row.version } })).json();
+  const stale = await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { results: "Tightened", version: back.row.version } });
+  expect(stale.status(), "the corrective work must be recorded first").toBe(400);
+  expect(await stale.text()).toContain("corrective");
+  expect((await request.post(`/api/maintenance/work-orders/${wo.id}/logs`, { data: { worker_id: crew.id, task: "Tightened the fitting", started_at: hoursAgo(1), ended_at: hoursAgo(0.5) } })).ok()).toBeTruthy();
+  const again = await (await request.post(`/api/maintenance/work-orders/${wo.id}/complete`, { data: { results: "Fitting tightened", version: back.row.version } })).json();
   wo.version = again.row.version;
-  const passed = await request.post(`/api/maintenance/work-orders/${wo.id}/verify`, as({ verifier_worker_id: verifier.id, passed: true, criteria: "No drip after 10 minutes" }));
+  expect((await request.post(`/api/maintenance/work-orders/${wo.id}/verify`, as({ verifier_worker_id: verifier.id, passed: true, criteria: "No drip" }))).status(), "a pass records the tests").toBe(400);
+  const passed = await request.post(`/api/maintenance/work-orders/${wo.id}/verify`, as({ verifier_worker_id: verifier.id, passed: true, criteria: "No drip after 10 minutes", tests: "Ran the tap for 10 minutes" }));
   expect(passed.ok(), await passed.text()).toBeTruthy();
   const closed = await passed.json();
   expect(closed.row.status).toBe("Closed");
@@ -145,7 +152,7 @@ test("reopening keeps the history; cancelling needs a reason and an approver; th
   const cancelled = await (await request.post(`/api/maintenance/work-orders/${wo.id}/cancel`, { data: { reason: "Replaced by a contractor job", version: reopened.row.version } })).json();
   expect(cancelled.row.status).toBe("Cancelled");
   expect(cancelled.row.cancel_approved_by).toBeTruthy();
-  expect(await concernStatus(request, 0), "a cancelled order doesn't close its concern").toBe("InProgress");
+  expect(await concernStatus(request, 0), "with its only work cancelled, an unowned concern goes back to Open (and its alert)").toBe("Open");
 
   const logs = await (await request.get(`/api/maintenance/work-logs?worker=${people[1].id}`)).json();
   expect(logs.map((l: { wo_number: string }) => l.wo_number)).toContain(cancelled.row.wo_number);

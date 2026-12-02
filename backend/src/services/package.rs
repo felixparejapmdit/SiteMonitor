@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+use sea_orm::{AccessMode, ConnectionTrait, DatabaseBackend, DatabaseConnection, IsolationLevel, Statement, TransactionTrait};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -73,14 +73,60 @@ const TABLES: &[&str] = &[
     "maint_turnovers",
     "maint_alerts",
     "maint_report_snapshots",
+    "maint_consolidations",
 ];
 
 /// Older package schemas that restore safely into this one: the newer columns
-/// are additive and nullable, and workspaces are reclassified after restoring.
-const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents"];
+/// are additive and nullable or have a default (a restore names only the columns
+/// a package carries, so the others take their defaults), and workspaces are
+/// reclassified after restoring.
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots"];
 
 /// Columns that point at a login account.
-const USER_REFS: &[(&str, &str)] = &[("manpower_ledger_entries", "logged_by"), ("decision_alerts", "reported_by"), ("asset_transfer_logs", "moved_by"), ("site_photos", "uploaded_by")];
+/// Columns that record an account: rewritten to the local account when a
+/// package account matched a local one (a JSON list of accounts is rewritten item by item).
+const USER_REFS: &[(&str, &str)] = &[
+    ("manpower_ledger_entries", "logged_by"),
+    ("decision_alerts", "reported_by"),
+    ("asset_transfer_logs", "moved_by"),
+    ("site_photos", "uploaded_by"),
+    ("domain_reviews", "decided_by"),
+    ("domain_changes", "changed_by"),
+    ("maint_monitor_assignments", "approved_by"),
+    ("maint_monitor_assignments", "created_by"),
+    ("maint_templates", "created_by"),
+    ("maint_templates", "published_by"),
+    ("maint_schedules", "created_by"),
+    ("maint_forms", "issued_by"),
+    ("maint_form_events", "actor"),
+    ("maint_concern_details", "encoded_by"),
+    ("maint_concern_events", "actor"),
+    ("maint_inspections", "encoded_by"),
+    ("maint_inspections", "reviewed_by"),
+    ("maint_inspections", "encoders"),
+    ("maint_work_orders", "created_by"),
+    ("maint_work_orders", "completed_by"),
+    ("maint_work_orders", "cancel_approved_by"),
+    ("maint_work_logs", "recorded_by"),
+    ("maint_work_materials", "recorded_by"),
+    ("maint_verifications", "recorded_by"),
+    ("maint_work_events", "actor"),
+    ("maint_reading_limits", "recorded_by"),
+    ("maint_readings", "recorded_by"),
+    ("maint_service_records", "recorded_by"),
+    ("maint_pm_plans", "approved_by"),
+    ("maint_pm_plans", "created_by"),
+    ("maint_pm_occurrences", "recorded_by"),
+    ("maint_incidents", "created_by"),
+    ("maint_incident_events", "actor"),
+    ("maint_turnovers", "created_by"),
+    ("maint_turnovers", "acknowledged_by"),
+    ("maint_alerts", "acknowledged_by"),
+    ("maint_alerts", "snoozed_by"),
+    ("maint_report_snapshots", "taken_by"),
+    ("maint_report_snapshots", "approved_by"),
+    ("maint_consolidations", "recorded_by"),
+];
 
 fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)
@@ -90,6 +136,15 @@ async fn rows_of<C: ConnectionTrait>(db: &C, table: &str) -> AppResult<Value> {
     // Table names come only from the fixed lists above.
     let row = db.query_one(stmt(&format!("SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS j FROM {table} x"), vec![])).await?;
     Ok(row.and_then(|r| r.try_get::<Value>("", "j").ok()).unwrap_or(json!([])))
+}
+
+/// Puts back a table's package rows naming only the table columns they carry,
+/// so a column added since the package was made gets its default, not NULL.
+fn insert_rows_sql(table: &str, columns: &[String], rows: &[Value]) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let cols = columns.iter().filter(|c| rows.iter().any(|r| r.get(c.as_str()).is_some())).map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+    let t = quote(table);
+    format!("INSERT INTO {t} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{t}, $1)")
 }
 
 async fn schema<C: ConnectionTrait>(db: &C) -> AppResult<String> {
@@ -113,6 +168,9 @@ fn walk(dir: &Path, base: &Path, out: &mut Map<String, Value>) -> std::io::Resul
 
 /// Everything, unencrypted (the caller encrypts it with the passphrase).
 pub async fn build(db: &DatabaseConnection, upload_dir: &Path) -> AppResult<Value> {
+    // One consistent read: a write while the package is made can't split a parent from its rows.
+    let snap = db.begin_with_config(Some(IsolationLevel::RepeatableRead), Some(AccessMode::ReadOnly)).await?;
+    let db = &snap;
     let mut tables = Map::new();
     for t in TABLES.iter().chain(["estate_settings"].iter()) {
         tables.insert(t.to_string(), rows_of(db, t).await?);
@@ -187,16 +245,31 @@ pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> 
     let mut report = vec![];
     for t in TABLES {
         let mut rows = pkg["tables"][*t].as_array().cloned().unwrap_or_default();
-        for (table, col) in USER_REFS.iter().filter(|(table, _)| table == t) {
-            let _ = table;
+        for (_, col) in USER_REFS.iter().filter(|(table, _)| table == t) {
             for r in rows.iter_mut() {
-                if let Some(to) = r[*col].as_str().and_then(|from| map.get(from)) {
-                    r[*col] = json!(to);
+                let remapped = match &r[*col] {
+                    Value::String(from) => map.get(from.as_str()).map(|to| json!(to)),
+                    Value::Array(items) => Some(Value::Array(
+                        items.iter().map(|v| v.as_str().and_then(|from| map.get(from)).map(|to| json!(to)).unwrap_or_else(|| v.clone())).collect(),
+                    )),
+                    _ => None,
+                };
+                if let Some(v) = remapped {
+                    r[*col] = v;
                 }
             }
         }
         if !rows.is_empty() {
-            txn.execute(stmt(&format!("INSERT INTO {t} SELECT * FROM jsonb_populate_recordset(NULL::{t}, $1)"), vec![Value::Array(rows.clone()).into()])).await?;
+            let columns = txn
+                .query_all(stmt(
+                    "SELECT column_name::text AS c FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
+                    vec![(*t).into()],
+                ))
+                .await?
+                .iter()
+                .map(|r| r.try_get::<String>("", "c"))
+                .collect::<Result<Vec<_>, _>>()?;
+            txn.execute(stmt(&insert_rows_sql(t, &columns, &rows), vec![Value::Array(rows.clone()).into()])).await?;
         }
         report.push((t.to_string(), rows.len()));
     }
@@ -246,5 +319,17 @@ mod tests {
         assert!(safe_path(base, "/etc/passwd").is_none());
         assert!(safe_path(base, "photos/../../x").is_none());
         assert!(safe_path(base, "").is_none());
+    }
+
+    #[test]
+    fn restore_inserts_only_the_columns_a_package_carries() {
+        let columns: Vec<String> = ["id", "kind", "revision", "values"].map(String::from).to_vec();
+        // Made before `revision` existed, with a key this build no longer has.
+        let rows = vec![json!({ "id": "a", "kind": "Night", "values": {}, "dropped": 1 })];
+        assert_eq!(
+            insert_rows_sql("maint_report_snapshots", &columns, &rows),
+            r#"INSERT INTO "maint_report_snapshots" ("id", "kind", "values") SELECT "id", "kind", "values" FROM jsonb_populate_recordset(NULL::"maint_report_snapshots", $1)"#
+        );
+        assert!(insert_rows_sql("t", &["a\"b".into()], &[json!({ "a\"b": 1 })]).starts_with(r#"INSERT INTO "t" ("a""b")"#));
     }
 }

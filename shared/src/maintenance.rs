@@ -458,6 +458,9 @@ pub struct Inspection {
     pub reviewed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub correction_reason: String,
+    /// Every account that saved or submitted this revision: none of them may review it.
+    #[serde(default)]
+    pub encoders: Vec<Uuid>,
     #[serde(default)]
     pub version: i32,
 }
@@ -596,7 +599,7 @@ impl ConcernStatus {
             ConcernStatus::Open => "Open",
             ConcernStatus::Assigned => "Assigned",
             ConcernStatus::InProgress => "In progress",
-            ConcernStatus::AwaitingMaterials => "Awaiting materials",
+            ConcernStatus::AwaitingMaterials => "Waiting (materials, approval or contractor)",
             ConcernStatus::Mitigated => "Temporarily mitigated",
             ConcernStatus::AwaitingVerification => "Awaiting verification",
             ConcernStatus::Closed => "Closed",
@@ -652,9 +655,86 @@ pub struct ConcernDetail {
     pub target_date: Option<NaiveDate>,
     #[serde(default)]
     pub closed_at: Option<DateTime<Utc>>,
+    /// SM-F02: the SM-F01 serial the slip refers to, and who reviewed the slip.
+    #[serde(default)]
+    pub related_f01_serial: String,
+    #[serde(default)]
+    pub reviewer_name: String,
+    /// How a concern was closed without work (duplicate, not a defect, ...), with the reason.
+    #[serde(default)]
+    pub disposition: String,
+    #[serde(default)]
+    pub disposition_reason: String,
     #[serde(default)]
     pub version: i32,
 }
+
+/// One form on a zone consolidation (SM-F03).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConsolidationForm {
+    pub serial: String,
+    #[serde(default)]
+    pub due_on: Option<NaiveDate>,
+    pub status: String,
+    pub area_label: String,
+}
+
+/// A concern referred to on a zone consolidation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefectRef {
+    pub issue_id: Uuid,
+    pub title: String,
+    #[serde(default)]
+    pub f02_serial: String,
+    pub priority: Priority,
+    pub status: ConcernStatus,
+}
+
+/// What the register shows for a zone and period: what the zone monitor
+/// checks, signs and submits on SM-F03.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ConsolidationSummary {
+    pub area_label: String,
+    pub expected: i32,
+    pub received: i32,
+    pub missing: i32,
+    pub forms: Vec<ConsolidationForm>,
+    pub defect_refs: Vec<DefectRef>,
+    /// Open P1 and P2 concerns in the zone (proposed unresolved risks).
+    pub open_risks: Vec<DefectRef>,
+}
+
+/// SM-F03 as endorsed and submitted by the zone monitor (the counts and
+/// references are frozen when it is recorded).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Consolidation {
+    pub id: Uuid,
+    pub area_id: Uuid,
+    pub period_from: NaiveDate,
+    pub period_to: NaiveDate,
+    pub zone_monitor_name: String,
+    #[serde(default)]
+    pub zone_monitor_worker_id: Option<Uuid>,
+    pub expected: i32,
+    pub received: i32,
+    pub missing: i32,
+    #[serde(default)]
+    pub forms: Vec<ConsolidationForm>,
+    #[serde(default)]
+    pub defect_refs: Vec<DefectRef>,
+    #[serde(default)]
+    pub unresolved_risks: String,
+    #[serde(default)]
+    pub endorsement: String,
+    pub submitted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub recorded_by: Option<Uuid>,
+    #[serde(default = "now")]
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Authorized ways to close a concern without a verified work order.
+pub const DISPOSITIONS: [&str; 4] = ["Duplicate", "Not a defect", "Resolved without a work order", "No longer applicable"];
 
 /// A concern as the Concerns page shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -735,6 +815,11 @@ pub struct NewConcern {
     pub f02_serial: String,
     #[serde(default)]
     pub received_at: Option<DateTime<Utc>>,
+    /// The SM-F01 serial written on the slip, and the reviewer who signed it.
+    #[serde(default)]
+    pub related_f01_serial: String,
+    #[serde(default)]
+    pub reviewer_name: String,
 }
 
 /// The paper rules for one checklist line.
@@ -849,6 +934,9 @@ pub struct WorkOrder {
     pub cancel_approved_by: Option<Uuid>,
     #[serde(default)]
     pub reopen_count: i32,
+    /// SM-F05: deviations and results written at completion.
+    #[serde(default)]
+    pub completion_results: String,
     #[serde(default)]
     pub version: i32,
 }
@@ -969,11 +1057,18 @@ pub struct NewWorkOrder {
 }
 
 /// A concern's status from its work orders: in progress while any is worked,
-/// awaiting verification once all are done, closed once all are verified.
-pub fn concern_status_from(orders: &[WorkStatus], current: ConcernStatus) -> ConcernStatus {
+/// waiting while one waits, awaiting verification once all are done, closed
+/// once all are verified. With no live work order (none yet, or all
+/// cancelled), it goes back to Assigned when it has a triaged owner, else Open.
+/// An order still awaiting assessment has no lead, so it doesn't count as assigned.
+pub fn concern_status_from(orders: &[WorkStatus], current: ConcernStatus, has_owner: bool) -> ConcernStatus {
+    if !current.is_active() {
+        return current;
+    }
+    let unassigned = if has_owner { ConcernStatus::Assigned } else { ConcernStatus::Open };
     let live: Vec<WorkStatus> = orders.iter().copied().filter(|s| *s != WorkStatus::Cancelled).collect();
     if live.is_empty() {
-        return current;
+        return unassigned;
     }
     if live.iter().all(|s| *s == WorkStatus::Closed) {
         return ConcernStatus::Closed;
@@ -981,16 +1076,19 @@ pub fn concern_status_from(orders: &[WorkStatus], current: ConcernStatus) -> Con
     if live.iter().all(|s| matches!(s, WorkStatus::Closed | WorkStatus::AwaitingVerification)) {
         return ConcernStatus::AwaitingVerification;
     }
+    if live.iter().any(|s| matches!(s, WorkStatus::InProgress | WorkStatus::FailedVerification)) {
+        return ConcernStatus::InProgress;
+    }
     if live.iter().any(|s| matches!(s, WorkStatus::AwaitingMaterials | WorkStatus::AwaitingApproval | WorkStatus::AwaitingContractor)) {
         return ConcernStatus::AwaitingMaterials;
     }
-    if live.iter().any(|s| *s == WorkStatus::Mitigated) && !live.iter().any(|s| matches!(s, WorkStatus::InProgress | WorkStatus::FailedVerification)) {
+    if live.iter().any(|s| *s == WorkStatus::Mitigated) {
         return ConcernStatus::Mitigated;
     }
-    if live.iter().any(|s| matches!(s, WorkStatus::InProgress | WorkStatus::FailedVerification | WorkStatus::Mitigated)) {
-        return ConcernStatus::InProgress;
+    if live.iter().any(|s| *s == WorkStatus::Assigned) {
+        return ConcernStatus::Assigned;
     }
-    ConcernStatus::Assigned
+    unassigned
 }
 
 // ------------------------------------------------------------------ preventive maintenance & assets (Phase 4)
@@ -1042,6 +1140,26 @@ impl AssetKind {
             AssetKind::Genset => vec![("Fuel level", "%"), ("Battery voltage", "V")],
             AssetKind::WaterPurification => vec![("Inlet pressure", "kPa"), ("Outlet pressure", "kPa"), ("TDS", "ppm")],
             AssetKind::Elevator | AssetKind::Other => vec![],
+        }
+    }
+    /// Observation checks for the log (recorded as written: OK, Not OK or N/A).
+    /// Visual only: general monitors don't open panels, enter shafts or rescue passengers.
+    pub fn suggested_checks(self, indoor: bool) -> Vec<&'static str> {
+        match self {
+            AssetKind::Pool => {
+                let mut v = vec!["Water clarity", "Water level", "Circulation running", "Safety equipment in place"];
+                if indoor {
+                    v.extend(["Ventilation", "Condensation"]);
+                } else {
+                    v.extend(["Rainfall since last check", "Debris"]);
+                }
+                v
+            }
+            AssetKind::Elevator => vec!["Car interior and lighting", "Doors open and close smoothly", "Alarm and intercom work", "Abnormal noise or movement"],
+            AssetKind::Ups => vec!["Alarms", "Battery condition (visual)"],
+            AssetKind::Genset => vec!["Alarms", "Leaks", "Coolant level (visual)"],
+            AssetKind::WaterPurification => vec!["Alarms", "Leaks", "Filter condition (visual)"],
+            AssetKind::Other => vec![],
         }
     }
 }
@@ -1244,6 +1362,13 @@ pub struct PmOccurrence {
     pub done_by_worker_id: Option<Uuid>,
     #[serde(default)]
     pub notes: String,
+    /// SM-F11: tasks done, exceptions found and who verified the work.
+    #[serde(default)]
+    pub tasks: String,
+    #[serde(default)]
+    pub exceptions: String,
+    #[serde(default)]
+    pub verified_by_name: String,
     #[serde(default)]
     pub recorded_by: Option<Uuid>,
 }
@@ -1344,14 +1469,18 @@ mod tests {
         assert!(!InProgress.can_move(AwaitingVerification), "completion has its own guard");
         assert!(!Closed.can_move(InProgress), "reopening has its own guard");
         assert!(!AwaitingAssessment.can_move(InProgress));
-        let c = ConcernStatus::Assigned;
-        assert_eq!(concern_status_from(&[], c), c);
-        assert_eq!(concern_status_from(&[InProgress, Assigned], c), ConcernStatus::InProgress);
-        assert_eq!(concern_status_from(&[AwaitingMaterials, InProgress], c), ConcernStatus::AwaitingMaterials);
-        assert_eq!(concern_status_from(&[AwaitingVerification, Closed], c), ConcernStatus::AwaitingVerification);
-        assert_eq!(concern_status_from(&[Closed, Cancelled], c), ConcernStatus::Closed, "cancelled orders don't hold a concern open");
-        assert_eq!(concern_status_from(&[Cancelled], c), c);
-        assert_eq!(concern_status_from(&[Mitigated], c), ConcernStatus::Mitigated);
+        let c = ConcernStatus::InProgress;
+        assert_eq!(concern_status_from(&[], ConcernStatus::Open, false), ConcernStatus::Open);
+        assert_eq!(concern_status_from(&[InProgress, Assigned], c, true), ConcernStatus::InProgress);
+        assert_eq!(concern_status_from(&[AwaitingMaterials, InProgress], c, true), ConcernStatus::InProgress, "work going on wins over waiting");
+        assert_eq!(concern_status_from(&[AwaitingContractor, Assigned], c, true), ConcernStatus::AwaitingMaterials);
+        assert_eq!(concern_status_from(&[AwaitingVerification, Closed], c, true), ConcernStatus::AwaitingVerification);
+        assert_eq!(concern_status_from(&[Closed, Cancelled], c, true), ConcernStatus::Closed, "cancelled orders don't hold a concern open");
+        assert_eq!(concern_status_from(&[Cancelled], c, true), ConcernStatus::Assigned, "all work cancelled: back to its owner");
+        assert_eq!(concern_status_from(&[Cancelled], c, false), ConcernStatus::Open, "and to Open when nobody owns it");
+        assert_eq!(concern_status_from(&[AwaitingAssessment], ConcernStatus::Open, false), ConcernStatus::Open, "no lead yet is not assigned");
+        assert_eq!(concern_status_from(&[Mitigated], c, true), ConcernStatus::Mitigated);
+        assert_eq!(concern_status_from(&[InProgress], ConcernStatus::Closed, true), ConcernStatus::Closed, "a closed concern stays closed");
     }
 
     #[test]

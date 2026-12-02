@@ -193,6 +193,26 @@ The admin can run any job on demand through `POST /api/admin/jobs/{job}/run`.
   - 52 Rust unit tests.
   - Last full run: all green after the duty-swap test fix.
 
+## 11. Construction and Maintenance workspaces (added 2026-12-02, branch `feature/workspaces`)
+
+Switched on in **Access > Modules** (off by default; while off, everything above is unchanged). Each person sees the workspaces they're allowed and switches between them; Construction keeps every page, report and job listed above.
+
+| Maintenance page | What it does |
+|---|---|
+| Monitor assignments | Effective-dated zone and sub-zone monitors; daily coverage with gaps and overlaps |
+| Paper forms | Numbered SM-F01 inspection forms: issue, print, return, void, missing; serials never reused. SM-F03 zone consolidation per period |
+| Inspections | Encode returned checklists as written; review by someone else; corrections as new revisions |
+| Concerns | Maintenance issues in the same registry as Construction issues, kept out of Construction and the owner's view unless sent to the owner's queue |
+| Work orders | Assignment vs. actual contributions; independent verification; reopen and cancel with reasons |
+| Equipment care | Pools, elevators, UPS, gensets, water purification on the shared equipment registry: approved limits, readings, service, preventive plans |
+| Emergency response | Night incidents tied to the Overnight Duty roster; morning turnover (restricted) |
+| Alerts & reports | Deduplicated, escalating alerts, with critical ones shown as a banner in both workspaces; 06:00, 18:00, weekly and monthly snapshots with revisions, second-person approval and CSV export |
+
+- **Permissions:** 16 more (43 in all): AccessConstruction, AccessMaintenance, and 14 maintenance permissions that are off by default for every role and can never be given to the owner. Site Monitors see only their zones.
+- **Automations:** while the module is on, an alert check every 5 minutes and maintenance snapshots at 06:00 and 18:00 (plus weekly on Mondays and monthly on the 1st). The jobs in section 8 are unchanged.
+- **Tests:** specs 24 to 33 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, and the readiness audit fixes); 71 Rust unit tests.
+- **Operating it:** [maintenance/RUNBOOK.md](maintenance/RUNBOOK.md) (grants, upgrade, rollback, backups, pilot, open decisions). Progress and verification: [maintenance/PROGRESS.md](maintenance/PROGRESS.md).
+
 ---
 
 ## Audit notes (things to know)

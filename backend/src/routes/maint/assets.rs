@@ -3,10 +3,11 @@
 //! Equipment stays in the shared registry (`assets`). A maintenance profile
 //! adds the kind (pool, elevator, UPS, genset, water purification), service
 //! and certificate dates and out-of-service status. Reading limits are
-//! approved by a named qualified operator and versioned; readings are flagged
-//! against the limits in force, never against built-in "safe" values. Nothing
-//! here controls equipment. Preventive plans generate each occurrence once,
-//! keep missed ones, and flag disruptive work that falls on a Quiet Day.
+//! approved by a named qualified operator and versioned; each reading is
+//! flagged against the limits in force when it was taken, never against
+//! built-in "safe" values. Nothing here controls equipment. Preventive plans
+//! generate each task once (by hand or hourly by the scheduler), keep missed
+//! ones, and flag disruptive work that falls on a Quiet Day.
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
@@ -53,12 +54,25 @@ async fn profile(db: &impl ConnectionTrait, id: Uuid) -> AppResult<Option<AssetP
     row(db, "SELECT to_jsonb(x) AS j FROM maint_asset_profiles x WHERE asset_id = $1", vec![id.into()]).await
 }
 
-/// The limits in force: the latest approved version for this asset.
+/// The newest approved limits (what the card shows and new readings use).
 async fn current_limits(db: &impl ConnectionTrait, id: Uuid) -> AppResult<Vec<ReadingLimit>> {
     rows(
         db,
         "SELECT to_jsonb(x) AS j FROM maint_reading_limits x WHERE asset_id = $1 AND version = (SELECT max(version) FROM maint_reading_limits WHERE asset_id = $1) ORDER BY parameter",
         vec![id.into()],
+    )
+    .await
+}
+
+/// The limits in force when a reading was taken: the newest set approved by
+/// then. A reading encoded after a later approval is still checked against
+/// the limits that applied at the time.
+async fn limits_at(db: &impl ConnectionTrait, id: Uuid, at: DateTime<Utc>) -> AppResult<Vec<ReadingLimit>> {
+    rows(
+        db,
+        "SELECT to_jsonb(x) AS j FROM maint_reading_limits x WHERE asset_id = $1 \
+         AND version = (SELECT max(version) FROM maint_reading_limits WHERE asset_id = $1 AND approved_at <= $2) ORDER BY parameter",
+        vec![id.into(), at.into()],
     )
     .await
 }
@@ -108,9 +122,11 @@ async fn save_profile(State(state): State<AppState>, user: CurrentUser, Path(id)
             if old.version != p.version {
                 return Err(AppError::Conflict("This profile was changed by someone else. Reload it and try again.".into()));
             }
-            // Out-of-service status only changes through breakdown / return-to-service records.
+            // Out-of-service status and certificates only change through their own records.
             p.out_of_service = old.out_of_service;
             p.out_of_service_reason = old.out_of_service_reason.clone();
+            p.certificate_no = old.certificate_no.clone();
+            p.certificate_expiry = old.certificate_expiry;
             let expect = p.version;
             p.version += 1;
             update_where(&txn, "maint_asset_profiles", "asset_id", id, &p, expect).await?;
@@ -145,8 +161,8 @@ struct LimitsRequest {
     limits: Vec<LimitInput>,
 }
 
-/// A new approved set of limits; it applies to readings from now on. The
-/// person who approved them (a qualified operator) is named.
+/// A new approved set of limits; it applies to readings taken from now on.
+/// The person who approved them (a qualified operator) is named.
 async fn new_limits(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<LimitsRequest>) -> AppResult<Json<AssetCard>> {
     need(&user, Permission::ManagePlans)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -158,9 +174,16 @@ async fn new_limits(State(state): State<AppState>, user: CurrentUser, Path(id): 
     if limits.is_empty() {
         return Err(AppError::bad("Add at least one parameter."));
     }
+    let mut names = std::collections::HashSet::new();
     for l in &limits {
+        if !names.insert(l.parameter.trim().to_lowercase()) {
+            return Err(AppError::bad(format!("{} appears twice.", l.parameter.trim())));
+        }
         if l.min.is_none() && l.max.is_none() {
             return Err(AppError::bad(format!("Give {} a minimum, a maximum, or both.", l.parameter.trim())));
+        }
+        if l.min.is_some_and(|v| !v.is_finite()) || l.max.is_some_and(|v| !v.is_finite()) {
+            return Err(AppError::bad(format!("{}: the limits must be numbers.", l.parameter.trim())));
         }
         if let (Some(lo), Some(hi)) = (l.min, l.max) {
             if lo > hi {
@@ -209,8 +232,10 @@ struct ReadingRequest {
     retest_of: Option<Uuid>,
 }
 
-/// A reading as written on the paper log. Values outside the approved limits
-/// in force are flagged (for follow-up and a retest), never corrected.
+/// A reading as written on the paper log: measured values (numbers) and
+/// observation checks (short text such as OK, Not OK, N/A). Numbers outside
+/// the limits in force when it was taken are flagged for a retest and
+/// follow-up, never corrected.
 async fn add_reading(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<ReadingRequest>) -> AppResult<Json<Reading>> {
     need(&user, Permission::RecordReadings)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -222,8 +247,15 @@ async fn add_reading(State(state): State<AppState>, user: CurrentUser, Path(id):
         return Err(AppError::bad("A reading can't be in the future."));
     }
     let Some(values) = req.values.as_object() else { return Err(AppError::bad("Readings are parameter: value pairs.")) };
-    if values.values().any(|v| !v.is_number()) {
-        return Err(AppError::bad("Each reading is a number."));
+    for (k, v) in values {
+        let ok = match v {
+            Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+            Value::String(t) => !t.trim().is_empty() && t.chars().count() <= 120,
+            _ => false,
+        };
+        if !ok || k.trim().is_empty() || k.chars().count() > 80 {
+            return Err(AppError::bad(format!("{k}: a reading is a number, or a short check result such as OK or Not OK.")));
+        }
     }
     if values.is_empty() && req.observations.trim().is_empty() {
         return Err(AppError::bad("Record at least one value or observation."));
@@ -238,7 +270,11 @@ async fn add_reading(State(state): State<AppState>, user: CurrentUser, Path(id):
             return Err(AppError::bad("The retest must follow a reading of the same equipment."));
         }
     }
-    let limits = current_limits(&state.db, id).await?;
+    let limits = limits_at(&state.db, id, req.taken_at).await?;
+    // Text is never checked against the limits, so it would always pass.
+    if let Some(l) = limits.iter().find(|l| values.get(&l.parameter).is_some_and(|v| !v.is_number())) {
+        return Err(AppError::bad(format!("{}: it has approved limits; record it as a number.", l.parameter)));
+    }
     let r = Reading {
         id: Uuid::new_v4(),
         asset_id: id,
@@ -331,6 +367,9 @@ async fn create_plan(State(state): State<AppState>, user: CurrentUser, Json(mut 
     if p.every_days > 3660 {
         return Err(AppError::bad("Use at most ten years between occurrences."));
     }
+    if p.window_days > p.every_days.min(366) {
+        return Err(AppError::bad("The window can't be longer than the time between tasks (or a year)."));
+    }
     if let Some(a) = p.asset_id {
         asset(&state.db, &scope, a).await?;
     }
@@ -350,11 +389,14 @@ struct EndPlan {
     ended_on: NaiveDate,
 }
 
-/// Ends a plan going forward; occurrences already generated are kept.
+/// Ends a plan going forward: tasks up to the end stay (done, missed or due);
+/// tasks generated for later days that nobody did are removed, so they never
+/// turn into missed work.
 async fn end_plan(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<EndPlan>) -> AppResult<Json<PmPlan>> {
     need(&user, Permission::ManagePlans)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let mut p: PmPlan = row(&state.db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x WHERE id = $1", vec![id.into()])
+    let txn = state.db.begin().await?;
+    let mut p: PmPlan = row(&txn, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x WHERE id = $1 FOR UPDATE", vec![id.into()])
         .await?
         .filter(|p: &PmPlan| scope.sees(p.area_id))
         .ok_or_else(|| AppError::not_found("plan"))?;
@@ -362,7 +404,13 @@ async fn end_plan(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
         return Err(AppError::bad("A plan can't end before it starts."));
     }
     p.ended_on = Some(req.ended_on);
-    update(&state.db, "maint_pm_plans", &p, None).await?;
+    update(&txn, "maint_pm_plans", &p, None).await?;
+    txn.execute(st(
+        "DELETE FROM maint_pm_occurrences WHERE plan_id = $1 AND due_on > $2::date AND status IN ('Due', 'Deferred')",
+        vec![id.into(), req.ended_on.to_string().into()],
+    ))
+    .await?;
+    txn.commit().await?;
     notify(&state).await;
     Ok(Json(p))
 }
@@ -391,20 +439,15 @@ fn on_quiet_day(day: NaiveDate, quiet: &[(DateTime<Utc>, DateTime<Utc>)]) -> boo
     quiet.iter().any(|(s, e)| *s < end && *e > start)
 }
 
-/// Generates each plan's occurrences once (unique key per plan and day).
-async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): Json<Range>) -> AppResult<Json<Value>> {
-    need(&user, Permission::ManagePlans)?;
-    let scope = Scope::load(&state.db, &user).await?;
-    let from = req.from.unwrap_or_else(today);
-    let to = req.to.unwrap_or(from + Duration::days(30));
-    if to < from || (to - from).num_days() > 366 {
-        return Err(AppError::bad("Generate up to a year at a time."));
-    }
-    let plans: Vec<PmPlan> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x", vec![]).await?;
-    let quiet = quiet_days(&state.db).await?;
-    let txn = state.db.begin().await?;
+/// Creates each plan's tasks in a period exactly once (unique key per plan
+/// and day). `scope` limits it to what a person may plan; the scheduler passes
+/// None and covers every plan. Returns (created, created on a Quiet Day).
+pub(crate) async fn generate_all<C: ConnectionTrait + TransactionTrait>(db: &C, scope: Option<&Scope>, from: NaiveDate, to: NaiveDate) -> AppResult<(u64, u64)> {
+    let plans: Vec<PmPlan> = rows(db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x", vec![]).await?;
+    let quiet = quiet_days(db).await?;
+    let txn = db.begin().await?;
     let (mut created, mut conflicts) = (0u64, 0u64);
-    for p in plans.iter().filter(|p| scope.sees(p.area_id)) {
+    for p in plans.iter().filter(|p| scope.is_none_or(|s| s.sees(p.area_id))) {
         for day in p.due_dates(from, to) {
             let conflict = p.disruptive && on_quiet_day(day, &quiet);
             let o = PmOccurrence {
@@ -418,6 +461,9 @@ async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): J
                 done_at: None,
                 done_by_worker_id: None,
                 notes: String::new(),
+                tasks: String::new(),
+                exceptions: String::new(),
+                verified_by_name: String::new(),
                 recorded_by: None,
             };
             let j = serde_json::to_value(&o).map_err(super::internal)?;
@@ -435,35 +481,78 @@ async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): J
         }
     }
     txn.commit().await?;
+    Ok((created, conflicts))
+}
+
+/// Generates each plan's tasks once (unique key per plan and day).
+async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): Json<Range>) -> AppResult<Json<Value>> {
+    need(&user, Permission::ManagePlans)?;
+    let scope = Scope::load(&state.db, &user).await?;
+    let from = req.from.unwrap_or_else(today);
+    let to = req.to.unwrap_or(from + Duration::days(30));
+    if to < from || (to - from).num_days() > 366 {
+        return Err(AppError::bad("Generate up to a year at a time."));
+    }
+    let (created, conflicts) = generate_all(&state.db, Some(&scope), from, to).await?;
     notify(&state).await;
     Ok(Json(json!({ "created": created, "quiet_day_conflicts": conflicts })))
+}
+
+/// Past their window and not done: recorded as missed, and kept. A deferred
+/// task is missed once its new date passes.
+pub(crate) async fn mark_missed(db: &impl ConnectionTrait) -> AppResult<u64> {
+    Ok(db
+        .execute(st("UPDATE maint_pm_occurrences SET status = 'Missed' WHERE status IN ('Due', 'Deferred') AND window_end < $1::date", vec![today().to_string().into()]))
+        .await?
+        .rows_affected())
 }
 
 async fn list_occurrences(State(state): State<AppState>, user: CurrentUser, Query(q): Query<Range>) -> AppResult<Json<Vec<PmOccurrence>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    // Past their window and not done: recorded as missed, and kept.
-    state.db.execute(st("UPDATE maint_pm_occurrences SET status = 'Missed' WHERE status = 'Due' AND window_end < $1::date", vec![today().to_string().into()])).await?;
+    mark_missed(&state.db).await?;
     let from = q.from.unwrap_or_else(|| today() - Duration::days(30));
     let to = q.to.unwrap_or_else(|| today() + Duration::days(30));
-    let plans: std::collections::HashMap<Uuid, Uuid> =
-        rows::<PmPlan>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x", vec![]).await?.into_iter().map(|p| (p.id, p.area_id)).collect();
-    let all: Vec<PmOccurrence> = rows(
+    let plans: std::collections::HashMap<Uuid, PmPlan> =
+        rows::<PmPlan>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x", vec![]).await?.into_iter().map(|p| (p.id, p)).collect();
+    // Open tasks due before the range stay listed, so they can still be done.
+    let mut all: Vec<PmOccurrence> = rows(
         &state.db,
-        "SELECT to_jsonb(x) AS j FROM maint_pm_occurrences x WHERE due_on BETWEEN $1::date AND $2::date ORDER BY due_on",
+        "SELECT to_jsonb(x) AS j FROM maint_pm_occurrences x WHERE due_on BETWEEN $1::date AND $2::date \
+         OR (status IN ('Due', 'Deferred', 'Missed') AND due_on < $1::date) ORDER BY due_on",
         vec![from.to_string().into(), to.to_string().into()],
     )
     .await?;
-    Ok(Json(all.into_iter().filter(|o| plans.get(&o.plan_id).is_some_and(|a| scope.sees(*a))).collect()))
+    // A Quiet Day booked after the tasks were generated still flags disruptive
+    // work. A deferred task is checked on its new date.
+    let quiet = quiet_days(&state.db).await?;
+    for o in all.iter_mut().filter(|o| matches!(o.status, PmStatus::Due | PmStatus::Deferred)) {
+        let disruptive = plans.get(&o.plan_id).is_some_and(|p| p.disruptive);
+        let day = if o.status == PmStatus::Deferred { o.window_end } else { o.due_on };
+        let conflict = disruptive && on_quiet_day(day, &quiet);
+        if conflict != o.quiet_day_conflict {
+            o.quiet_day_conflict = conflict;
+            state.db.execute(st("UPDATE maint_pm_occurrences SET quiet_day_conflict = $2 WHERE id = $1", vec![o.id.into(), conflict.into()])).await?;
+        }
+    }
+    Ok(Json(all.into_iter().filter(|o| plans.get(&o.plan_id).is_some_and(|p| scope.sees(p.area_id))).collect()))
 }
 
-async fn occurrence_for(db: &impl ConnectionTrait, scope: &Scope, id: Uuid) -> AppResult<PmOccurrence> {
+async fn occurrence_for(db: &impl ConnectionTrait, scope: &Scope, id: Uuid) -> AppResult<(PmOccurrence, PmPlan)> {
     let o: PmOccurrence = row(db, "SELECT to_jsonb(x) AS j FROM maint_pm_occurrences x WHERE id = $1 FOR UPDATE", vec![id.into()]).await?.ok_or_else(|| AppError::not_found("task"))?;
     let p: PmPlan = row(db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x WHERE id = $1", vec![o.plan_id.into()]).await?.ok_or_else(|| AppError::not_found("plan"))?;
     if !scope.sees(p.area_id) {
         return Err(AppError::not_found("task"));
     }
-    Ok(o)
+    Ok((o, p))
+}
+
+fn append(notes: &str, more: &str) -> String {
+    match (notes.trim(), more.trim()) {
+        ("", m) => m.into(),
+        (n, "") => n.into(),
+        (n, m) => format!("{n}\n{m}"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -473,10 +562,17 @@ struct DoneRequest {
     done_at: Option<DateTime<Utc>>,
     #[serde(default)]
     notes: String,
+    #[serde(default)]
+    tasks: String,
+    #[serde(default)]
+    exceptions: String,
+    #[serde(default)]
+    verified_by_name: String,
 }
 
-/// Done (SM-F11), by whom and when. A missed task can still be recorded as
-/// done late; it keeps its real date.
+/// Done (SM-F11): by whom and when, the tasks done, exceptions found and who
+/// verified it. A missed or deferred task can still be recorded as done late;
+/// it keeps its real date, and earlier notes (such as the deferral reason) stay.
 async fn done(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<DoneRequest>) -> AppResult<Json<PmOccurrence>> {
     need(&user, Permission::RecordReadings)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -488,14 +584,17 @@ async fn done(State(state): State<AppState>, user: CurrentUser, Path(id): Path<U
         return Err(AppError::bad("It can't be done in the future."));
     }
     let txn = state.db.begin().await?;
-    let mut o = occurrence_for(&txn, &scope, id).await?;
+    let (mut o, _) = occurrence_for(&txn, &scope, id).await?;
     if o.status == PmStatus::Done {
         return Err(AppError::Conflict("This task is already recorded as done.".into()));
     }
     o.status = PmStatus::Done;
     o.done_at = Some(at);
     o.done_by_worker_id = Some(req.done_by_worker_id);
-    o.notes = req.notes.trim().into();
+    o.notes = append(&o.notes, &req.notes);
+    o.tasks = req.tasks.trim().into();
+    o.exceptions = req.exceptions.trim().into();
+    o.verified_by_name = req.verified_by_name.trim().into();
     o.recorded_by = Some(user.0.id);
     update(&txn, "maint_pm_occurrences", &o, None).await?;
     txn.commit().await?;
@@ -506,21 +605,33 @@ async fn done(State(state): State<AppState>, user: CurrentUser, Path(id): Path<U
 #[derive(Deserialize)]
 struct DeferRequest {
     reason: String,
+    to: Option<NaiveDate>,
 }
 
+/// Moves a due task to a new date, with the reason. It stays tracked: if it
+/// isn't done by the new date, it is missed.
 async fn defer(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<DeferRequest>) -> AppResult<Json<PmOccurrence>> {
     need(&user, Permission::ManagePlans)?;
     let scope = Scope::load(&state.db, &user).await?;
     if req.reason.trim().is_empty() {
         return Err(AppError::bad("Say why it is deferred."));
     }
+    let to = req.to.ok_or_else(|| AppError::bad("Pick the new date."))?;
+    if to < today() {
+        return Err(AppError::bad("The new date can't be in the past."));
+    }
     let txn = state.db.begin().await?;
-    let mut o = occurrence_for(&txn, &scope, id).await?;
+    let (mut o, plan) = occurrence_for(&txn, &scope, id).await?;
     if o.status != PmStatus::Due {
         return Err(AppError::bad("Only a task that is due can be deferred."));
     }
+    if to < o.due_on || to > o.due_on + Duration::days(366) {
+        return Err(AppError::bad("The new date must be after the due date and within a year."));
+    }
     o.status = PmStatus::Deferred;
-    o.notes = req.reason.trim().into();
+    o.window_end = to;
+    o.quiet_day_conflict = plan.disruptive && on_quiet_day(to, &quiet_days(&txn).await?);
+    o.notes = append(&o.notes, &format!("Deferred to {to}: {}", req.reason.trim()));
     o.recorded_by = Some(user.0.id);
     update(&txn, "maint_pm_occurrences", &o, None).await?;
     txn.commit().await?;

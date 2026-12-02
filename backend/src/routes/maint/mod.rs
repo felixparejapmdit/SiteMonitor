@@ -24,6 +24,7 @@ use crate::state::{AppState, CurrentUser};
 
 pub mod alerts;
 pub mod concerns;
+pub mod consolidation;
 pub mod foundation;
 pub mod incidents;
 pub mod inspections;
@@ -31,7 +32,7 @@ pub mod assets;
 pub mod work;
 
 pub fn routes() -> Router<AppState> {
-    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes()).merge(alerts::routes())
+    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes()).merge(alerts::routes()).merge(consolidation::routes())
 }
 
 // ------------------------------------------------------------------ SQL helpers
@@ -137,6 +138,21 @@ pub(crate) fn need_any(u: &CurrentUser, ps: &[Permission]) -> AppResult<()> {
         return Ok(());
     }
     need(u, ps[0])
+}
+
+/// In front of every maintenance endpoint: the Workspaces module must be on
+/// (Access > Modules) and the person must be allowed into the Maintenance
+/// workspace. Each handler then checks its own permission and the zones.
+pub(crate) async fn gate(axum::extract::State(state): axum::extract::State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let on = crate::services::load_settings(&state.db).await.map(|s| s.workspaces_enabled).unwrap_or(false);
+    if !on {
+        return AppError::forbidden("The Maintenance workspace is switched off (Access > Modules).").into_response();
+    }
+    if req.extensions().get::<shared::User>().is_some_and(|u| !u.can(Permission::AccessMaintenance)) {
+        return AppError::forbidden("The Maintenance workspace isn't open to you.").into_response();
+    }
+    next.run(req).await
 }
 
 pub(crate) fn today() -> NaiveDate {

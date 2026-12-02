@@ -130,12 +130,18 @@ struct EndRequest {
 async fn end_monitor(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<EndRequest>) -> AppResult<Json<MonitorAssignment>> {
     need(&user, Permission::AssignMonitors)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let mut m: MonitorAssignment = row(&state.db, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x WHERE id = $1", vec![id.into()])
+    let txn = state.db.begin().await?;
+    let mut m: MonitorAssignment = row(&txn, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x WHERE id = $1 FOR UPDATE", vec![id.into()])
         .await?
         .filter(|m: &MonitorAssignment| scope.sees(m.area_id))
         .ok_or_else(|| AppError::not_found("monitor assignment"))?;
-    if m.effective_to.is_some_and(|e| e <= req.effective_to) && !m.ended_reason.is_empty() {
-        return Err(AppError::bad("This assignment has already ended."));
+    if !m.ended_reason.is_empty() {
+        return Err(AppError::bad("This assignment has already ended; its history isn't rewritten."));
+    }
+    if let Some(planned) = m.effective_to {
+        if req.effective_to > planned {
+            return Err(AppError::bad(format!("Ending can only bring the end forward (it ends on {planned}). Add a new assignment to extend it.")));
+        }
     }
     if req.effective_to < m.effective_from {
         return Err(AppError::bad("The end date can't be before the start date."));
@@ -145,7 +151,8 @@ async fn end_monitor(State(state): State<AppState>, user: CurrentUser, Path(id):
     }
     m.effective_to = Some(req.effective_to);
     m.ended_reason = req.reason.trim().into();
-    update(&state.db, "maint_monitor_assignments", &m, None).await?;
+    update(&txn, "maint_monitor_assignments", &m, None).await?;
+    txn.commit().await?;
     notify(&state).await;
     Ok(Json(m))
 }
@@ -335,8 +342,9 @@ struct EndSchedule {
     ended_on: NaiveDate,
 }
 
-/// Ends a schedule going forward. Planned inspections after the end that never
-/// went out are kept and marked Excepted; issued ones are untouched.
+/// Ends a schedule going forward. Upcoming inspections after the end that never
+/// went out are kept and marked Excepted; issued ones are untouched, and past
+/// ones that were missed stay missed (an end date in the past doesn't hide them).
 async fn end_schedule(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<EndSchedule>) -> AppResult<Json<InspectionSchedule>> {
     need(&user, Permission::ManageInspectionTemplates)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -351,8 +359,8 @@ async fn end_schedule(State(state): State<AppState>, user: CurrentUser, Path(id)
     s.ended_on = Some(req.ended_on);
     update(&txn, "maint_schedules", &s, None).await?;
     txn.execute(st(
-        "UPDATE maint_occurrences SET status = 'Excepted', reason = 'Schedule ended' WHERE schedule_id = $1 AND due_on > $2::date AND status = 'Scheduled'",
-        vec![id.into(), req.ended_on.to_string().into()],
+        "UPDATE maint_occurrences SET status = 'Excepted', reason = 'Schedule ended' WHERE schedule_id = $1 AND due_on > $2::date AND due_on >= $3::date AND status = 'Scheduled'",
+        vec![id.into(), req.ended_on.to_string().into(), today().to_string().into()],
     ))
     .await?;
     txn.commit().await?;
@@ -466,7 +474,8 @@ async fn except_occurrence(State(state): State<AppState>, user: CurrentUser, Pat
     if req.reason.trim().is_empty() {
         return Err(AppError::bad("Say why this inspection doesn't apply."));
     }
-    let mut o: Occurrence = row(&state.db, "SELECT to_jsonb(x) AS j FROM maint_occurrences x WHERE id = $1", vec![id.into()])
+    let txn = state.db.begin().await?;
+    let mut o: Occurrence = row(&txn, "SELECT to_jsonb(x) AS j FROM maint_occurrences x WHERE id = $1 FOR UPDATE", vec![id.into()])
         .await?
         .filter(|o: &Occurrence| scope.sees(o.area_id))
         .ok_or_else(|| AppError::not_found("inspection"))?;
@@ -475,7 +484,8 @@ async fn except_occurrence(State(state): State<AppState>, user: CurrentUser, Pat
     }
     o.status = OccurrenceStatus::Excepted;
     o.reason = req.reason.trim().into();
-    update(&state.db, "maint_occurrences", &o, None).await?;
+    update(&txn, "maint_occurrences", &o, None).await?;
+    txn.commit().await?;
     notify(&state).await;
     Ok(Json(o))
 }
@@ -537,6 +547,7 @@ async fn issue_forms(State(state): State<AppState>, user: CurrentUser, Json(req)
         return Err(AppError::bad("Pick between 1 and 200 inspections to issue."));
     }
     let scope = Scope::load(&state.db, &user).await?;
+    let monitors: Vec<MonitorAssignment> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x", vec![]).await?;
     let txn = state.db.begin().await?;
     let mut out = vec![];
     for id in &req.occurrence_ids {
@@ -546,6 +557,12 @@ async fn issue_forms(State(state): State<AppState>, user: CurrentUser, Json(req)
             .ok_or_else(|| AppError::not_found("inspection"))?;
         if o.status != OccurrenceStatus::Scheduled {
             return Err(AppError::Conflict(format!("The inspection due {} already has a form ({}).", o.due_on, o.status.label())));
+        }
+        scope.writable(o.area_id)?;
+        if o.assignee_worker_id.is_none() {
+            // Planned before anyone monitored the area: use whoever does now.
+            let s: Option<InspectionSchedule> = row(&txn, "SELECT to_jsonb(x) AS j FROM maint_schedules x WHERE id = $1", vec![o.schedule_id.into()]).await?;
+            o.assignee_worker_id = s.and_then(|s| inspector(&monitors, &scope, &s, o.due_on));
         }
         let t: ChecklistTemplate =
             row(&txn, "SELECT to_jsonb(x) AS j FROM maint_templates x WHERE id = $1", vec![o.template_id.into()]).await?.ok_or_else(|| AppError::not_found("checklist"))?;

@@ -21,6 +21,9 @@ pub enum AlertRule {
     MissedPreventive,
     OpenIncident,
     VacantDuty,
+    AwaitingMaterials,
+    OverdueWorkOrder,
+    Recurrence,
 }
 
 impl AlertRule {
@@ -37,6 +40,9 @@ impl AlertRule {
             AlertRule::MissedPreventive => "Missed preventive task",
             AlertRule::OpenIncident => "Incident still open",
             AlertRule::VacantDuty => "Overnight Duty post unfilled",
+            AlertRule::AwaitingMaterials => "Waiting for materials, approval or a contractor",
+            AlertRule::OverdueWorkOrder => "Work order past its target date",
+            AlertRule::Recurrence => "Recurring problem",
         }
     }
 }
@@ -71,6 +77,8 @@ pub struct MaintAlert {
     #[serde(default)]
     pub snooze_reason: String,
     #[serde(default)]
+    pub snoozed_by: Option<Uuid>,
+    #[serde(default)]
     pub resolved_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub version: i32,
@@ -79,6 +87,10 @@ pub struct MaintAlert {
 impl MaintAlert {
     pub fn is_live(&self, now: DateTime<Utc>) -> bool {
         self.resolved_at.is_none() && self.snoozed_until.is_none_or(|s| s <= now)
+    }
+    /// Critical enough to show in every workspace: P1, or escalated and not yet acknowledged.
+    pub fn is_critical(&self, now: DateTime<Utc>) -> bool {
+        self.is_live(now) && self.acknowledged_at.is_none() && (self.priority == Priority::P1 || self.escalation_level > 0)
     }
 }
 
@@ -126,54 +138,210 @@ pub enum SnapshotKind {
 }
 
 impl SnapshotKind {
+    pub const ALL: [SnapshotKind; 4] = [SnapshotKind::Morning, SnapshotKind::Evening, SnapshotKind::Weekly, SnapshotKind::Monthly];
     pub fn label(self) -> &'static str {
         match self {
-            SnapshotKind::Morning => "06:00 daily",
-            SnapshotKind::Evening => "18:00 daily",
-            SnapshotKind::Weekly => "Weekly",
-            SnapshotKind::Monthly => "Monthly",
+            SnapshotKind::Morning => "06:00 night turnover",
+            SnapshotKind::Evening => "18:00 daily maintenance",
+            SnapshotKind::Weekly => "Weekly (prior week)",
+            SnapshotKind::Monthly => "Monthly (prior month)",
         }
     }
-    /// One snapshot per kind and period: the day, ISO week or month.
+    /// Local hour and minute the scheduler takes it (proposed times, PLAN 8).
+    pub fn scheduled_time(self) -> (u32, u32) {
+        match self {
+            SnapshotKind::Morning => (6, 0),
+            SnapshotKind::Evening => (18, 0),
+            SnapshotKind::Weekly => (7, 0),
+            SnapshotKind::Monthly => (8, 0),
+        }
+    }
+    /// Whether the scheduler takes this kind on `day`.
+    pub fn runs_on(self, day: NaiveDate) -> bool {
+        match self {
+            SnapshotKind::Morning | SnapshotKind::Evening => true,
+            SnapshotKind::Weekly => day.weekday().num_days_from_monday() == 0,
+            SnapshotKind::Monthly => day.day() == 1,
+        }
+    }
+    /// The last day before `day` that the scheduler takes this kind: yesterday,
+    /// the last Monday or the last 1st (a run a stopped server may have missed).
+    pub fn previous_run(self, day: NaiveDate) -> NaiveDate {
+        let yesterday = day - Duration::days(1);
+        match self {
+            SnapshotKind::Morning | SnapshotKind::Evening => yesterday,
+            SnapshotKind::Weekly => yesterday - Duration::days(yesterday.weekday().num_days_from_monday() as i64),
+            SnapshotKind::Monthly => yesterday.with_day(1).unwrap_or(yesterday),
+        }
+    }
+    /// The days a snapshot taken on `day` covers: the duty night that ends
+    /// that morning, the day itself, the prior ISO week or the prior month.
+    pub fn period(self, day: NaiveDate) -> (NaiveDate, NaiveDate) {
+        match self {
+            SnapshotKind::Morning => (day - Duration::days(1), day),
+            SnapshotKind::Evening => (day, day),
+            SnapshotKind::Weekly => {
+                let start = day - Duration::days(day.weekday().num_days_from_monday() as i64 + 7);
+                (start, start + Duration::days(6))
+            }
+            SnapshotKind::Monthly => {
+                let last = day.with_day(1).unwrap_or(day) - Duration::days(1);
+                (last.with_day(1).unwrap_or(last), last)
+            }
+        }
+    }
+    /// One period key per kind (a later snapshot of the same period is a new revision).
     pub fn period_key(self, day: NaiveDate) -> String {
+        let (start, _) = self.period(day);
         match self {
             SnapshotKind::Morning => format!("{day} 06:00"),
             SnapshotKind::Evening => format!("{day} 18:00"),
-            SnapshotKind::Weekly => format!("{}-W{:02}", day.iso_week().year(), day.iso_week().week()),
-            SnapshotKind::Monthly => format!("{}-{:02}", day.year(), day.month()),
-        }
-    }
-    /// The first day the snapshot's counts cover.
-    pub fn period_start(self, day: NaiveDate) -> NaiveDate {
-        match self {
-            SnapshotKind::Morning | SnapshotKind::Evening => day,
-            SnapshotKind::Weekly => day - Duration::days(day.weekday().num_days_from_monday() as i64),
-            SnapshotKind::Monthly => day.with_day(1).unwrap_or(day),
+            SnapshotKind::Weekly => format!("{}-W{:02}", start.iso_week().year(), start.iso_week().week()),
+            SnapshotKind::Monthly => format!("{}-{:02}", start.year(), start.month()),
         }
     }
 }
 
-/// Counts for the dashboard and for frozen report snapshots.
+/// Counts for the dashboard and for frozen report snapshots. "In period"
+/// counts cover the snapshot's days; the others are the state when taken.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct MaintStats {
+    // Inspection coverage (kept separate from condition).
+    pub inspections_due: i64,
+    pub inspections_encoded: i64,
+    pub inspections_partial: i64,
+    pub inspections_missed: i64,
+    pub inspections_pending: i64,
+    // Condition.
+    pub defects_found: i64,
+    // Concerns, now.
     pub concerns_open: [i64; 4],
     pub concerns_overdue: i64,
+    pub concerns_aged_7: i64,
+    pub concerns_aged_30: i64,
     pub concerns_closed_in_period: i64,
+    pub decisions_waiting_owner: i64,
+    // Work and accountability.
     pub work_open: i64,
     pub work_awaiting_verification: i64,
     pub work_closed_in_period: i64,
-    pub inspections_due: i64,
-    pub inspections_encoded: i64,
-    pub inspections_missed: i64,
+    pub contributions_in_period: i64,
+    pub contribution_hours_in_period: f64,
+    pub contributors_in_period: i64,
+    pub verifications_passed_in_period: i64,
+    pub verifications_failed_in_period: i64,
+    // Preventive maintenance.
     pub pm_due: i64,
+    pub pm_due_in_period: i64,
     pub pm_done_in_period: i64,
+    pub pm_done_on_time_in_period: i64,
     pub pm_missed: i64,
-    pub incidents_open: i64,
-    pub incidents_in_period: i64,
+    // Equipment.
     pub readings_out_of_limit_in_period: i64,
     pub equipment_out_of_service: i64,
+    pub service_due_7d: i64,
+    pub certificates_expiring_30d: i64,
+    // Incidents: restricted, so absent for people without an incident permission.
+    pub incidents_open: Option<i64>,
+    pub incidents_in_period: Option<i64>,
+    // Alerts.
     pub alerts_live: i64,
     pub alerts_escalated: i64,
+    // The incident alerts' share of the two above: restricted, like the incident
+    // counts. Absent when incidents weren't counted and in older reports.
+    pub incident_alerts_live: Option<i64>,
+    pub incident_alerts_escalated: Option<i64>,
+}
+
+/// A percentage, or None (shown as N/A) when nothing was due.
+pub fn pct(n: i64, d: i64) -> Option<f64> {
+    (d > 0).then(|| (n as f64) * 100.0 / (d as f64))
+}
+
+impl MaintStats {
+    /// Complete encodings over inspections due; missing and partial forms don't count.
+    pub fn inspection_completion(&self) -> Option<f64> {
+        pct(self.inspections_encoded, self.inspections_due)
+    }
+    /// Forms encoded at all (complete or partial) over inspections due.
+    pub fn inspection_coverage(&self) -> Option<f64> {
+        pct(self.inspections_encoded + self.inspections_partial, self.inspections_due)
+    }
+    /// Preventive tasks done within their window over tasks due in the period.
+    pub fn pm_compliance(&self) -> Option<f64> {
+        pct(self.pm_done_on_time_in_period, self.pm_due_in_period)
+    }
+    /// A critical risk shows above any favourable score.
+    pub fn critical_risk(&self) -> bool {
+        self.concerns_open[0] > 0 || self.alerts_escalated > 0
+    }
+    /// As someone without an incident permission may see it: no incident
+    /// counts, and incident alerts left out of the alert counts and critical risk.
+    pub fn hide_incidents(&mut self) {
+        self.incidents_open = None;
+        self.incidents_in_period = None;
+        self.alerts_live -= self.incident_alerts_live.take().unwrap_or(0);
+        self.alerts_escalated -= self.incident_alerts_escalated.take().unwrap_or(0);
+    }
+    /// The report lines, in order, as printed and exported (critical risk first).
+    pub fn rows(&self) -> Vec<(&'static str, String)> {
+        let p = |v: Option<f64>| v.map(|x| format!("{x:.0}%")).unwrap_or_else(|| "N/A".into());
+        let c = &self.concerns_open;
+        let mut v: Vec<(&'static str, String)> = vec![
+            ("Critical risk", if self.critical_risk() { "YES: an open P1 concern or an escalated alert".into() } else { "None".into() }),
+            ("Inspection completion", p(self.inspection_completion())),
+            ("Inspection coverage", p(self.inspection_coverage())),
+            (
+                "Inspections due / complete / partial / missed / pending",
+                format!("{} / {} / {} / {} / {}", self.inspections_due, self.inspections_encoded, self.inspections_partial, self.inspections_missed, self.inspections_pending),
+            ),
+            ("Defects found (condition)", self.defects_found.to_string()),
+            ("Open concerns P1 / P2 / P3 / P4", format!("{} / {} / {} / {}", c[0], c[1], c[2], c[3])),
+            ("Concerns past their target date", self.concerns_overdue.to_string()),
+            ("Concerns open more than 7 / 30 days", format!("{} / {}", self.concerns_aged_7, self.concerns_aged_30)),
+            ("Concerns closed in the period", self.concerns_closed_in_period.to_string()),
+            ("Concerns waiting in the owner's decision queue", self.decisions_waiting_owner.to_string()),
+            ("Open work orders / awaiting verification", format!("{} / {}", self.work_open, self.work_awaiting_verification)),
+            ("Work orders closed in the period", self.work_closed_in_period.to_string()),
+            (
+                "Recorded work in the period (entries / hours / people)",
+                format!("{} / {:.1} / {}", self.contributions_in_period, self.contribution_hours_in_period, self.contributors_in_period),
+            ),
+            ("Verifications in the period (passed / failed)", format!("{} / {}", self.verifications_passed_in_period, self.verifications_failed_in_period)),
+            ("Preventive compliance", p(self.pm_compliance())),
+            ("Preventive tasks due now / missed", format!("{} / {}", self.pm_due, self.pm_missed)),
+            ("Preventive tasks done in the period", self.pm_done_in_period.to_string()),
+            ("Readings outside limits in the period", self.readings_out_of_limit_in_period.to_string()),
+            ("Equipment out of service", self.equipment_out_of_service.to_string()),
+            ("Service due within 7 days / certificates expiring within 30 days", format!("{} / {}", self.service_due_7d, self.certificates_expiring_30d)),
+        ];
+        if let (Some(open), Some(period)) = (self.incidents_open, self.incidents_in_period) {
+            v.push(("Incidents open / in the period (restricted)", format!("{open} / {period}")));
+        }
+        v.push(("Live alerts / escalated", format!("{} / {}", self.alerts_live, self.alerts_escalated)));
+        v
+    }
+}
+
+/// How each figure is worked out (printed with every report and CSV).
+pub const KPI_NOTES: [(&str, &str); 6] = [
+    ("Inspection completion", "Complete encodings divided by inspections due in the period. Missing, not returned and partial forms (any blank or not-inspected line) don't count as complete. N/A when nothing was due."),
+    ("Inspection coverage", "Forms encoded at all (complete or partial) divided by inspections due. Coverage is reported separately from condition (defects found)."),
+    ("Preventive compliance", "Preventive tasks done within their window divided by tasks due in the period. N/A when none were due."),
+    ("Critical risk", "Any open P1 concern or any escalated alert not yet acknowledged. It is shown above every score, however good."),
+    ("Aging", "Open concerns counted from when they were reported; waiting never resets the age."),
+    ("Proposed targets", "95% inspection and preventive compliance; 100% verification, attribution, required testing and shift coverage; zero unattended critical issues and overdue mandatory inspections. Targets are proposals until approved."),
+];
+
+pub const CONFIDENTIALITY: &str = "Internal: maintenance office only";
+
+fn first() -> i32 {
+    1
+}
+
+fn internal() -> String {
+    CONFIDENTIALITY.into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -182,10 +350,23 @@ pub struct ReportSnapshot {
     pub kind: SnapshotKind,
     pub period_key: String,
     pub period_start: NaiveDate,
+    #[serde(default)]
+    pub period_end: Option<NaiveDate>,
     pub taken_at: DateTime<Utc>,
     pub stats: MaintStats,
     #[serde(default)]
     pub taken_by: Option<Uuid>,
+    /// A later snapshot of the same period is a new revision; earlier ones are kept.
+    #[serde(default = "first")]
+    pub revision: i32,
+    #[serde(default)]
+    pub revision_reason: String,
+    #[serde(default = "internal")]
+    pub confidentiality: String,
+    #[serde(default)]
+    pub approved_by: Option<Uuid>,
+    #[serde(default)]
+    pub approved_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]
@@ -204,13 +385,68 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_periods() {
-        let d = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(); // a Wednesday
-        assert_eq!(SnapshotKind::Morning.period_key(d), "2026-12-02 06:00");
-        assert_eq!(SnapshotKind::Weekly.period_key(d), "2026-W49");
-        assert_eq!(SnapshotKind::Weekly.period_start(d), NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
-        assert_eq!(SnapshotKind::Monthly.period_key(d), "2026-12");
-        assert_eq!(SnapshotKind::Monthly.period_start(d), NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+    fn snapshot_periods_cover_the_prior_week_and_month() {
+        let d = |m: u32, day: u32| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        // Monday 2026-12-07: the weekly report covers Monday 30 Nov to Sunday 6 Dec.
+        assert!(SnapshotKind::Weekly.runs_on(d(12, 7)) && !SnapshotKind::Weekly.runs_on(d(12, 8)));
+        assert_eq!(SnapshotKind::Weekly.period(d(12, 7)), (d(11, 30), d(12, 6)));
+        assert_eq!(SnapshotKind::Weekly.period_key(d(12, 7)), "2026-W49");
+        // 1 December: the monthly report covers November.
+        assert!(SnapshotKind::Monthly.runs_on(d(12, 1)));
+        assert_eq!(SnapshotKind::Monthly.period(d(12, 1)), (d(11, 1), d(11, 30)));
+        assert_eq!(SnapshotKind::Monthly.period_key(d(12, 1)), "2026-11");
+        // 06:00 covers the duty night that ends that morning; 18:00 covers the day.
+        assert_eq!(SnapshotKind::Morning.period(d(12, 2)), (d(12, 1), d(12, 2)));
+        assert_eq!(SnapshotKind::Evening.period_key(d(12, 2)), "2026-12-02 18:00");
+        assert_eq!(SnapshotKind::Monthly.scheduled_time(), (8, 0));
+    }
+
+    #[test]
+    fn the_previous_run_is_the_last_scheduled_day_before_today() {
+        let d = |m: u32, day: u32| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        assert_eq!(SnapshotKind::Morning.previous_run(d(12, 1)), d(11, 30));
+        assert_eq!(SnapshotKind::Evening.previous_run(d(12, 2)), d(12, 1));
+        // Wednesday 2 Dec and Monday 7 Dec both look back to Monday 30 Nov; Tuesday 8 Dec to the 7th.
+        assert_eq!(SnapshotKind::Weekly.previous_run(d(12, 2)), d(11, 30));
+        assert_eq!(SnapshotKind::Weekly.previous_run(d(12, 7)), d(11, 30));
+        assert_eq!(SnapshotKind::Weekly.previous_run(d(12, 8)), d(12, 7));
+        // On the 1st it is the 1st of the month before, across a year too.
+        assert_eq!(SnapshotKind::Monthly.previous_run(d(12, 2)), d(12, 1));
+        assert_eq!(SnapshotKind::Monthly.previous_run(d(12, 1)), d(11, 1));
+        assert_eq!(SnapshotKind::Monthly.previous_run(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()), d(12, 1));
+        for k in SnapshotKind::ALL {
+            assert!(k.runs_on(k.previous_run(d(12, 7))), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn hiding_incidents_takes_incident_alerts_out_of_the_counts() {
+        let mut s = MaintStats { incidents_open: Some(1), incidents_in_period: Some(1), alerts_live: 3, alerts_escalated: 1, incident_alerts_live: Some(1), incident_alerts_escalated: Some(1), ..Default::default() };
+        assert!(s.critical_risk());
+        s.hide_incidents();
+        assert_eq!((s.incidents_open, s.incident_alerts_live, s.alerts_live, s.alerts_escalated), (None, None, 2, 0));
+        assert!(!s.critical_risk(), "an escalated incident alert is no critical risk for someone who can't see it");
+        // Reports taken before the share was kept stay as they are.
+        let mut old: MaintStats = serde_json::from_value(serde_json::json!({ "alerts_live": 2, "alerts_escalated": 1 })).unwrap();
+        old.hide_incidents();
+        assert_eq!((old.alerts_live, old.alerts_escalated), (2, 1));
+    }
+
+    #[test]
+    fn kpis_are_na_without_a_denominator_and_critical_risk_wins() {
+        let mut s = MaintStats::default();
+        assert_eq!(s.inspection_completion(), None);
+        s.inspections_due = 4;
+        s.inspections_encoded = 2;
+        s.inspections_partial = 1;
+        assert_eq!(s.inspection_completion(), Some(50.0), "partial forms don't count as complete");
+        assert_eq!(s.inspection_coverage(), Some(75.0));
+        assert!(!s.critical_risk());
+        s.concerns_open[0] = 1;
+        assert!(s.critical_risk());
+        // Older snapshots without the new fields still read.
+        let old: MaintStats = serde_json::from_value(serde_json::json!({ "inspections_due": 3, "incidents_open": 2 })).unwrap();
+        assert_eq!((old.inspections_due, old.incidents_open), (3, Some(2)));
     }
 
     #[test]

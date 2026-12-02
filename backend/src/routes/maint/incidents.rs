@@ -184,7 +184,11 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         return Err(AppError::Conflict(format!("Incident form {serial} is already recorded.")));
     }
     let on_duty = roster(&txn, night).await?;
-    let starts: Vec<NaiveTime> = on_duty.iter().filter_map(|s| NaiveTime::parse_from_str(&s.shift_time, "%H:%M").ok()).collect();
+    let shifts: Vec<(NaiveTime, Option<NaiveTime>)> = on_duty.iter().filter_map(|s| parse_shift(&s.shift_time)).collect();
+    let starts: Vec<NaiveTime> = shifts.iter().map(|(s, _)| *s).collect();
+    // A shift with no morning end (such as a start-only "21:00") runs to the default end.
+    let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap_or_default();
+    let end = shifts.iter().map(|(_, e)| e.filter(|t| *t < noon).unwrap_or_else(morning_end)).max().unwrap_or_else(morning_end);
     let year = Local::now().year();
     let seq = next_seq(&txn, "maint_serials", &format!("INC-{year}")).await?;
     let reporter_name = match (req.reporter_name.trim(), req.reporter_worker_id) {
@@ -204,7 +208,7 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         reporter_worker_id: req.reporter_worker_id,
         form_serial: serial,
         duty_date: night,
-        outside_duty_hours: !within_duty_hours(local, &starts, morning_end()),
+        outside_duty_hours: !within_duty_hours(local, &starts, end),
         on_duty,
         duty_officer_worker_id: req.duty_officer_worker_id,
         duty_officer_name: req.duty_officer_name.trim().into(),
@@ -356,30 +360,41 @@ async fn update_incident(State(state): State<AppState>, user: CurrentUser, Path(
     Ok(Json(out))
 }
 
-/// Opens a maintenance concern for the repair the incident needs (once).
-async fn to_concern(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<IncidentFull>> {
+#[derive(Deserialize)]
+struct RepairConcern {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// Opens a maintenance concern for the repair the incident needs (once). The
+/// concern is visible to every maintenance reader, so it carries what needs
+/// repairing, written for that purpose; the restricted incident narrative stays
+/// on the incident (the concern only refers to its number).
+async fn to_concern(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<RepairConcern>) -> AppResult<Json<IncidentFull>> {
     need(&user, Permission::ManageIncidents)?;
     need_any(&user, &[Permission::ManageIssues, Permission::EncodeInspections])?;
     let scope = Scope::load(&state.db, &user).await?;
+    if req.title.trim().is_empty() || req.description.trim().is_empty() {
+        return Err(AppError::bad("Describe the repair needed (title and what to fix). The incident details stay restricted."));
+    }
     let txn = state.db.begin().await?;
     let mut i = incident_for(&txn, &scope, id, true).await?;
     if i.issue_id.is_some() {
         return Err(AppError::Conflict("This incident already has its concern.".into()));
     }
-    let summary: String = if i.category.is_empty() { i.description.chars().take(80).collect() } else { i.category.clone() };
-    let req = NewConcern {
+    let concern = NewConcern {
         area_id: Some(i.area_id),
-        title: format!("{}: {summary}", i.number),
-        description: i.description.clone(),
+        title: format!("{}: {}", i.number, req.title.trim()).chars().take(200).collect(),
+        description: req.description.trim().into(),
         priority: Some(i.priority),
         location_detail: i.location_detail.clone(),
-        reporter_worker_id: i.reporter_worker_id,
-        reporter_name: i.reporter_name.clone(),
+        reporter_name: format!("Incident {}", i.number),
         discovered_at: Some(i.occurred_at),
-        immediate_action: i.mitigation.clone(),
         ..Default::default()
     };
-    let issue = create_concern(&txn, &scope, &req, None, user.0.id).await?;
+    let issue = create_concern(&txn, &scope, &concern, None, user.0.id).await?;
     txn.execute(st("UPDATE decision_alerts SET origin = 'Incident' WHERE id = $1", vec![issue.into()])).await?;
     i.issue_id = Some(issue);
     let expect = i.version;
@@ -422,7 +437,6 @@ struct NewTurnover {
 /// between shifts.
 async fn create_turnover(State(state): State<AppState>, user: CurrentUser, Json(req): Json<NewTurnover>) -> AppResult<Json<Turnover>> {
     need(&user, Permission::ManageIncidents)?;
-    let scope = Scope::load(&state.db, &user).await?;
     if req.outgoing_name.trim().is_empty() || req.incoming_name.trim().is_empty() {
         return Err(AppError::bad("Name the outgoing and the incoming duty."));
     }
@@ -431,6 +445,8 @@ async fn create_turnover(State(state): State<AppState>, user: CurrentUser, Json(
             return Err(AppError::bad("Pick people from Personnel, or type the name."));
         }
     }
+    // Every open incident, whoever writes it: the night duty covers the whole
+    // estate. The list holds ids only; reading an incident still checks zones.
     let open: Vec<Incident> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_incidents x WHERE status <> 'Closed' ORDER BY occurred_at", vec![]).await?;
     let t = Turnover {
         id: Uuid::new_v4(),
@@ -443,7 +459,7 @@ async fn create_turnover(State(state): State<AppState>, user: CurrentUser, Json(
         restricted_areas: req.restricted_areas.trim().into(),
         pending_actions: req.pending_actions.trim().into(),
         responsible: req.responsible.trim().into(),
-        open_incidents: open.into_iter().filter(|i| scope.sees(i.area_id)).map(|i| i.id).collect(),
+        open_incidents: open.into_iter().map(|i| i.id).collect(),
         created_by: Some(user.0.id),
         created_at: Utc::now(),
         acknowledged_by: None,

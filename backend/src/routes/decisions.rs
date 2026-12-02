@@ -117,9 +117,13 @@ pub async fn update(
         Some(data) => Some(media::save_data_url(&state.upload_dir, "photos", data).await?),
         None => None,
     };
+    // A maintenance concern sent to the owner keeps its own zone; only its project link changes.
+    let maintenance = row.domain.as_deref() == Some("Maintenance");
     let mut a = row.into_active_model();
     a.work_item_id = Set(Some(item.id));
-    a.area_id = Set(item.area_id);
+    if !maintenance {
+        a.area_id = Set(item.area_id);
+    }
     a.urgency = Set(enc(&req.urgency));
     a.category = Set(enc(&req.category));
     a.title = Set(req.title.trim().to_string());
@@ -148,6 +152,20 @@ pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): 
     let status: DecisionStatus = convert::dec(&row.status);
     if status.is_resolved() {
         return Err(AppError::bad("The owner has already answered this, so it stays in the project history."));
+    }
+    if row.domain.as_deref() == Some("Maintenance") {
+        // A maintenance concern isn't deleted: it leaves the owner's queue and
+        // goes back to the maintenance registry, with the step in its history.
+        let txn = state.db.begin().await?;
+        let mut a = row.into_active_model();
+        a.work_item_id = Set(None);
+        a.status = Set("OfficeApproved".into());
+        a.update(&txn).await?;
+        crate::routes::maint::concerns::event(&txn, id, "withdrawn-from-owner-queue", serde_json::json!({}), "", user.0.id).await?;
+        txn.commit().await?;
+        state.hub.changed(&[DataScope::Decisions, DataScope::Map]).await;
+        state.hub.changed_staff(&[DataScope::Maintenance]).await;
+        return Ok(Json(serde_json::json!({ "ok": true, "withdrawn": true })));
     }
     DecisionAlerts::delete_by_id(id).exec(&state.db).await?;
     state.hub.changed(&[DataScope::Decisions, DataScope::Map]).await;

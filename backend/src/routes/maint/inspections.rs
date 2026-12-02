@@ -219,6 +219,7 @@ async fn encode(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
             reviewed_by: None,
             reviewed_at: None,
             correction_reason: String::new(),
+            encoders: vec![],
             version: -1,
         },
     };
@@ -229,8 +230,12 @@ async fn encode(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
     i.ended_at = req.ended_at;
     i.encoded_by = Some(user.0.id);
     i.encoded_at = now;
+    if !i.encoders.contains(&user.0.id) {
+        i.encoders.push(user.0.id);
+    }
     if i.version < 0 {
-        i.version = 0;
+        // Starts at 1: a second encoder who never saw this draft sends 0 and gets a conflict.
+        i.version = 1;
         insert(&txn, "maint_inspections", &i).await?;
     } else {
         let expect = i.version;
@@ -292,6 +297,25 @@ async fn submit(State(state): State<AppState>, user: CurrentUser, Path(id): Path
         return Err(AppError::bad("Nothing is encoded yet. A form with every line blank can be marked missing instead."));
     }
     for a in saved.iter().filter(|a| a.result == Answer::Defect) {
+        // A serial on the line must name a live concern the encoder can see, whether or not one was picked.
+        let slip: Option<Uuid> = if a.f02_ref.is_empty() {
+            None
+        } else {
+            txn.query_one(st("SELECT issue_id FROM maint_concern_details WHERE f02_serial = $1", vec![a.f02_ref.clone().into()]))
+                .await?
+                .and_then(|r| r.try_get::<Uuid>("", "issue_id").ok())
+        };
+        if let Some(id) = slip {
+            let c = concern_for(&txn, &scope, id)
+                .await
+                .map_err(|_| AppError::bad(format!("Concern slip {} belongs to a zone outside yours. Check the serial written on the form.", a.f02_ref)))?;
+            if !c.detail.status.is_active() {
+                return Err(AppError::bad(format!("Concern slip {} is already closed. Write a new slip for a new problem.", a.f02_ref)));
+            }
+            if a.issue_id.is_some_and(|picked| picked != id) {
+                return Err(AppError::bad(format!("Concern slip {} is a different concern from the one picked. Pick that one, or check the serial written on the form.", a.f02_ref)));
+            }
+        }
         let issue = match a.issue_id {
             Some(existing) => {
                 let c = concern_for(&txn, &scope, existing).await.map_err(|_| AppError::bad("A linked concern no longer exists. Pick it again."))?;
@@ -301,13 +325,6 @@ async fn submit(State(state): State<AppState>, user: CurrentUser, Path(id): Path
                 existing
             }
             None => {
-                let slip: Option<Uuid> = if a.f02_ref.is_empty() {
-                    None
-                } else {
-                    txn.query_one(st("SELECT issue_id FROM maint_concern_details WHERE f02_serial = $1", vec![a.f02_ref.clone().into()]))
-                        .await?
-                        .and_then(|r| r.try_get::<Uuid>("", "issue_id").ok())
-                };
                 match slip {
                     Some(id) => id,
                     None => {
@@ -338,6 +355,9 @@ async fn submit(State(state): State<AppState>, user: CurrentUser, Path(id): Path
         event(&txn, issue, "observation", json!({ "inspection_id": i.id, "item_key": a.item_key, "observation": a.observation }), "", user.0.id).await?;
     }
     let expect = i.version;
+    if !i.encoders.contains(&user.0.id) {
+        i.encoders.push(user.0.id);
+    }
     i.status = InspectionStatus::Submitted;
     i.submitted_at = Some(Utc::now());
     i.version += 1;
@@ -376,7 +396,7 @@ async fn review(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     if i.version != req.version {
         return Err(AppError::Conflict("This inspection was changed by someone else. Reload it and try again.".into()));
     }
-    if i.encoded_by == Some(user.0.id) {
+    if i.encoded_by == Some(user.0.id) || i.encoders.contains(&user.0.id) {
         return Err(AppError::forbidden("You encoded this one. Another reviewer has to check it."));
     }
     if !req.accept && req.reason.trim().is_empty() {

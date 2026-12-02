@@ -190,12 +190,28 @@ pub fn duty_night(local: NaiveDateTime) -> NaiveDate {
     }
 }
 
+/// A duty area's shift time as Service 5 stores it: "21:00", "9:00 PM", or a
+/// range such as "22:00-06:00" or "10:00 PM to 6:00 AM". Returns the start
+/// and, for a range, the end.
+pub fn parse_shift(s: &str) -> Option<(NaiveTime, Option<NaiveTime>)> {
+    let one = |x: &str| {
+        let x = x.trim().to_uppercase();
+        ["%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M%p"].iter().find_map(|f| NaiveTime::parse_from_str(&x, f).ok())
+    };
+    let normalized = s.to_lowercase().replace(" to ", "-").replace('\u{2013}', "-");
+    let mut parts = normalized.splitn(2, '-');
+    let start = one(parts.next()?)?;
+    let end = parts.next().and_then(one);
+    Some((start, end))
+}
+
 /// Whether a local time falls inside the covered hours of its night: from the
-/// earliest rostered shift start to the morning end (proposed 06:00).
+/// earliest rostered shift start to the morning end (proposed 06:00). A start
+/// before noon (such as a 02:00 watch) is on the morning after the evening.
 pub fn within_duty_hours(local: NaiveDateTime, shift_starts: &[NaiveTime], morning_end: NaiveTime) -> bool {
-    let Some(start) = shift_starts.iter().min() else { return false };
     let night = duty_night(local);
-    local >= night.and_time(*start) && local < (night + Duration::days(1)).and_time(morning_end)
+    let Some(start) = shift_starts.iter().map(|t| if t.hour() < 12 { (night + Duration::days(1)).and_time(*t) } else { night.and_time(*t) }).min() else { return false };
+    local >= start && local < (night + Duration::days(1)).and_time(morning_end)
 }
 
 /// Recorded times must follow each other: occurred, dispatched, arrived, made
@@ -249,6 +265,29 @@ mod tests {
         assert!(!within_duty_hours(at(3, 6, 0), &starts, six));
         assert!(!within_duty_hours(at(2, 19, 0), &starts, six), "before the earliest shift is not covered");
         assert!(!within_duty_hours(at(2, 22, 0), &[], six), "no roster, no covered hours");
+    }
+
+    #[test]
+    fn shifts_starting_after_midnight_are_the_next_morning() {
+        let t = |h: u32, m: u32| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let split = [t(22, 0), t(2, 0)];
+        assert!(!within_duty_hours(at(2, 20, 30), &split, t(6, 0)), "the 02:00 watch doesn't open the evening");
+        assert!(within_duty_hours(at(2, 23, 0), &split, t(6, 0)));
+        assert!(within_duty_hours(at(3, 5, 0), &split, t(6, 0)));
+        assert!(!within_duty_hours(at(3, 7, 0), &split, t(6, 0)));
+        assert!(!within_duty_hours(at(2, 15, 0), &[t(2, 0)], t(6, 0)), "a lone 02:00 start covers only the small hours");
+        assert!(within_duty_hours(at(3, 3, 0), &[t(2, 0)], t(6, 0)));
+    }
+
+    #[test]
+    fn shift_times_as_service5_stores_them() {
+        let t = |h: u32, m: u32| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(parse_shift("21:00"), Some((t(21, 0), None)));
+        assert_eq!(parse_shift("22:00-06:00"), Some((t(22, 0), Some(t(6, 0)))));
+        assert_eq!(parse_shift(" 22:00 - 06:00 "), Some((t(22, 0), Some(t(6, 0)))));
+        assert_eq!(parse_shift("9:00 PM"), Some((t(21, 0), None)));
+        assert_eq!(parse_shift("10:00 PM to 6:00 AM"), Some((t(22, 0), Some(t(6, 0)))));
+        assert_eq!(parse_shift("night"), None);
     }
 
     #[test]

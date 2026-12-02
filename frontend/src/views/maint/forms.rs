@@ -10,13 +10,13 @@ use shared::maintenance::*;
 use shared::*;
 use uuid::Uuid;
 
-use super::{sm_f01_html, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH};
+use super::{esc, print_foot, print_head, sm_f01_html, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
 use crate::components::ui::{EmptyState, Icon, Modal, Spinner};
-use crate::state::use_app;
+use crate::state::{use_app, AppState};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 4] = ["Inspections", "Register", "Checklists", "Schedules"];
+const TABS: [&str; 5] = ["Inspections", "Register", "Zone consolidation", "Checklists", "Schedules"];
 
 #[component]
 pub fn FormsPage() -> Element {
@@ -42,6 +42,7 @@ fn FormsView() -> Element {
             match tab() {
                 "Inspections" => rsx! { InspectionsTab { on_print: move |h| preview.set(Some(h)) } },
                 "Register" => rsx! { RegisterTab { on_print: move |h| preview.set(Some(h)) } },
+                "Zone consolidation" => rsx! { ConsolidationTab { on_print: move |h| preview.set(Some(h)) } },
                 "Checklists" => rsx! { ChecklistsTab {} },
                 _ => rsx! { SchedulesTab {} },
             }
@@ -208,6 +209,40 @@ fn InspectionsTab(on_print: EventHandler<String>) -> Element {
 
 // ------------------------------------------------------------------ register
 
+/// The paper came back: who received it and when (the actual receipt time,
+/// which can be earlier than the moment it is encoded).
+#[component]
+fn ReturnModal(id: Uuid, on_done: EventHandler<bool>) -> Element {
+    let app = use_app();
+    let mut by = use_signal(String::new);
+    let mut at = use_signal(|| crate::util::to_input(chrono::Utc::now()));
+    let save = move |_| async move {
+        let body = serde_json::json!({ "received_by": by(), "returned_at": crate::util::from_input(&at()) });
+        match api::post::<_, PaperForm>(&format!("/maintenance/forms/{id}/return"), &body).await {
+            Ok(_) => on_done.call(true),
+            Err(e) => app.error(e.message()),
+        }
+    };
+    rsx! {
+        Modal { title: "Form returned", on_close: move |_| on_done.call(false),
+            div { class: "space-y-3", "data-testid": "return-form",
+                div {
+                    label { class: "label", r#for: "ret-by", "Received at the office by" }
+                    input { id: "ret-by", class: "field", "data-testid": "reason-input", placeholder: "Name, as written on the form", value: "{by}", oninput: move |e| by.set(e.value()) }
+                }
+                div {
+                    label { class: "label", r#for: "ret-at", "Received at (actual time)" }
+                    input { id: "ret-at", r#type: "datetime-local", class: "field", "data-testid": "return-at", value: "{at}", oninput: move |e| at.set(e.value()) }
+                }
+                div { class: "flex justify-end gap-2",
+                    button { class: "btn-secondary", onclick: move |_| on_done.call(false), "Cancel" }
+                    button { class: "btn-primary", "data-testid": "reason-save", onclick: save, "Save" }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     Reprint,
@@ -295,7 +330,9 @@ fn RegisterTab(on_print: EventHandler<String>) -> Element {
                 },
             }
         }
-        if let Some((id, act)) = acting() {
+        if let Some((id, Act::Return)) = acting() {
+            ReturnModal { id, on_done: move |ok: bool| { acting.set(None); if ok { reload += 1; } } }
+        } else if let Some((id, act)) = acting() {
             {
                 let (title, label, placeholder, action) = match act {
                     Act::Reprint => ("Reprint the same serial", "Why", "e.g. Original got wet", "Reprint"),
@@ -324,6 +361,152 @@ fn RegisterTab(on_print: EventHandler<String>) -> Element {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ zone consolidation (SM-F03)
+
+fn f03_html(app: AppState, c: &Consolidation, area_label: &str) -> String {
+    let forms: String = c
+        .forms
+        .iter()
+        .map(|f| format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&f.serial), f.due_on.map(|d| d.to_string()).unwrap_or_default(), esc(&f.area_label), esc(&f.status)))
+        .collect();
+    let refs: String = c
+        .defect_refs
+        .iter()
+        .map(|d| format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", d.priority.as_str(), esc(&d.f02_serial), esc(&d.title), d.status.label()))
+        .collect();
+    let serial = format!("SM-F03 {} {}", area_label, c.period_from);
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8><title>SM-F03</title><style>{PRINT_CSS}</style></head><body><div class=page>{head}\
+         <table class=meta><tr><td class=k>Zone</td><td>{zone}</td><td class=k>Period</td><td>{from} to {to}</td></tr>\
+         <tr><td class=k>Zone monitor</td><td>{monitor}</td><td class=k>Submitted</td><td>{submitted}</td></tr>\
+         <tr><td class=k>Forms expected / received / missing</td><td colspan=3>{expected} / {received} / {missing}</td></tr></table>\
+         <p class=note><b>Forms</b></p><table><tr><th>Serial</th><th>Due</th><th>Sub-zone</th><th>Status</th></tr>{forms}</table>\
+         <p class=note><b>Concern references</b></p><table><tr><th>P</th><th>SM-F02</th><th>Concern</th><th>Status</th></tr>{refs}</table>\
+         <table class=meta><tr><td class=k>Unresolved risks</td><td>{risks}</td></tr><tr><td class=k>Endorsement</td><td>{endorsement}</td></tr></table>\
+         <table class=sig><tr><td>Zone monitor (pangalan / lagda / oras)</td><td>Received by office (lagda / oras)</td></tr></table>{foot}</div></body></html>",
+        head = print_head("SM-F03", "1", "Zone Consolidation", &c.period_from.to_string()),
+        foot = print_foot(app, &serial, 1, 1),
+        zone = esc(area_label),
+        from = c.period_from,
+        to = c.period_to,
+        monitor = esc(&c.zone_monitor_name),
+        submitted = crate::util::day_time(c.submitted_at),
+        expected = c.expected,
+        received = c.received,
+        missing = c.missing,
+        risks = esc(&c.unresolved_risks),
+        endorsement = esc(&c.endorsement),
+    )
+}
+
+/// SM-F03: what the register shows for a zone and period, checked and
+/// endorsed by the zone monitor, then recorded with its submission time.
+#[component]
+fn ConsolidationTab(on_print: EventHandler<String>) -> Element {
+    let app = use_app();
+    let zones = zone_choices(app);
+    let mut reload = use_signal(|| 0u32);
+    let mut area = use_signal(|| None::<Uuid>);
+    let today = Local::now().date_naive().to_string();
+    let mut from = use_signal({ let t = today.clone(); move || t });
+    let mut to = use_signal(move || today);
+    let mut monitor = use_signal(String::new);
+    let mut risks = use_signal(String::new);
+    let mut endorsement = use_signal(String::new);
+    let mut submitted = use_signal(|| crate::util::to_input(chrono::Utc::now()));
+    let summary = use_resource(move || async move {
+        let _ = (EPOCH(), reload());
+        let Some(a) = area() else { return None };
+        api::get::<ConsolidationSummary>(&format!("/maintenance/consolidation?area_id={a}&from={}&to={}", from(), to())).await.ok()
+    });
+    let recorded = use_resource(move || async move {
+        let _ = (EPOCH(), reload());
+        api::get::<Vec<Consolidation>>("/maintenance/consolidations").await.unwrap_or_default()
+    });
+    let can_record = app.can(Permission::ReviewInspections) || app.can(Permission::IssueForms);
+    let save = move |_| async move {
+        let Some(a) = area() else {
+            app.error("Pick the zone.");
+            return;
+        };
+        let body = serde_json::json!({
+            "area_id": a, "period_from": from(), "period_to": to(), "zone_monitor_name": monitor(),
+            "unresolved_risks": risks(), "endorsement": endorsement(), "submitted_at": crate::util::from_input(&submitted())
+        });
+        match api::post::<_, Consolidation>("/maintenance/consolidations", &body).await {
+            Ok(_) => {
+                app.success("Zone consolidation recorded");
+                reload += 1;
+            }
+            Err(e) => app.error(e.message()),
+        }
+    };
+    let flat = app.flat_areas();
+    let label_of = move |id: Uuid| crate::util::area_path_label(&flat, id);
+    rsx! {
+        section { class: "card p-4 space-y-3", "data-testid": "f03-form",
+            p { class: "font-semibold", "Zone consolidation (SM-F03)" }
+            div { class: "grid sm:grid-cols-3 gap-2",
+                select { class: "field", "data-testid": "f03-area", "aria-label": "Zone", onchange: move |e| area.set(Uuid::parse_str(&e.value()).ok()),
+                    option { value: "", "Zone\u{2026}" }
+                    for (id, label, _) in zones { option { key: "{id}", value: "{id}", "{label}" } }
+                }
+                input { class: "field", r#type: "date", "data-testid": "f03-from", "aria-label": "From", value: "{from}", oninput: move |e| from.set(e.value()) }
+                input { class: "field", r#type: "date", "data-testid": "f03-to", "aria-label": "To", value: "{to}", oninput: move |e| to.set(e.value()) }
+            }
+            match summary().flatten() {
+                None => rsx! { p { class: "text-sm text-muted", "Pick a zone and the period." } },
+                Some(s) => rsx! {
+                    div { class: "space-y-2 text-sm", "data-testid": "f03-summary",
+                        p { class: "font-medium", "data-testid": "f03-counts", "Expected {s.expected} \u{b7} received {s.received} \u{b7} missing {s.missing}" }
+                        ul { class: "divide-y divide-line",
+                            for f in s.forms.iter() {
+                                li { key: "{f.serial}-{f.area_label}-{f.status}", class: "py-1", span { class: "font-mono", "{f.serial}" } " \u{b7} {f.area_label} \u{b7} {f.status}" }
+                            }
+                        }
+                        if !s.defect_refs.is_empty() {
+                            p { class: "eyebrow", "Concern references" }
+                            ul { "data-testid": "f03-refs",
+                                for d in s.defect_refs.iter() { li { key: "{d.issue_id}", "{d.priority.as_str()} \u{b7} {d.f02_serial} {d.title} ({d.status.label()})" } }
+                            }
+                        }
+                        if !s.open_risks.is_empty() {
+                            p { class: "eyebrow", "Open P1/P2 concerns in the zone" }
+                            ul { for d in s.open_risks.iter() { li { key: "{d.issue_id}", "{d.priority.as_str()} \u{b7} {d.title}" } } }
+                        }
+                    }
+                },
+            }
+            if can_record {
+                div { class: "grid sm:grid-cols-2 gap-2",
+                    input { class: "field", "data-testid": "f03-monitor", placeholder: "Zone monitor (as signed)", value: "{monitor}", oninput: move |e| monitor.set(e.value()) }
+                    input { class: "field", r#type: "datetime-local", "aria-label": "Submitted at", value: "{submitted}", oninput: move |e| submitted.set(e.value()) }
+                    textarea { class: "field sm:col-span-2", rows: "2", placeholder: "Unresolved risks (as written)", value: "{risks}", oninput: move |e| risks.set(e.value()) }
+                    input { class: "field sm:col-span-2", placeholder: "Endorsement (as written)", value: "{endorsement}", oninput: move |e| endorsement.set(e.value()) }
+                }
+                div { class: "flex justify-end", button { class: "btn-primary", "data-testid": "f03-save", onclick: save, "Record SM-F03" } }
+            }
+        }
+        section { class: "card p-4 space-y-2",
+            p { class: "font-semibold", "Recorded consolidations" }
+            match recorded() {
+                None => rsx! { Spinner {} },
+                Some(list) if list.is_empty() => rsx! { p { class: "text-sm text-muted", "None yet." } },
+                Some(list) => rsx! {
+                    ul { class: "divide-y divide-line text-sm", "data-testid": "f03-list",
+                        for c in list {
+                            li { key: "{c.id}", class: "py-2 flex flex-wrap items-center gap-2", "data-testid": "f03-row",
+                                span { class: "flex-1", {label_of(c.area_id)} " \u{b7} {c.period_from} to {c.period_to} \u{b7} {c.expected}/{c.received}/{c.missing} \u{b7} {c.zone_monitor_name}" }
+                                button { class: "btn-ghost text-sm", "data-testid": "f03-print", onclick: { let html = f03_html(app, &c, &label_of(c.area_id)); move |_| on_print.call(html.clone()) }, "Print" }
+                            }
+                        }
+                    }
+                },
             }
         }
     }

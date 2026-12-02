@@ -125,12 +125,15 @@ test("the timeline: times follow each other, corrections need a note, closed sta
 });
 
 test("an incident opens one linked concern; the turnover lists open incidents and the incoming duty acknowledges it", async ({ request }) => {
-  const made = await request.post(`/api/maintenance/incidents/${open.id}/concern`);
+  const repair = { data: { title: "Pantry pipe repair", description: "Replace the burst section under the sink" } };
+  expect((await request.post(`/api/maintenance/incidents/${open.id}/concern`, { data: { title: "", description: "" } })).status(), "the repair is described").toBe(400);
+  const made = await request.post(`/api/maintenance/incidents/${open.id}/concern`, repair);
   expect(made.ok(), await made.text()).toBeTruthy();
   const issue = (await made.json()).incident.issue_id;
   const concern = await (await request.get(`/api/maintenance/concerns/${issue}`)).json();
   expect(concern.concern.title.startsWith(open.number)).toBeTruthy();
-  expect((await request.post(`/api/maintenance/incidents/${open.id}/concern`)).status()).toBe(409);
+  expect(JSON.stringify(concern), "the restricted incident narrative stays on the incident").not.toContain("Burst pipe in the pantry");
+  expect((await request.post(`/api/maintenance/incidents/${open.id}/concern`, repair)).status()).toBe(409);
 
   expect((await request.post("/api/maintenance/turnovers", { data: { outgoing_name: "", incoming_name: "Day duty" } })).status()).toBe(400);
   const t = await (await request.post("/api/maintenance/turnovers", { data: { outgoing_name: "Night duty", incoming_name: "Day duty", pending_actions: "Plumber at 08:00" } })).json();
@@ -150,7 +153,7 @@ test("the Emergency response page: incidents, the record, SM-F07 and tonight's r
   await page.getByTestId("inc-row").filter({ hasText: "P3" }).getByTestId("inc-open").click();
   const detail = page.getByTestId("inc-detail");
   await expect(detail.getByTestId("inc-roster")).toContainText("outside rostered hours");
-  await detail.getByTestId("inc-dispatched").click();
+  await detail.getByTestId("inc-set-dispatched_at").click();
   await expect(detail).toHaveAttribute("data-status", "Responding");
   await detail.getByTestId("inc-print").click();
   await expect(page.frameLocator("[data-testid=maint-print-frame]").getByText("Night Incident")).toBeVisible();

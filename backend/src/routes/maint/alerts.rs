@@ -3,42 +3,54 @@
 //! A sweep (every 5 minutes from the existing scheduler tick, or on demand)
 //! finds what needs attention, keeps one alert per rule/record/window, raises
 //! the escalation level from the alert's original age (never reset), and
-//! resolves alerts whose condition has cleared. Snoozing needs a reason and
-//! an expiry. Snapshots freeze the counts at 06:00 and 18:00, weekly and
-//! monthly; the existing 00:00/07:00/07:30/17:00 jobs are untouched.
+//! resolves alerts whose condition has cleared. Snoozing needs a reason and an
+//! expiry; a P1 can't be snoozed. Snapshots are taken at 06:00 (the night),
+//! 18:00 (the day), Monday 07:00 (the prior week) and the 1st at 08:00 (the
+//! prior month), late if the server was down; taking one again makes a new
+//! revision with its reason. The existing 00:00/07:00/07:30/17:00 jobs and the
+//! Construction reports are untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared::incidents::duty_night;
 use shared::maint_alerts::*;
 use shared::maintenance::Priority;
-use shared::Permission;
+use shared::{Permission, UserRole};
 use uuid::Uuid;
 
 use super::foundation::READERS;
-use super::{internal, need_any, notify, row, rows, st, today, update, Scope};
+use super::{count, internal, need_any, notify, row, rows, st, today, update, Scope};
 use crate::error::{AppError, AppResult};
 use crate::services::{all_areas, load_settings};
 use crate::state::{AppState, CurrentUser};
 
 const INCIDENT_READERS: &[Permission] = &[Permission::ViewIncidents, Permission::ManageIncidents];
 
+fn sees_incidents(user: &CurrentUser) -> bool {
+    INCIDENT_READERS.iter().any(|p| user.0.can(*p))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/maintenance/dashboard", get(dashboard))
         .route("/maintenance/alerts", get(list))
+        .route("/maintenance/alerts/critical", get(critical))
         .route("/maintenance/alerts/sweep", post(sweep_now))
         .route("/maintenance/alerts/{id}/ack", post(ack))
         .route("/maintenance/alerts/{id}/snooze", post(snooze))
         .route("/maintenance/snapshots", get(list_snapshots).post(take_now))
         .route("/maintenance/snapshots/{id}", get(snapshot))
+        .route("/maintenance/snapshots/{id}/approve", post(approve))
+        .route("/maintenance/snapshots/{id}/csv", get(csv))
 }
 
 struct Found {
@@ -47,7 +59,6 @@ struct Found {
     window: String,
     priority: Priority,
     title: String,
-    body: String,
     area_id: Option<Uuid>,
     link: &'static str,
     since: DateTime<Utc>,
@@ -69,6 +80,15 @@ fn ts(v: &Value) -> Option<DateTime<Utc>> {
     serde_json::from_value(v.clone()).ok()
 }
 
+fn day_of(v: &Value) -> Option<NaiveDate> {
+    v.as_str().and_then(|s| NaiveDate::parse_from_str(&s[..s.len().min(10)], "%Y-%m-%d").ok())
+}
+
+/// Local midnight at the start of a day, in UTC.
+pub(crate) fn local_start(d: NaiveDate) -> DateTime<Utc> {
+    Local.from_local_datetime(&d.and_time(NaiveTime::MIN)).earliest().map(|t| t.with_timezone(&Utc)).unwrap_or_else(|| d.and_time(NaiveTime::MIN).and_utc())
+}
+
 /// Everything that needs attention right now, by rule.
 async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
     let now = Utc::now();
@@ -76,7 +96,7 @@ async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
     let mut out = vec![];
     for r in q(db, "SELECT jsonb_build_object('id', id, 'area', area_id, 'due', due_on, 'status', status) AS j FROM maint_occurrences WHERE due_on < $1::date AND status IN ('Scheduled', 'Issued', 'Missing')", vec![day.clone().into()]).await? {
         let Some(id) = uuid(&r["id"]) else { continue };
-        out.push(Found { rule: AlertRule::MissedInspection, record_id: id, window: String::new(), priority: Priority::P3, title: format!("Inspection due {} not done ({})", r["due"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or("")), body: String::new(), area_id: uuid(&r["area"]), link: "/maintenance/forms", since: now });
+        out.push(Found { rule: AlertRule::MissedInspection, record_id: id, window: String::new(), priority: Priority::P3, title: format!("Inspection due {} not done ({})", r["due"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or("")), area_id: uuid(&r["area"]), link: "/maintenance/forms", since: now });
     }
     let concerns = q(
         db,
@@ -90,79 +110,121 @@ async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
         let p = prio(c["p"].as_str().unwrap_or(""));
         let title = c["title"].as_str().unwrap_or("").to_string();
         if c["status"] == "Open" {
-            out.push(Found { rule: AlertRule::UnacknowledgedConcern, record_id: id, window: String::new(), priority: p, title: format!("Not yet triaged: {title}"), body: String::new(), area_id: uuid(&c["area"]), link: "/maintenance/concerns", since: ts(&c["at"]).unwrap_or(now) });
+            out.push(Found { rule: AlertRule::UnacknowledgedConcern, record_id: id, window: String::new(), priority: p, title: format!("Not yet triaged: {title}"), area_id: uuid(&c["area"]), link: "/maintenance/concerns", since: ts(&c["at"]).unwrap_or(now) });
         }
-        if let Some(t) = c["target"].as_str().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).filter(|t| *t < today()) {
-            out.push(Found { rule: AlertRule::OverdueConcern, record_id: id, window: t.to_string(), priority: p, title: format!("Past its target date {t}: {title}"), body: String::new(), area_id: uuid(&c["area"]), link: "/maintenance/concerns", since: now });
+        if let Some(t) = day_of(&c["target"]).filter(|t| *t < today()) {
+            out.push(Found { rule: AlertRule::OverdueConcern, record_id: id, window: t.to_string(), priority: p, title: format!("Past its target date {t}: {title}"), area_id: uuid(&c["area"]), link: "/maintenance/concerns", since: now });
         }
     }
     let work = q(
         db,
         "SELECT jsonb_build_object('id', w.id, 'p', w.priority, 'status', w.status, 'title', w.title, 'area', w.area_id, 'done', w.completed_at, \
-         'last', (SELECT max(at) FROM maint_work_events e WHERE e.work_order_id = w.id)) AS j FROM maint_work_orders w WHERE w.status NOT IN ('Closed', 'Cancelled')",
+         'target', w.target_date, 'reopened', w.reopen_count, 'last', (SELECT max(at) FROM maint_work_events e WHERE e.work_order_id = w.id)) AS j \
+         FROM maint_work_orders w WHERE w.status NOT IN ('Closed', 'Cancelled')",
         vec![],
     )
     .await?;
     for w in work {
         let Some(id) = uuid(&w["id"]) else { continue };
+        let p = prio(w["p"].as_str().unwrap_or(""));
         let title = w["title"].as_str().unwrap_or("").to_string();
-        if w["status"] == "AwaitingVerification" {
-            if let Some(done) = ts(&w["done"]).filter(|d| *d < now - Duration::days(2)) {
-                out.push(Found { rule: AlertRule::UnverifiedWork, record_id: id, window: done.date_naive().to_string(), priority: Priority::P3, title: format!("Waiting for verification: {title}"), body: String::new(), area_id: uuid(&w["area"]), link: "/maintenance/work-orders", since: done });
+        let area = uuid(&w["area"]);
+        let status = w["status"].as_str().unwrap_or("");
+        let last = ts(&w["last"]);
+        match status {
+            "AwaitingVerification" => {
+                if let Some(done) = ts(&w["done"]).filter(|d| *d < now - Duration::days(2)) {
+                    out.push(Found { rule: AlertRule::UnverifiedWork, record_id: id, window: done.date_naive().to_string(), priority: Priority::P3, title: format!("Waiting for verification: {title}"), area_id: area, link: "/maintenance/work-orders", since: done });
+                }
             }
-        } else if let Some(last) = ts(&w["last"]).filter(|l| *l < now - Duration::days(7)) {
-            out.push(Found { rule: AlertRule::StaleWork, record_id: id, window: last.date_naive().to_string(), priority: prio(w["p"].as_str().unwrap_or("")), title: format!("No progress for a week: {title}"), body: String::new(), area_id: uuid(&w["area"]), link: "/maintenance/work-orders", since: last });
+            "AwaitingMaterials" | "AwaitingApproval" | "AwaitingContractor" => {
+                if let Some(l) = last.filter(|l| *l < now - Duration::days(3)) {
+                    out.push(Found { rule: AlertRule::AwaitingMaterials, record_id: id, window: l.date_naive().to_string(), priority: p, title: format!("Waiting for more than 3 days: {title}"), area_id: area, link: "/maintenance/work-orders", since: l });
+                }
+            }
+            _ => {
+                if let Some(l) = last.filter(|l| *l < now - Duration::days(7)) {
+                    out.push(Found { rule: AlertRule::StaleWork, record_id: id, window: l.date_naive().to_string(), priority: p, title: format!("No progress for a week: {title}"), area_id: area, link: "/maintenance/work-orders", since: l });
+                }
+            }
+        }
+        if status != "AwaitingVerification" {
+            if let Some(t) = day_of(&w["target"]).filter(|t| *t < today()) {
+                out.push(Found { rule: AlertRule::OverdueWorkOrder, record_id: id, window: t.to_string(), priority: p, title: format!("Past its target date {t}: {title}"), area_id: area, link: "/maintenance/work-orders", since: now });
+            }
+        }
+        if let Some(n) = w["reopened"].as_i64().filter(|n| *n > 0) {
+            out.push(Found { rule: AlertRule::Recurrence, record_id: id, window: format!("reopened:{n}"), priority: p, title: format!("Reopened {n}\u{d7}: {title}"), area_id: area, link: "/maintenance/work-orders", since: now });
         }
     }
-    let horizon = (today() + Duration::days(30)).to_string();
+    // The same equipment with two or more concerns in 30 days (a duplicate or
+    // not-a-defect concern is Cancelled and doesn't count).
+    for r in q(
+        db,
+        "SELECT jsonb_build_object('asset', d.asset_id, 'n', count(*), 'latest', max(d.encoded_at), 'name', x.name, 'area', x.current_area_id) AS j \
+         FROM maint_concern_details d JOIN assets x ON x.id = d.asset_id \
+         WHERE d.asset_id IS NOT NULL AND d.status <> 'Cancelled' AND d.encoded_at > now() - interval '30 days' GROUP BY d.asset_id, x.name, x.current_area_id HAVING count(*) >= 2",
+        vec![],
+    )
+    .await?
+    {
+        let Some(id) = uuid(&r["asset"]) else { continue };
+        let latest = ts(&r["latest"]).map(|t| t.date_naive().to_string()).unwrap_or_default();
+        out.push(Found { rule: AlertRule::Recurrence, record_id: id, window: format!("concerns:{latest}"), priority: Priority::P3, title: format!("{} concerns on {} in 30 days", r["n"], r["name"].as_str().unwrap_or("the same equipment")), area_id: uuid(&r["area"]), link: "/maintenance/equipment-care", since: now });
+    }
+    let soon = (today() + Duration::days(30)).to_string();
     for a in q(
         db,
         "SELECT jsonb_build_object('id', p.asset_id, 'name', x.name, 'area', x.current_area_id, 'svc', p.next_service_due, 'cert', p.certificate_expiry) AS j \
          FROM maint_asset_profiles p JOIN assets x ON x.id = p.asset_id WHERE NOT x.is_retired AND (p.next_service_due <= $1::date OR p.certificate_expiry <= $1::date)",
-        vec![horizon.into()],
+        vec![soon.into()],
     )
     .await?
     {
         let Some(id) = uuid(&a["id"]) else { continue };
         let name = a["name"].as_str().unwrap_or("").to_string();
-        if let Some(d) = a["svc"].as_str().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).filter(|d| *d <= today() + Duration::days(7)) {
-            out.push(Found { rule: AlertRule::ServiceDue, record_id: id, window: d.to_string(), priority: if d < today() { Priority::P2 } else { Priority::P3 }, title: format!("Service due {d}: {name}"), body: String::new(), area_id: uuid(&a["area"]), link: "/maintenance/equipment-care", since: now });
+        if let Some(d) = day_of(&a["svc"]).filter(|d| *d <= today() + Duration::days(7)) {
+            out.push(Found { rule: AlertRule::ServiceDue, record_id: id, window: d.to_string(), priority: if d < today() { Priority::P2 } else { Priority::P3 }, title: format!("Service due {d}: {name}"), area_id: uuid(&a["area"]), link: "/maintenance/equipment-care", since: now });
         }
-        if let Some(d) = a["cert"].as_str().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
-            out.push(Found { rule: AlertRule::CertificateDue, record_id: id, window: d.to_string(), priority: Priority::P2, title: format!("Certificate expires {d}: {name}"), body: String::new(), area_id: uuid(&a["area"]), link: "/maintenance/equipment-care", since: now });
+        if let Some(d) = day_of(&a["cert"]).filter(|d| *d <= today() + Duration::days(30)) {
+            out.push(Found { rule: AlertRule::CertificateDue, record_id: id, window: d.to_string(), priority: if d < today() { Priority::P1 } else { Priority::P2 }, title: format!("Certificate expires {d}: {name}"), area_id: uuid(&a["area"]), link: "/maintenance/equipment-care", since: now });
         }
     }
+    // Outside limits until a retest, or a later reading of the same values within limits.
     for r in q(
         db,
-        "SELECT jsonb_build_object('id', r.id, 'name', x.name, 'area', x.current_area_id, 'at', r.taken_at, 'params', r.out_of_limit) AS j FROM maint_readings r JOIN assets x ON x.id = r.asset_id \
-         WHERE jsonb_array_length(r.out_of_limit) > 0 AND r.taken_at > now() - interval '7 days' AND NOT EXISTS (SELECT 1 FROM maint_readings t WHERE t.retest_of = r.id)",
+        "SELECT jsonb_build_object('id', r.id, 'name', x.name, 'area', x.current_area_id, 'at', r.taken_at, 'params', r.out_of_limit) AS j \
+         FROM maint_readings r JOIN assets x ON x.id = r.asset_id \
+         WHERE jsonb_array_length(r.out_of_limit) > 0 \
+           AND NOT EXISTS (SELECT 1 FROM maint_readings t WHERE t.retest_of = r.id) \
+           AND NOT EXISTS (SELECT 1 FROM maint_readings l WHERE l.asset_id = r.asset_id AND l.taken_at > r.taken_at \
+                           AND jsonb_array_length(l.out_of_limit) = 0 AND l.\"values\" ?& ARRAY(SELECT jsonb_array_elements_text(r.out_of_limit)))",
         vec![],
     )
     .await?
     {
         let Some(id) = uuid(&r["id"]) else { continue };
         let params: Vec<String> = serde_json::from_value(r["params"].clone()).unwrap_or_default();
-        out.push(Found { rule: AlertRule::OutOfLimitReading, record_id: id, window: String::new(), priority: Priority::P2, title: format!("{} outside limits ({}), no retest", r["name"].as_str().unwrap_or(""), params.join(", ")), body: String::new(), area_id: uuid(&r["area"]), link: "/maintenance/equipment-care", since: ts(&r["at"]).unwrap_or(now) });
+        out.push(Found { rule: AlertRule::OutOfLimitReading, record_id: id, window: String::new(), priority: Priority::P2, title: format!("{} outside limits ({}), no retest", r["name"].as_str().unwrap_or(""), params.join(", ")), area_id: uuid(&r["area"]), link: "/maintenance/equipment-care", since: ts(&r["at"]).unwrap_or(now) });
     }
-    db.execute(st("UPDATE maint_pm_occurrences SET status = 'Missed' WHERE status = 'Due' AND window_end < $1::date", vec![day.into()])).await?;
+    super::assets::mark_missed(db).await?;
     for o in q(
         db,
-        "SELECT jsonb_build_object('id', o.id, 'title', p.title, 'area', p.area_id, 'due', o.due_on) AS j FROM maint_pm_occurrences o JOIN maint_pm_plans p ON p.id = o.plan_id \
-         WHERE o.status = 'Missed' AND o.due_on > now() - interval '60 days'",
+        "SELECT jsonb_build_object('id', o.id, 'title', p.title, 'area', p.area_id, 'due', o.due_on) AS j FROM maint_pm_occurrences o JOIN maint_pm_plans p ON p.id = o.plan_id WHERE o.status = 'Missed'",
         vec![],
     )
     .await?
     {
         let Some(id) = uuid(&o["id"]) else { continue };
-        out.push(Found { rule: AlertRule::MissedPreventive, record_id: id, window: String::new(), priority: Priority::P3, title: format!("Missed preventive task due {}: {}", o["due"].as_str().unwrap_or(""), o["title"].as_str().unwrap_or("")), body: String::new(), area_id: uuid(&o["area"]), link: "/maintenance/equipment-care", since: now });
+        out.push(Found { rule: AlertRule::MissedPreventive, record_id: id, window: String::new(), priority: Priority::P3, title: format!("Missed preventive task due {}: {}", o["due"].as_str().unwrap_or(""), o["title"].as_str().unwrap_or("")), area_id: uuid(&o["area"]), link: "/maintenance/equipment-care", since: now });
     }
     for i in q(db, "SELECT jsonb_build_object('id', id, 'p', priority, 'num', number, 'area', area_id, 'at', occurred_at) AS j FROM maint_incidents WHERE status <> 'Closed' AND occurred_at < now() - interval '12 hours'", vec![]).await? {
         let Some(id) = uuid(&i["id"]) else { continue };
-        out.push(Found { rule: AlertRule::OpenIncident, record_id: id, window: String::new(), priority: prio(i["p"].as_str().unwrap_or("")), title: format!("Incident {} still open", i["num"].as_str().unwrap_or("")), body: String::new(), area_id: uuid(&i["area"]), link: "/maintenance/emergency", since: ts(&i["at"]).unwrap_or(now) });
+        out.push(Found { rule: AlertRule::OpenIncident, record_id: id, window: String::new(), priority: prio(i["p"].as_str().unwrap_or("")), title: format!("Incident {} still open", i["num"].as_str().unwrap_or("")), area_id: uuid(&i["area"]), link: "/maintenance/emergency", since: ts(&i["at"]).unwrap_or(now) });
     }
-    // Tonight's posts with fewer people than the duty area needs.
+    // Tonight's posts with fewer people than the duty area needs. Personnel
+    // records are encrypted at rest, so they are read through the workforce service.
     let night = duty_night(Local::now().naive_local());
-    // Personnel records are encrypted at rest: read them through the workforce service.
     let night_key = night.to_string();
     let schedule = crate::services::workforce::list_records(db, "duty_schedules").await?.into_iter().find(|s| s["dateStr"].as_str() == Some(night_key.as_str()));
     let mut filled: HashMap<String, i64> = HashMap::new();
@@ -174,21 +236,23 @@ async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
         let needed = area["workersNeeded"].as_i64().unwrap_or(1);
         let have = filled.get(&id).copied().unwrap_or(0);
         if have < needed {
-            out.push(Found { rule: AlertRule::VacantDuty, record_id: Uuid::nil(), window: format!("{night}:{id}"), priority: Priority::P2, title: format!("{} has {have} of {needed} on duty tonight ({night})", area["name"].as_str().unwrap_or("A duty post")), body: String::new(), area_id: None, link: "/operations", since: now });
+            out.push(Found { rule: AlertRule::VacantDuty, record_id: Uuid::nil(), window: format!("{night}:{id}"), priority: Priority::P2, title: format!("{} has {have} of {needed} on duty tonight ({night})", area["name"].as_str().unwrap_or("A duty post")), area_id: None, link: "/operations", since: now });
         }
     }
     Ok(out)
 }
 
 /// Runs the rules, stores new alerts once, resolves cleared ones and raises
-/// escalation levels. Called by the scheduler and by "check now".
+/// escalation levels. An alert whose condition comes back after it was
+/// resolved is live again: its old acknowledgment and snooze no longer apply.
+/// Rising to P1 cancels a snooze. Called by the scheduler and by "check now".
 pub async fn sweep(state: &AppState) -> AppResult<String> {
     let targets = load_settings(&state.db).await?.maint_alert_targets;
     let now = Utc::now();
     let txn = state.db.begin().await?;
     let found = detect(&txn).await?;
     let mut keys = vec![];
-    let mut fresh = 0u64;
+    let (mut fresh, mut woken) = (0u64, 0u64);
     for f in &found {
         let key = format!("{:?}:{}:{}", f.rule, f.record_id, f.window);
         keys.push(key.clone());
@@ -199,7 +263,7 @@ pub async fn sweep(state: &AppState) -> AppResult<String> {
             dedupe_key: key,
             priority: f.priority,
             title: f.title.clone(),
-            body: f.body.clone(),
+            body: String::new(),
             area_id: f.area_id,
             link: f.link.into(),
             first_seen_at: f.since.min(now),
@@ -210,20 +274,31 @@ pub async fn sweep(state: &AppState) -> AppResult<String> {
             acknowledged_at: None,
             snoozed_until: None,
             snooze_reason: String::new(),
+            snoozed_by: None,
             resolved_at: None,
             version: 0,
         };
         let j = serde_json::to_value(&a).map_err(internal)?;
+        // `existing` is the row before this upsert: one that was resolved, or was
+        // snoozed and is now P1, comes back live and needs a notice like a new one.
         let r = txn
             .query_one(st(
-                "INSERT INTO maint_alerts SELECT * FROM jsonb_populate_record(NULL::maint_alerts, $1) \
-                 ON CONFLICT (dedupe_key) DO UPDATE SET last_seen_at = excluded.last_seen_at, title = excluded.title, priority = excluded.priority, resolved_at = NULL \
-                 RETURNING (xmax = 0) AS inserted",
-                vec![j.into()],
+                "WITH existing AS (SELECT resolved_at, snoozed_until FROM maint_alerts WHERE dedupe_key = $2) \
+                 INSERT INTO maint_alerts SELECT * FROM jsonb_populate_record(NULL::maint_alerts, $1) \
+                 ON CONFLICT (dedupe_key) DO UPDATE SET last_seen_at = excluded.last_seen_at, title = excluded.title, priority = excluded.priority, area_id = excluded.area_id, \
+                 acknowledged_by = CASE WHEN maint_alerts.resolved_at IS NOT NULL THEN NULL ELSE maint_alerts.acknowledged_by END, \
+                 acknowledged_at = CASE WHEN maint_alerts.resolved_at IS NOT NULL THEN NULL ELSE maint_alerts.acknowledged_at END, \
+                 snoozed_until = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN NULL ELSE maint_alerts.snoozed_until END, \
+                 snooze_reason = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN '' ELSE maint_alerts.snooze_reason END, \
+                 snoozed_by = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN NULL ELSE maint_alerts.snoozed_by END, \
+                 resolved_at = NULL, version = maint_alerts.version + 1 \
+                 RETURNING (xmax = 0) AS inserted, EXISTS (SELECT 1 FROM existing WHERE resolved_at IS NOT NULL OR (snoozed_until > now() AND $3)) AS woke",
+                vec![j.into(), a.dedupe_key.as_str().into(), (a.priority == Priority::P1).into()],
             ))
             .await?;
-        if r.and_then(|r| r.try_get::<bool>("", "inserted").ok()).unwrap_or(false) {
-            fresh += 1;
+        if let Some(r) = r {
+            fresh += r.try_get::<bool>("", "inserted").unwrap_or(false) as u64;
+            woken += r.try_get::<bool>("", "woke").unwrap_or(false) as u64;
         }
     }
     let resolved = txn
@@ -246,15 +321,15 @@ pub async fn sweep(state: &AppState) -> AppResult<String> {
         }
     }
     txn.commit().await?;
-    if fresh + resolved + escalated > 0 {
+    if fresh + woken + resolved + escalated > 0 {
         notify(state).await;
     }
     Ok(format!("{} conditions; {fresh} new alerts, {resolved} resolved, {escalated} escalated.", found.len()))
 }
 
-/// Who may see an alert: incident alerts only for the incident permissions.
+/// Who may see an alert: incident alerts only with an incident permission; the rest by zone.
 fn visible(user: &CurrentUser, scope: &Scope, a: &MaintAlert) -> bool {
-    let perm_ok = if a.rule == AlertRule::OpenIncident { INCIDENT_READERS.iter().any(|p| user.0.can(*p)) } else { true };
+    let perm_ok = a.rule != AlertRule::OpenIncident || sees_incidents(user);
     perm_ok && a.area_id.is_none_or(|area| scope.sees(area))
 }
 
@@ -272,6 +347,26 @@ async fn list(State(state): State<AppState>, user: CurrentUser, Query(lq): Query
     if !lq.all {
         out.sort_by(|a, b| (a.priority, std::cmp::Reverse(a.escalation_level), a.first_seen_at).cmp(&(b.priority, std::cmp::Reverse(b.escalation_level), b.first_seen_at)));
     }
+    Ok(Json(out))
+}
+
+/// Critical alerts this person may see (P1, or escalated and not acknowledged).
+/// The app shows them in every workspace, so switching to Construction never
+/// hides them. People with only the incident permissions see incident alerts.
+async fn critical(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<MaintAlert>>> {
+    let incidents = sees_incidents(&user);
+    let reader = READERS.iter().any(|p| user.0.can(*p));
+    if user.0.role == UserRole::VipClient || !(incidents || reader) {
+        return Err(AppError::forbidden("Maintenance alerts are internal to the office."));
+    }
+    let scope = Scope::load(&state.db, &user).await?;
+    let now = Utc::now();
+    let mut out: Vec<MaintAlert> = rows::<MaintAlert>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE resolved_at IS NULL", vec![])
+        .await?
+        .into_iter()
+        .filter(|a| a.is_critical(now) && visible(&user, &scope, a) && (reader || a.rule == AlertRule::OpenIncident))
+        .collect();
+    out.sort_by(|a, b| (a.priority, std::cmp::Reverse(a.escalation_level)).cmp(&(b.priority, std::cmp::Reverse(b.escalation_level))));
     Ok(Json(out))
 }
 
@@ -328,6 +423,7 @@ async fn snooze(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     }
     a.snoozed_until = Some(req.until);
     a.snooze_reason = req.reason.trim().into();
+    a.snoozed_by = Some(user.0.id);
     a.version += 1;
     update(&txn, "maint_alerts", &a, None).await?;
     txn.commit().await?;
@@ -337,37 +433,84 @@ async fn snooze(State(state): State<AppState>, user: CurrentUser, Path(id): Path
 
 // ------------------------------------------------------------------ dashboard and snapshots
 
-fn day_of(v: &Value) -> Option<NaiveDate> {
-    v.as_str().and_then(|s| NaiveDate::parse_from_str(&s[..s.len().min(10)], "%Y-%m-%d").ok())
-}
-
-/// The counts, limited to what the scope can see; "in period" counts start at `from`.
-pub(crate) async fn stats(db: &impl ConnectionTrait, scope: &Scope, from: NaiveDate) -> AppResult<MaintStats> {
+/// The counts, limited to what the scope can see. "In period" counts cover
+/// the days from `from` to `to`. Incident counts only when `incidents`.
+pub(crate) async fn stats(db: &impl ConnectionTrait, scope: &Scope, from: NaiveDate, to: NaiveDate, incidents: bool) -> AppResult<MaintStats> {
     let day = today();
+    let now = Utc::now();
     let sees = |v: &Value| uuid(v).is_none_or(|a| scope.sees(a));
     let local_day = |v: &Value| ts(v).map(|t| t.with_timezone(&Local).date_naive());
+    let in_period = |d: Option<NaiveDate>| d.is_some_and(|d| d >= from && d <= to);
     let mut s = MaintStats::default();
-    for c in q(db, "SELECT jsonb_build_object('p', d.priority, 'status', d.status, 'target', d.target_date, 'closed', d.closed_at, 'area', a.area_id) AS j FROM maint_concern_details d JOIN decision_alerts a ON a.id = d.issue_id", vec![]).await? {
+
+    // Inspections due in the period (not-applicable ones don't count).
+    for o in q(
+        db,
+        "SELECT jsonb_build_object('status', o.status, 'due', o.due_on, 'area', o.area_id, \
+           'items', (SELECT jsonb_array_length(t.items) FROM maint_templates t WHERE t.id = o.template_id), \
+           'answered', (SELECT count(*) FROM maint_inspection_answers a WHERE a.result <> 'NotInspected' AND a.inspection_id = \
+                          (SELECT i.id FROM maint_inspections i WHERE i.occurrence_id = o.id ORDER BY i.revision DESC LIMIT 1)), \
+           'defects', (SELECT count(*) FROM maint_inspection_answers a WHERE a.result = 'Defect' AND a.inspection_id = \
+                          (SELECT i.id FROM maint_inspections i WHERE i.occurrence_id = o.id ORDER BY i.revision DESC LIMIT 1))) AS j \
+         FROM maint_occurrences o WHERE o.due_on BETWEEN $1::date AND $2::date AND o.status <> 'Excepted'",
+        vec![from.to_string().into(), to.to_string().into()],
+    )
+    .await?
+    {
+        if !sees(&o["area"]) {
+            continue;
+        }
+        s.inspections_due += 1;
+        match o["status"].as_str() {
+            Some("Encoded") => {
+                if o["answered"].as_i64().unwrap_or(0) >= o["items"].as_i64().unwrap_or(0) {
+                    s.inspections_encoded += 1;
+                } else {
+                    s.inspections_partial += 1;
+                }
+                s.defects_found += o["defects"].as_i64().unwrap_or(0);
+            }
+            Some("Scheduled" | "Issued" | "Missing") if day_of(&o["due"]).is_some_and(|d| d < day) => s.inspections_missed += 1,
+            _ => s.inspections_pending += 1,
+        }
+    }
+
+    // Concerns.
+    for c in q(
+        db,
+        "SELECT jsonb_build_object('p', d.priority, 'status', d.status, 'target', d.target_date, 'closed', d.closed_at, 'area', a.area_id, \
+           'since', COALESCE(d.discovered_at, d.encoded_at), 'owner_queue', a.work_item_id IS NOT NULL AND a.resolved_at IS NULL) AS j \
+         FROM maint_concern_details d JOIN decision_alerts a ON a.id = d.issue_id",
+        vec![],
+    )
+    .await?
+    {
         if !sees(&c["area"]) {
             continue;
         }
-        let active = !matches!(c["status"].as_str(), Some("Closed" | "Cancelled"));
-        if active {
+        if !matches!(c["status"].as_str(), Some("Closed" | "Cancelled")) {
             let i = Priority::ALL.iter().position(|p| Some(p.as_str()) == c["p"].as_str()).unwrap_or(2);
             s.concerns_open[i] += 1;
             if day_of(&c["target"]).is_some_and(|t| t < day) {
                 s.concerns_overdue += 1;
             }
-        } else if local_day(&c["closed"]).is_some_and(|d| d >= from) {
+            if let Some(since) = ts(&c["since"]) {
+                s.concerns_aged_7 += (now - since > Duration::days(7)) as i64;
+                s.concerns_aged_30 += (now - since > Duration::days(30)) as i64;
+            }
+            s.decisions_waiting_owner += (c["owner_queue"] == true) as i64;
+        } else if in_period(local_day(&c["closed"])) {
             s.concerns_closed_in_period += 1;
         }
     }
+
+    // Work orders, recorded work and verification.
     for w in q(db, "SELECT jsonb_build_object('status', status, 'closed', closed_at, 'area', area_id) AS j FROM maint_work_orders", vec![]).await? {
         if !sees(&w["area"]) {
             continue;
         }
         match w["status"].as_str() {
-            Some("Closed") => s.work_closed_in_period += local_day(&w["closed"]).is_some_and(|d| d >= from) as i64,
+            Some("Closed") => s.work_closed_in_period += in_period(local_day(&w["closed"])) as i64,
             Some("Cancelled") => {}
             Some("AwaitingVerification") => {
                 s.work_open += 1;
@@ -376,130 +519,313 @@ pub(crate) async fn stats(db: &impl ConnectionTrait, scope: &Scope, from: NaiveD
             _ => s.work_open += 1,
         }
     }
-    for o in q(db, "SELECT jsonb_build_object('status', status, 'due', due_on, 'area', area_id) AS j FROM maint_occurrences WHERE due_on BETWEEN $1::date AND $2::date", vec![from.to_string().into(), day.to_string().into()]).await? {
+    let mut people = HashSet::new();
+    for l in q(
+        db,
+        "SELECT jsonb_build_object('worker', l.worker_id, 'start', l.started_at, 'end', l.ended_at, 'area', w.area_id) AS j \
+         FROM maint_work_logs l JOIN maint_work_orders w ON w.id = l.work_order_id WHERE l.started_at >= $1 AND l.started_at < $2",
+        vec![local_start(from).into(), local_start(to + Duration::days(1)).into()],
+    )
+    .await?
+    {
+        if !sees(&l["area"]) {
+            continue;
+        }
+        s.contributions_in_period += 1;
+        if let (Some(a), Some(b)) = (ts(&l["start"]), ts(&l["end"])) {
+            s.contribution_hours_in_period += (b - a).num_minutes().max(0) as f64 / 60.0;
+        }
+        people.insert(l["worker"].as_str().unwrap_or("").to_string());
+    }
+    s.contributors_in_period = people.len() as i64;
+    for v in q(db, "SELECT jsonb_build_object('passed', v.passed, 'at', v.recorded_at, 'area', w.area_id) AS j FROM maint_verifications v JOIN maint_work_orders w ON w.id = v.work_order_id", vec![]).await? {
+        if sees(&v["area"]) && in_period(local_day(&v["at"])) {
+            if v["passed"] == true {
+                s.verifications_passed_in_period += 1;
+            } else {
+                s.verifications_failed_in_period += 1;
+            }
+        }
+    }
+
+    // Preventive maintenance.
+    for o in q(
+        db,
+        "SELECT jsonb_build_object('status', o.status, 'due', o.due_on, 'window_end', o.window_end, 'done', o.done_at, 'area', p.area_id) AS j \
+         FROM maint_pm_occurrences o JOIN maint_pm_plans p ON p.id = o.plan_id",
+        vec![],
+    )
+    .await?
+    {
         if !sees(&o["area"]) {
             continue;
         }
-        s.inspections_due += 1;
-        match o["status"].as_str() {
-            Some("Encoded") => s.inspections_encoded += 1,
-            Some("Scheduled" | "Issued" | "Missing") if day_of(&o["due"]).is_some_and(|d| d < day) => s.inspections_missed += 1,
-            _ => {}
+        let due = day_of(&o["due"]);
+        let status = o["status"].as_str().unwrap_or("");
+        s.pm_due += (status == "Due" && due.is_some_and(|d| d <= day)) as i64;
+        s.pm_missed += (status == "Missed") as i64;
+        if in_period(due) {
+            s.pm_due_in_period += 1;
+            let on_time = status == "Done" && local_day(&o["done"]).zip(day_of(&o["window_end"])).is_some_and(|(d, w)| d <= w);
+            s.pm_done_on_time_in_period += on_time as i64;
         }
+        s.pm_done_in_period += (status == "Done" && in_period(local_day(&o["done"]))) as i64;
     }
-    for o in q(db, "SELECT jsonb_build_object('status', o.status, 'due', o.due_on, 'done', o.done_at, 'area', p.area_id) AS j FROM maint_pm_occurrences o JOIN maint_pm_plans p ON p.id = o.plan_id", vec![]).await? {
-        if !sees(&o["area"]) {
-            continue;
-        }
-        match o["status"].as_str() {
-            Some("Due") if day_of(&o["due"]).is_some_and(|d| d <= day) => s.pm_due += 1,
-            Some("Missed") if day_of(&o["due"]).is_some_and(|d| d >= from - Duration::days(60)) => s.pm_missed += 1,
-            Some("Done") if local_day(&o["done"]).is_some_and(|d| d >= from) => s.pm_done_in_period += 1,
-            _ => {}
-        }
-    }
-    for i in q(db, "SELECT jsonb_build_object('status', status, 'night', duty_date, 'area', area_id) AS j FROM maint_incidents", vec![]).await? {
-        if !sees(&i["area"]) {
-            continue;
-        }
-        s.incidents_open += (i["status"] != "Closed") as i64;
-        s.incidents_in_period += day_of(&i["night"]).is_some_and(|d| d >= from - Duration::days(1)) as i64;
-    }
+
+    // Equipment.
     for r in q(db, "SELECT jsonb_build_object('at', r.taken_at, 'area', x.current_area_id) AS j FROM maint_readings r JOIN assets x ON x.id = r.asset_id WHERE jsonb_array_length(r.out_of_limit) > 0", vec![]).await? {
-        if sees(&r["area"]) && local_day(&r["at"]).is_some_and(|d| d >= from) {
-            s.readings_out_of_limit_in_period += 1;
+        s.readings_out_of_limit_in_period += (sees(&r["area"]) && in_period(local_day(&r["at"]))) as i64;
+    }
+    for a in q(
+        db,
+        "SELECT jsonb_build_object('area', x.current_area_id, 'oos', p.out_of_service, 'svc', p.next_service_due, 'cert', p.certificate_expiry) AS j \
+         FROM maint_asset_profiles p JOIN assets x ON x.id = p.asset_id WHERE NOT x.is_retired",
+        vec![],
+    )
+    .await?
+    {
+        if !sees(&a["area"]) {
+            continue;
         }
+        s.equipment_out_of_service += (a["oos"] == true) as i64;
+        s.service_due_7d += day_of(&a["svc"]).is_some_and(|d| d <= day + Duration::days(7)) as i64;
+        s.certificates_expiring_30d += day_of(&a["cert"]).is_some_and(|d| d <= day + Duration::days(30)) as i64;
     }
-    for a in q(db, "SELECT jsonb_build_object('area', x.current_area_id) AS j FROM maint_asset_profiles p JOIN assets x ON x.id = p.asset_id WHERE p.out_of_service", vec![]).await? {
-        s.equipment_out_of_service += sees(&a["area"]) as i64;
+
+    // Incidents: restricted.
+    if incidents {
+        let (mut open, mut period) = (0, 0);
+        for i in q(db, "SELECT jsonb_build_object('status', status, 'night', duty_date, 'area', area_id) AS j FROM maint_incidents", vec![]).await? {
+            if sees(&i["area"]) {
+                open += (i["status"] != "Closed") as i64;
+                period += in_period(day_of(&i["night"])) as i64;
+            }
+        }
+        s.incidents_open = Some(open);
+        s.incidents_in_period = Some(period);
     }
-    let now = Utc::now();
+
+    // Alerts. The incident share is kept as well, so a report can leave it out
+    // for people without an incident permission.
     for a in rows::<MaintAlert>(db, "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE resolved_at IS NULL", vec![]).await? {
-        if a.is_live(now) && a.area_id.is_none_or(|x| scope.sees(x)) {
+        if a.is_live(now) && a.area_id.is_none_or(|x| scope.sees(x)) && (incidents || a.rule != AlertRule::OpenIncident) {
+            let escalated = (a.escalation_level > 0 && a.acknowledged_at.is_none()) as i64;
             s.alerts_live += 1;
-            s.alerts_escalated += (a.escalation_level > 0 && a.acknowledged_at.is_none()) as i64;
+            s.alerts_escalated += escalated;
+            if a.rule == AlertRule::OpenIncident {
+                *s.incident_alerts_live.get_or_insert(0) += 1;
+                *s.incident_alerts_escalated.get_or_insert(0) += escalated;
+            }
         }
     }
     Ok(s)
 }
 
+/// The last seven days, live, for the Alerts & reports page.
 async fn dashboard(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<MaintStats>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    Ok(Json(stats(&state.db, &scope, today()).await?))
+    Ok(Json(stats(&state.db, &scope, today() - Duration::days(6), today(), sees_incidents(&user)).await?))
 }
 
-/// Freezes the estate-wide counts for a period, once (the scheduler and the
-/// office's "take now" share the same unique period key).
-pub async fn take_snapshot(state: &AppState, kind: SnapshotKind, by: Option<Uuid>) -> AppResult<ReportSnapshot> {
+async fn latest(db: &impl ConnectionTrait, kind: SnapshotKind, key: &str) -> AppResult<Option<ReportSnapshot>> {
+    row(db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x WHERE kind = $1 AND period_key = $2 ORDER BY revision DESC LIMIT 1", vec![format!("{kind:?}").into(), key.into()]).await
+}
+
+/// Freezes the estate-wide counts for the run of `kind` on `day`. The
+/// scheduler (`by` None) takes each period once; a person taking it again makes
+/// a new revision with its reason, and earlier revisions are kept.
+pub(crate) async fn take_snapshot(state: &AppState, kind: SnapshotKind, day: NaiveDate, by: Option<Uuid>, reason: &str) -> AppResult<ReportSnapshot> {
     let scope = Scope { areas: all_areas(&state.db).await?, allowed: None };
-    let day = today();
     let key = kind.period_key(day);
-    if let Some(existing) = row::<ReportSnapshot>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x WHERE kind = $1 AND period_key = $2", vec![format!("{kind:?}").into(), key.clone().into()]).await? {
-        return Ok(existing);
+    let (from, to) = kind.period(day);
+    let txn = state.db.begin().await?;
+    // One taker per period at a time.
+    txn.query_one(st("SELECT pg_advisory_xact_lock(hashtext($1)) AS j", vec![format!("maint-snapshot:{kind:?}:{key}").into()])).await?;
+    let prev = latest(&txn, kind, &key).await?;
+    if let Some(p) = &prev {
+        if by.is_none() {
+            return Ok(p.clone());
+        }
+        if reason.trim().is_empty() {
+            return Err(AppError::Conflict(format!("This report is already taken (revision {}). Give the reason to take a revision.", p.revision)));
+        }
     }
-    let start = kind.period_start(day);
-    let snap = ReportSnapshot { id: Uuid::new_v4(), kind, period_key: key, period_start: start, taken_at: Utc::now(), stats: stats(&state.db, &scope, start).await?, taken_by: by };
-    let j = serde_json::to_value(&snap).map_err(internal)?;
-    state
-        .db
-        .execute(st("INSERT INTO maint_report_snapshots SELECT * FROM jsonb_populate_record(NULL::maint_report_snapshots, $1) ON CONFLICT (kind, period_key) DO NOTHING", vec![j.into()]))
-        .await?;
+    let snap = ReportSnapshot {
+        id: Uuid::new_v4(),
+        kind,
+        period_key: key,
+        period_start: from,
+        period_end: Some(to),
+        taken_at: Utc::now(),
+        stats: stats(&txn, &scope, from, to, true).await?,
+        taken_by: by,
+        revision: prev.as_ref().map(|p| p.revision + 1).unwrap_or(1),
+        revision_reason: reason.trim().into(),
+        confidentiality: CONFIDENTIALITY.into(),
+        approved_by: None,
+        approved_at: None,
+    };
+    super::insert(&txn, "maint_report_snapshots", &snap).await?;
+    txn.commit().await?;
     notify(state).await;
     Ok(snap)
 }
 
-/// The scheduler's snapshot times: 06:00 (plus the week on Mondays and the
-/// month on the 1st) and 18:00.
-pub async fn scheduled_snapshots(state: &AppState, hm: &str) {
-    let d = Local::now().date_naive();
-    let kinds: Vec<SnapshotKind> = match hm {
-        "06:00" => {
-            let mut k = vec![SnapshotKind::Morning];
-            if d.weekday() == Weekday::Mon {
-                k.push(SnapshotKind::Weekly);
-            }
-            if d.day() == 1 {
-                k.push(SnapshotKind::Monthly);
-            }
-            k
+/// Each minute: today's reports whose time has come, once. If the server
+/// was down at that time, the report is taken as soon as it is back, and says
+/// so; the same goes for each kind's run before today.
+pub async fn scheduled_snapshots(state: &AppState) {
+    let now = Local::now();
+    let day = now.date_naive();
+    for kind in SnapshotKind::ALL {
+        let (h, m) = kind.scheduled_time();
+        let Some(at) = NaiveTime::from_hms_opt(h, m, 0) else { continue };
+        let late = format!("Taken late at {} (the scheduler wasn't running at {h:02}:{m:02}).", now.format("%H:%M"));
+        // The run before today, only once this kind has a report for an earlier
+        // period, so switching the module on never fills in days before it was on.
+        let prev = kind.previous_run(day);
+        let missed = count(
+            &state.db,
+            "SELECT count(*) AS n FROM maint_report_snapshots WHERE kind = $1 AND period_start < $2::date \
+             AND NOT EXISTS (SELECT 1 FROM maint_report_snapshots WHERE kind = $1 AND period_key = $3)",
+            vec![format!("{kind:?}").into(), kind.period(prev).0.to_string().into(), kind.period_key(prev).into()],
+        )
+        .await;
+        match missed {
+            Ok(n) if n > 0 => take_scheduled(state, kind, prev, &late).await,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "maintenance snapshot check failed"),
         }
-        "18:00" => vec![SnapshotKind::Evening],
-        _ => vec![],
-    };
-    for k in kinds {
-        match take_snapshot(state, k, None).await {
-            Ok(s) => tracing::info!(kind = ?s.kind, period = %s.period_key, "maintenance snapshot saved"),
-            Err(e) => tracing::warn!(error = %e, "maintenance snapshot failed"),
+        if !kind.runs_on(day) || now.time() < at {
+            continue;
         }
+        match latest(&state.db, kind, &kind.period_key(day)).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "maintenance snapshot check failed");
+                continue;
+            }
+        }
+        let note = if now.time() > at + Duration::minutes(10) { late } else { String::new() };
+        take_scheduled(state, kind, day, &note).await;
+    }
+}
+
+/// Takes a scheduled report (a period already taken is left as it is) and logs it.
+async fn take_scheduled(state: &AppState, kind: SnapshotKind, day: NaiveDate, note: &str) {
+    match take_snapshot(state, kind, day, None, note).await {
+        Ok(s) => tracing::info!(kind = ?s.kind, period = %s.period_key, "maintenance snapshot saved"),
+        Err(e) => tracing::warn!(error = %e, "maintenance snapshot failed"),
     }
 }
 
 /// Snapshots are estate-wide, so zone-limited monitors don't read them.
 fn office_only(user: &CurrentUser) -> AppResult<()> {
     need_any(user, READERS)?;
-    if user.0.role == shared::UserRole::SiteMonitor {
+    if user.0.role == UserRole::SiteMonitor {
         return Err(AppError::forbidden("Estate-wide reports are for the office."));
     }
     Ok(())
 }
 
+/// Incident counts are restricted: hidden from people without an incident
+/// permission, and incident alerts are taken out of their alert counts.
+fn redact(user: &CurrentUser, mut s: ReportSnapshot) -> ReportSnapshot {
+    if !sees_incidents(user) {
+        s.stats.hide_incidents();
+    }
+    s
+}
+
 async fn list_snapshots(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<ReportSnapshot>>> {
     office_only(&user)?;
-    Ok(Json(rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x ORDER BY taken_at DESC LIMIT 200", vec![]).await?))
+    let all: Vec<ReportSnapshot> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x ORDER BY taken_at DESC LIMIT 200", vec![]).await?;
+    Ok(Json(all.into_iter().map(|s| redact(&user, s)).collect()))
+}
+
+async fn snapshot_by_id(db: &impl ConnectionTrait, id: Uuid) -> AppResult<ReportSnapshot> {
+    row(db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x WHERE id = $1", vec![id.into()]).await?.ok_or_else(|| AppError::not_found("snapshot"))
 }
 
 async fn snapshot(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<ReportSnapshot>> {
     office_only(&user)?;
-    row(&state.db, "SELECT to_jsonb(x) AS j FROM maint_report_snapshots x WHERE id = $1", vec![id.into()]).await?.map(Json).ok_or_else(|| AppError::not_found("snapshot"))
+    Ok(Json(redact(&user, snapshot_by_id(&state.db, id).await?)))
 }
 
 #[derive(Deserialize)]
 struct TakeRequest {
     kind: SnapshotKind,
+    #[serde(default)]
+    day: Option<NaiveDate>,
+    #[serde(default)]
+    reason: String,
 }
 
+/// The office takes a report now: a missed one for an earlier day, or a
+/// revision (with the reason) when late data changed a period already reported.
+/// A day's 06:00 or 18:00 report can't be taken before its time (it would
+/// freeze a period that isn't over).
 async fn take_now(State(state): State<AppState>, user: CurrentUser, Json(req): Json<TakeRequest>) -> AppResult<Json<ReportSnapshot>> {
     office_only(&user)?;
-    Ok(Json(take_snapshot(&state, req.kind, Some(user.0.id)).await?))
+    let day = req.day.unwrap_or_else(today);
+    if day > today() {
+        return Err(AppError::bad("A report can't be taken for a future day."));
+    }
+    let (h, m) = req.kind.scheduled_time();
+    if day == today() && matches!(req.kind, SnapshotKind::Morning | SnapshotKind::Evening) && Local::now().time() < NaiveTime::from_hms_opt(h, m, 0).unwrap_or_default() {
+        return Err(AppError::bad(format!("Today's {} report is taken at {h:02}:{m:02}; it can't be taken before then.", req.kind.label())));
+    }
+    Ok(Json(redact(&user, take_snapshot(&state, req.kind, day, Some(user.0.id), &req.reason).await?)))
+}
+
+/// Approval by someone other than the person who took it.
+async fn approve(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<ReportSnapshot>> {
+    office_only(&user)?;
+    let s = snapshot_by_id(&state.db, id).await?;
+    if s.approved_at.is_some() {
+        return Err(AppError::Conflict("This report is already approved.".into()));
+    }
+    if s.taken_by == Some(user.0.id) {
+        return Err(AppError::forbidden("You took this report. Someone else approves it."));
+    }
+    state
+        .db
+        .execute(st("UPDATE maint_report_snapshots SET approved_by = $2, approved_at = now() WHERE id = $1 AND approved_at IS NULL", vec![id.into(), user.0.id.into()]))
+        .await?;
+    notify(&state).await;
+    Ok(Json(redact(&user, snapshot_by_id(&state.db, id).await?)))
+}
+
+fn cell(v: &str) -> String {
+    // Text that a spreadsheet would read as a formula is kept as text.
+    let v = if v.starts_with(['=', '+', '-', '@']) { format!("'{v}") } else { v.to_string() };
+    if v.contains([',', '"', '\n']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v
+    }
+}
+
+/// The report as CSV, with its header and how each figure is worked out.
+async fn csv(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Response> {
+    office_only(&user)?;
+    let s = redact(&user, snapshot_by_id(&state.db, id).await?);
+    let mut out = String::from("Field,Value\n");
+    let mut line = |k: &str, v: String| out.push_str(&format!("{},{}\n", cell(k), cell(&v)));
+    line("Report", format!("Maintenance {}", s.kind.label()));
+    line("Period", format!("{} ({} to {})", s.period_key, s.period_start, s.period_end.map(|d| d.to_string()).unwrap_or_default()));
+    line("Revision", if s.revision_reason.is_empty() { s.revision.to_string() } else { format!("{} ({})", s.revision, s.revision_reason) });
+    line("Taken", s.taken_at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string());
+    line("Approved", s.approved_at.map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "Not yet".into()));
+    line("Confidentiality", s.confidentiality.clone());
+    for (k, v) in s.stats.rows() {
+        line(k, v);
+    }
+    for (k, v) in KPI_NOTES {
+        line(&format!("How it is worked out: {k}"), v.into());
+    }
+    let name = format!("maintenance-{}-r{}.csv", s.period_key.replace([' ', ':'], "-"), s.revision);
+    Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))], out).into_response())
 }

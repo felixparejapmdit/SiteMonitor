@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/maintenance/concerns/{id}", get(detail))
         .route("/maintenance/concerns/{id}/triage", post(triage))
         .route("/maintenance/concerns/{id}/to-owner", post(to_owner))
+        .route("/maintenance/concerns/{id}/close", post(close))
 }
 
 /// Rows from the registry joined with their maintenance details.
@@ -143,6 +144,10 @@ pub(crate) async fn create_concern(db: &impl ConnectionTrait, scope: &Scope, req
         owner_department: String::new(),
         target_date: None,
         closed_at: None,
+        related_f01_serial: req.related_f01_serial.trim().to_uppercase(),
+        reviewer_name: req.reviewer_name.trim().into(),
+        disposition: String::new(),
+        disposition_reason: String::new(),
         version: 0,
     };
     insert(db, "maint_concern_details", &d).await?;
@@ -324,5 +329,62 @@ async fn to_owner(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     txn.commit().await?;
     notify(&state).await;
     state.hub.changed(&[shared::ws::DataScope::Decisions]).await;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct CloseRequest {
+    disposition: String,
+    reason: String,
+    #[serde(default)]
+    version: i32,
+}
+
+/// Closes a concern without a work order by an authorized disposition
+/// (duplicate, not a defect, resolved without a work order, no longer
+/// applicable), with the reason. The person closing it is recorded as the
+/// approver in the history. A concern with live work can't be closed this way.
+async fn close(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<CloseRequest>) -> AppResult<Json<Concern>> {
+    need(&user, Permission::ManageIssues)?;
+    let scope = Scope::load(&state.db, &user).await?;
+    if !DISPOSITIONS.contains(&req.disposition.as_str()) {
+        return Err(AppError::bad("Pick how the concern is closed."));
+    }
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err(AppError::bad("Say why it is closed this way (kept in the history)."));
+    }
+    let txn = state.db.begin().await?;
+    // Locked before the checks, so a work order created or closed at the same time is seen.
+    txn.execute(st("SELECT 1 FROM maint_concern_details WHERE issue_id = $1 FOR UPDATE", vec![id.into()])).await?;
+    let c = concern_for(&txn, &scope, id).await?;
+    let mut d = c.detail.clone();
+    if d.version != req.version {
+        return Err(AppError::Conflict("This concern was changed by someone else. Reload it and try again.".into()));
+    }
+    if !d.status.is_active() {
+        return Err(AppError::bad("This concern is already closed."));
+    }
+    let live = count(
+        &txn,
+        "SELECT count(*) AS n FROM maint_work_orders w JOIN maint_work_order_issues l ON l.work_order_id = w.id WHERE l.issue_id = $1 AND w.status NOT IN ('Closed', 'Cancelled')",
+        vec![id.into()],
+    )
+    .await?;
+    if live > 0 {
+        return Err(AppError::bad("Its work orders are still open. Finish or cancel them first."));
+    }
+    let before = d.status;
+    d.status = if matches!(req.disposition.as_str(), "Duplicate" | "Not a defect") { ConcernStatus::Cancelled } else { ConcernStatus::Closed };
+    d.disposition = req.disposition.clone();
+    d.disposition_reason = reason.into();
+    d.closed_at = Some(Utc::now());
+    let expect = d.version;
+    d.version += 1;
+    super::update_where(&txn, "maint_concern_details", "issue_id", id, &d, expect).await?;
+    event(&txn, id, "disposition", json!({ "disposition": req.disposition, "from": before, "to": d.status }), reason, user.0.id).await?;
+    let out = concern_for(&txn, &scope, id).await?;
+    txn.commit().await?;
+    notify(&state).await;
     Ok(Json(out))
 }

@@ -71,21 +71,32 @@ test("readings are flagged against the approved limits in force, never corrected
   const v1 = await (await request.post(`/api/maintenance/assets/${pool.id}/limits`, limits("Licensed operator", 1, 3))).json();
   expect(v1.limits.map((l: { version: number }) => l.version)).toEqual([1, 1]);
 
-  const reading = (values: object, extra: object = {}) => ({ data: { taken_at: hoursAgo(1), operator_name: "J. Cruz", values, ...extra } });
-  expect((await request.post(`/api/maintenance/assets/${pool.id}/readings`, reading({ pH: "seven" }))).status(), "numbers only").toBe(400);
-  expect((await request.post(`/api/maintenance/assets/${pool.id}/readings`, { data: { taken_at: hoursAgo(-2), operator_name: "J. Cruz", values: { pH: 7.4 } } })).status(), "not in the future").toBe(400);
-  const low = await (await request.post(`/api/maintenance/assets/${pool.id}/readings`, reading({ pH: 7.4, "Free chlorine": 0.4 }))).json();
+  const now = () => new Date().toISOString();
+  const reading = (values: object, extra: object = {}) => ({ data: { taken_at: now(), operator_name: "J. Cruz", values, ...extra } });
+  const post = (body: object) => request.post(`/api/maintenance/assets/${pool.id}/readings`, body);
+  expect((await post(reading({ pH: true }))).status(), "a number or a short check result").toBe(400);
+  expect((await post(reading({ "Water clarity": "x".repeat(200) }))).status(), "check results are short").toBe(400);
+  expect((await post({ data: { taken_at: hoursAgo(-2), operator_name: "J. Cruz", values: { pH: 7.4 } } })).status(), "not in the future").toBe(400);
+  const checked = await (await post(reading({ pH: 7.4, "Water clarity": "OK" }))).json();
+  expect(checked, "observation checks are kept as written").toMatchObject({ out_of_limit: [], values: { "Water clarity": "OK" } });
+  const before = await (await post({ data: { taken_at: hoursAgo(5), operator_name: "J. Cruz", values: { "Free chlorine": 0.4 } } })).json();
+  expect(before, "taken before any limits were approved: not judged by later ones").toMatchObject({ out_of_limit: [], limits_version: 0 });
+  const low = await (await post(reading({ pH: 7.4, "Free chlorine": 0.4 }))).json();
   expect(low).toMatchObject({ out_of_limit: ["Free chlorine"], limits_version: 1, values: { "Free chlorine": 0.4 } });
 
   const otherReading = await request.post(`/api/maintenance/assets/${other.id}/readings`, reading({ Load: 40 }));
   expect(otherReading.ok(), "readings don't need a profile").toBeTruthy();
-  expect((await request.post(`/api/maintenance/assets/${pool.id}/readings`, reading({ "Free chlorine": 1.5 }, { retest_of: (await otherReading.json()).id }))).status(), "a retest follows the same equipment").toBe(400);
-  const retest = await (await request.post(`/api/maintenance/assets/${pool.id}/readings`, reading({ pH: 7.4, "Free chlorine": 1.5 }, { retest_of: low.id }))).json();
+  expect((await post(reading({ "Free chlorine": 1.5 }, { retest_of: (await otherReading.json()).id }))).status(), "a retest follows the same equipment").toBe(400);
+  const retest = await (await post(reading({ pH: 7.4, "Free chlorine": 1.5 }, { retest_of: low.id }))).json();
   expect(retest.out_of_limit).toEqual([]);
 
-  await request.post(`/api/maintenance/assets/${pool.id}/limits`, limits("Licensed operator", 2, 4));
-  const later = await (await request.post(`/api/maintenance/assets/${pool.id}/readings`, reading({ "Free chlorine": 1.5 }))).json();
+  const v2 = await (await request.post(`/api/maintenance/assets/${pool.id}/limits`, limits("Licensed operator", 2, 4))).json();
+  const later = await (await post(reading({ "Free chlorine": 1.5 }))).json();
   expect(later, "new limits apply from now on").toMatchObject({ out_of_limit: ["Free chlorine"], limits_version: 2 });
+  // Written on paper between the two approvals and encoded afterwards: judged by the limits in force when it was taken.
+  const mid = new Date((Date.parse(v1.limits[0].approved_at) + Date.parse(v2.limits[0].approved_at)) / 2).toISOString();
+  const late = await (await post({ data: { taken_at: mid, operator_name: "J. Cruz", values: { "Free chlorine": 1.5 } } })).json();
+  expect(late, "checked against the limits in force when taken").toMatchObject({ out_of_limit: [], limits_version: 1 });
   const card = await (await request.get(`/api/maintenance/assets/${pool.id}`)).json();
   expect(card.readings.find((r: { id: string }) => r.id === retest.id).limits_version, "earlier readings keep their version").toBe(1);
 });
@@ -120,12 +131,14 @@ test("preventive tasks: generated once, missed ones kept, disruptive work on a Q
   const made = await request.post("/api/maintenance/pm/plans", { data: plan });
   expect(made.ok(), await made.text()).toBeTruthy();
 
+  // The hourly scheduler may already have generated some of them; either way each day exists once.
   const first = await (await request.post("/api/maintenance/pm/generate", { data: { from: ymd(-14), to: ymd(14) } })).json();
-  expect(first).toEqual({ created: 5, quiet_day_conflicts: 1 });
+  expect(first.created).toBeLessThanOrEqual(5);
   expect(await (await request.post("/api/maintenance/pm/generate", { data: { from: ymd(-14), to: ymd(14) } })).json(), "exactly once").toEqual({ created: 0, quiet_day_conflicts: 0 });
 
   const tasks: { id: string; due_on: string; status: string; quiet_day_conflict: boolean }[] = await (await request.get(`/api/maintenance/pm/occurrences?from=${ymd(-14)}&to=${ymd(14)}`)).json();
   const by = (d: number) => tasks.find((t) => t.due_on === ymd(d))!;
+  expect(tasks.length, "one task per due day").toBe(5);
   expect(by(-14).status, "past its window: missed, and kept").toBe("Missed");
   expect(by(0).status).toBe("Due");
   expect(by(7).quiet_day_conflict).toBe(true);
@@ -134,8 +147,11 @@ test("preventive tasks: generated once, missed ones kept, disruptive work on a Q
   const late = await request.post(`/api/maintenance/pm/occurrences/${by(-14).id}/done`, { data: { done_by_worker_id: worker, done_at: hoursAgo(1) } });
   expect(late.ok(), "a missed task can still be recorded as done late").toBeTruthy();
   expect((await request.post(`/api/maintenance/pm/occurrences/${by(-14).id}/done`, { data: { done_by_worker_id: worker } })).status()).toBe(409);
-  expect((await request.post(`/api/maintenance/pm/occurrences/${by(7).id}/defer`, { data: { reason: "" } })).status()).toBe(400);
-  expect((await (await request.post(`/api/maintenance/pm/occurrences/${by(7).id}/defer`, { data: { reason: "Quiet Day; moved after the gathering" } })).json()).status).toBe("Deferred");
+  expect((await request.post(`/api/maintenance/pm/occurrences/${by(7).id}/defer`, { data: { reason: "", to: ymd(9) } })).status()).toBe(400);
+  expect((await request.post(`/api/maintenance/pm/occurrences/${by(7).id}/defer`, { data: { reason: "Quiet Day" } })).status(), "a deferral needs its new date").toBe(400);
+  const deferred = await (await request.post(`/api/maintenance/pm/occurrences/${by(7).id}/defer`, { data: { reason: "Quiet Day; moved after the gathering", to: ymd(9) } })).json();
+  expect(deferred, "still tracked, by its new date, which isn't a Quiet Day").toMatchObject({ status: "Deferred", window_end: ymd(9), quiet_day_conflict: false });
+  expect(deferred.notes).toContain("moved after the gathering");
   expect((await request.get("/api/maintenance/pm/plans", auth(vip.token))).status()).toBe(403);
 });
 
@@ -155,5 +171,6 @@ test("the Equipment care page: equipment card and preventive tasks", async ({ pa
 
   await page.getByTestId("ec-tab-Preventive plans").click();
   await expect(page.getByTestId("pm-task").first()).toBeVisible();
-  await expect(page.getByTestId("pm-task").filter({ has: page.getByTestId("pm-quiet") })).toHaveCount(1);
+  // The only task on the Quiet Day was deferred off it, so no warning remains.
+  await expect(page.getByTestId("pm-task").filter({ has: page.getByTestId("pm-quiet") })).toHaveCount(0);
 });

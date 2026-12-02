@@ -1,13 +1,14 @@
 //! Phase 3: maintenance work orders and individual accountability.
 //!
 //! Assignment is not participation: only logged contributions (SM-F05) count
-//! as work done, and a work order can't be completed without one. Closing
-//! needs an independent verifier (SM-F06) who neither did nor led the work,
-//! recorded by someone other than the person who completed it. Failed work
-//! goes back; reopening keeps the history; cancelling needs a reason and an
-//! approver. Linked concerns follow their work orders' status.
+//! as work done, and a work order can't be completed without one (after a
+//! failed verification or a reopen, without a new one). Closing needs an
+//! independent verifier (SM-F06) who neither did nor led the work, recorded by
+//! someone other than the person who completed it. Failed work goes back;
+//! reopening keeps the history; cancelling needs a reason and an approver.
+//! A work order covers concerns in one zone; linked concerns follow its status.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
@@ -20,6 +21,7 @@ use shared::maintenance::*;
 use shared::Permission;
 use uuid::Uuid;
 
+use super::alerts::local_start;
 use super::concerns::{concern_for, event as concern_event};
 use super::foundation::READERS;
 use super::{exists, insert, need, need_any, next_seq, notify, row, rows, st, update, update_where, Scope};
@@ -31,6 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/maintenance/work-orders", get(list).post(create))
         .route("/maintenance/work-orders/{id}", get(detail))
         .route("/maintenance/work-orders/{id}/status", post(move_status))
+        .route("/maintenance/work-orders/{id}/assignees", post(add_assignees))
         .route("/maintenance/work-orders/{id}/logs", post(add_log))
         .route("/maintenance/work-orders/{id}/materials", post(add_material))
         .route("/maintenance/work-orders/{id}/complete", post(complete))
@@ -62,10 +65,17 @@ async fn work_event(db: &impl ConnectionTrait, wo: Uuid, kind: &str, detail: Val
     insert(db, "maint_work_events", &e).await
 }
 
-/// Each linked concern takes its status from all of its work orders.
-async fn sync_concerns(db: &impl ConnectionTrait, scope: &Scope, wo: Uuid, actor: Uuid) -> AppResult<()> {
-    for issue in ids(db, "SELECT issue_id FROM maint_work_order_issues WHERE work_order_id = $1", wo, "issue_id").await? {
-        let c = concern_for(db, scope, issue).await?;
+/// Each linked concern takes its status from all of its work orders. The
+/// concern row is locked first, so two orders finishing at once can't both
+/// read a stale picture. The order's own zone check has already passed, so
+/// the concerns are read without the acting person's zone filter. Reopening
+/// work brings a concern that this work closed back to life. Locks are taken
+/// in id order, so two orders sharing concerns can't deadlock.
+async fn sync_concerns(db: &impl ConnectionTrait, wo: Uuid, actor: Uuid, reopening: bool) -> AppResult<()> {
+    for issue in ids(db, "SELECT issue_id FROM maint_work_order_issues WHERE work_order_id = $1 ORDER BY issue_id", wo, "issue_id").await? {
+        let d: ConcernDetail = row(db, "SELECT to_jsonb(c) AS j FROM maint_concern_details c WHERE issue_id = $1 FOR UPDATE", vec![issue.into()])
+            .await?
+            .ok_or_else(|| AppError::not_found("concern"))?;
         let statuses: Vec<WorkStatus> = rows::<WorkOrder>(
             db,
             "SELECT to_jsonb(w) AS j FROM maint_work_orders w JOIN maint_work_order_issues l ON l.work_order_id = w.id WHERE l.issue_id = $1",
@@ -75,15 +85,17 @@ async fn sync_concerns(db: &impl ConnectionTrait, scope: &Scope, wo: Uuid, actor
         .into_iter()
         .map(|w| w.status)
         .collect();
-        let next = concern_status_from(&statuses, c.detail.status);
-        if next != c.detail.status {
-            let mut d = c.detail.clone();
-            let expect = d.version;
-            d.status = next;
-            d.closed_at = if next == ConcernStatus::Closed { Some(Utc::now()) } else { None };
-            d.version += 1;
-            update_where(db, "maint_concern_details", "issue_id", issue, &d, expect).await?;
-            concern_event(db, issue, "status", json!({ "from": c.detail.status, "to": next, "work_order_id": wo }), "", actor).await?;
+        let current = if reopening && d.status == ConcernStatus::Closed && d.disposition.is_empty() { ConcernStatus::InProgress } else { d.status };
+        let has_owner = d.owner_worker_id.is_some() || !d.owner_department.trim().is_empty();
+        let next = concern_status_from(&statuses, current, has_owner);
+        if next != d.status {
+            let mut nd = d.clone();
+            let expect = nd.version;
+            nd.status = next;
+            nd.closed_at = if next == ConcernStatus::Closed { Some(Utc::now()) } else { None };
+            nd.version += 1;
+            update_where(db, "maint_concern_details", "issue_id", issue, &nd, expect).await?;
+            concern_event(db, issue, "status", json!({ "from": d.status, "to": next, "work_order_id": wo }), "", actor).await?;
         }
     }
     Ok(())
@@ -95,16 +107,39 @@ struct ListQuery {
     worker: Option<Uuid>,
     area: Option<Uuid>,
     issue: Option<Uuid>,
+    asset: Option<Uuid>,
+    project: Option<Uuid>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
 }
 
-/// Work orders, filtered by status, person (assigned or contributed), area or concern.
+/// Work orders, filtered by status, person (assigned, lead or contributed),
+/// area, concern, equipment, linked project and the dates they were raised.
+/// Equipment, project and dates are filtered before the cap, so history is found.
 async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<WorkOrderRow>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let all: Vec<WorkOrder> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_work_orders x ORDER BY created_at DESC LIMIT 2000", vec![]).await?;
+    let all: Vec<WorkOrder> = rows(
+        &state.db,
+        "SELECT to_jsonb(x) AS j FROM maint_work_orders x \
+         WHERE ($1::uuid IS NULL OR asset_id = $1) AND ($2::uuid IS NULL OR work_item_id = $2) \
+         AND ($3::timestamptz IS NULL OR created_at >= $3) AND ($4::timestamptz IS NULL OR created_at < $4) \
+         ORDER BY created_at DESC LIMIT 2000",
+        vec![q.asset.into(), q.project.into(), q.from.map(local_start).into(), q.to.and_then(|t| t.succ_opt()).map(local_start).into()],
+    )
+    .await?;
     let within = q.area.map(|a| scope.subtree(a));
+    let day = |o: &WorkOrder| o.created_at.with_timezone(&Local).date_naive();
     let mut out = vec![];
-    for o in all.into_iter().filter(|o| scope.sees(o.area_id) && q.status.map_or(true, |s| s == o.status) && within.as_ref().map_or(true, |w| w.contains(&o.area_id))) {
+    for o in all.into_iter().filter(|o| {
+        scope.sees(o.area_id)
+            && q.status.is_none_or(|s| s == o.status)
+            && within.as_ref().is_none_or(|w| w.contains(&o.area_id))
+            && q.asset.is_none_or(|a| o.asset_id == Some(a))
+            && q.project.is_none_or(|p| o.work_item_id == Some(p))
+            && q.from.is_none_or(|f| day(o) >= f)
+            && q.to.is_none_or(|t| day(o) <= t)
+    }) {
         let r = to_row(&state.db, &scope, o).await?;
         if q.worker.is_some_and(|w| !r.assignees.contains(&w) && !r.contributors.contains(&w) && r.order.lead_worker_id != Some(w)) {
             continue;
@@ -175,8 +210,13 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         }
     }
     let txn = state.db.begin().await?;
+    // Locked before the checks, in id order like sync_concerns, so a concern closed at the same time is seen.
+    for i in req.issue_ids.iter().collect::<BTreeSet<_>>() {
+        txn.execute(st("SELECT 1 FROM maint_concern_details WHERE issue_id = $1 FOR UPDATE", vec![(*i).into()])).await?;
+    }
+    let mut seen = HashSet::new();
     let mut concerns = vec![];
-    for i in req.issue_ids.iter().collect::<HashSet<_>>() {
+    for i in req.issue_ids.iter().filter(|i| seen.insert(**i)) {
         let c = concern_for(&txn, &scope, *i).await?;
         if !c.detail.status.is_active() {
             return Err(AppError::bad(format!("\u{201c}{}\u{201d} is closed.", c.title)));
@@ -184,6 +224,9 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         concerns.push(c);
     }
     let area = concerns[0].area_id;
+    if concerns.iter().any(|c| c.area_id != area) {
+        return Err(AppError::bad("A work order covers concerns in one zone. Make one work order per zone."));
+    }
     scope.writable(area)?;
     let priority = req.priority.unwrap_or_else(|| concerns.iter().map(|c| c.detail.priority).min().unwrap_or(Priority::P3));
     let year = Local::now().year();
@@ -215,6 +258,7 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         cancel_reason: String::new(),
         cancel_approved_by: None,
         reopen_count: 0,
+        completion_results: String::new(),
         version: 0,
     };
     insert(&txn, "maint_work_orders", &o).await?;
@@ -226,7 +270,7 @@ async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Jso
         txn.execute(st("INSERT INTO maint_work_assignees (work_order_id, worker_id) VALUES ($1, $2)", vec![o.id.into(), (*w).into()])).await?;
     }
     work_event(&txn, o.id, "created", json!({ "issues": req.issue_ids, "assignees": people }), "", user.0.id).await?;
-    sync_concerns(&txn, &scope, o.id, user.0.id).await?;
+    sync_concerns(&txn, o.id, user.0.id, false).await?;
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -273,7 +317,45 @@ async fn move_status(State(state): State<AppState>, user: CurrentUser, Path(id):
     o.version += 1;
     update(&txn, "maint_work_orders", &o, Some(req.version)).await?;
     work_event(&txn, o.id, "status", json!({ "from": from, "to": req.to }), reason, user.0.id).await?;
-    sync_concerns(&txn, &scope, o.id, user.0.id).await?;
+    sync_concerns(&txn, o.id, user.0.id, false).await?;
+    let out = full(&txn, &scope, o).await?;
+    txn.commit().await?;
+    notify(&state).await;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct AssigneesRequest {
+    add: Vec<Uuid>,
+}
+
+/// Adds people to the assigned crew of an open work order (assignment only;
+/// what each actually did is recorded with the contributions).
+async fn add_assignees(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<AssigneesRequest>) -> AppResult<Json<WorkOrderFull>> {
+    need(&user, Permission::AssignWork)?;
+    let scope = Scope::load(&state.db, &user).await?;
+    if req.add.is_empty() || req.add.len() > 200 {
+        return Err(AppError::bad("Pick the people to add."));
+    }
+    check_workers(&state.db, &req.add).await?;
+    let txn = state.db.begin().await?;
+    let o = order_for(&txn, &scope, id, true).await?;
+    if !o.status.is_open() {
+        return Err(AppError::bad("This work order is closed."));
+    }
+    let mut added = vec![];
+    for w in req.add.iter().collect::<HashSet<_>>() {
+        let n = txn
+            .execute(st("INSERT INTO maint_work_assignees (work_order_id, worker_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", vec![o.id.into(), (*w).into()]))
+            .await?
+            .rows_affected();
+        if n > 0 {
+            added.push(*w);
+        }
+    }
+    if !added.is_empty() {
+        work_event(&txn, o.id, "crew-added", json!({ "assignees": added }), "", user.0.id).await?;
+    }
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -359,16 +441,23 @@ async fn add_material(State(state): State<AppState>, user: CurrentUser, Path(id)
 #[derive(Deserialize)]
 struct CompleteRequest {
     #[serde(default)]
+    results: String,
+    #[serde(default)]
     warranty_until: Option<NaiveDate>,
     #[serde(default)]
     version: i32,
 }
 
-/// Work done, waiting for verification. Needs at least one recorded
-/// contribution: an assignment alone is not proof that anyone worked.
+/// Work done, waiting for verification. Needs the results (SM-F05) and a
+/// recorded contribution: an assignment alone is not proof that anyone worked,
+/// and after a failed verification or a reopen the corrective work must be
+/// recorded too.
 async fn complete(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<CompleteRequest>) -> AppResult<Json<WorkOrderFull>> {
     need(&user, Permission::LogWork)?;
     let scope = Scope::load(&state.db, &user).await?;
+    if req.results.trim().is_empty() {
+        return Err(AppError::bad("Write the results (and any deviation from the work order) for SM-F05."));
+    }
     let txn = state.db.begin().await?;
     let mut o = order_for(&txn, &scope, id, true).await?;
     if o.version != req.version {
@@ -377,20 +466,35 @@ async fn complete(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     if !matches!(o.status, WorkStatus::InProgress | WorkStatus::Mitigated | WorkStatus::FailedVerification | WorkStatus::Assigned) {
         return Err(AppError::bad(format!("A work order that is \u{201c}{}\u{201d} can't be completed.", o.status.label())));
     }
-    let logs = super::count(&txn, "SELECT count(*) AS n FROM maint_work_logs WHERE work_order_id = $1", vec![o.id.into()]).await?;
+    let since: Option<DateTime<Utc>> = txn
+        .query_one(st(
+            "SELECT max(at) AS at FROM maint_work_events WHERE work_order_id = $1 AND kind IN ('failed-verification', 'reopened')",
+            vec![o.id.into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get::<Option<DateTime<Utc>>>("", "at").ok().flatten());
+    let logs = match since {
+        Some(t) => super::count(&txn, "SELECT count(*) AS n FROM maint_work_logs WHERE work_order_id = $1 AND recorded_at > $2", vec![o.id.into(), t.into()]).await?,
+        None => super::count(&txn, "SELECT count(*) AS n FROM maint_work_logs WHERE work_order_id = $1", vec![o.id.into()]).await?,
+    };
     if logs == 0 {
-        return Err(AppError::bad("Record who actually did the work (SM-F05) before completing it."));
+        return Err(AppError::bad(if since.is_some() {
+            "Record who did the corrective work (SM-F05) before completing it again."
+        } else {
+            "Record who actually did the work (SM-F05) before completing it."
+        }));
     }
     let from = o.status;
     o.status = WorkStatus::AwaitingVerification;
     o.status_reason.clear();
     o.completed_at = Some(Utc::now());
     o.completed_by = Some(user.0.id);
+    o.completion_results = req.results.trim().into();
     o.warranty_until = req.warranty_until.or(o.warranty_until);
     o.version += 1;
     update(&txn, "maint_work_orders", &o, Some(req.version)).await?;
     work_event(&txn, o.id, "completed", json!({ "from": from }), "", user.0.id).await?;
-    sync_concerns(&txn, &scope, o.id, user.0.id).await?;
+    sync_concerns(&txn, o.id, user.0.id, false).await?;
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -414,8 +518,9 @@ struct VerifyRequest {
 }
 
 /// SM-F06. The verifier must not have done or led the work, and the account
-/// recording it must not be the one that marked the work complete. Pass
-/// closes the work order; fail sends it back to work.
+/// recording it must not be the one that marked the work complete. A pass
+/// records the criteria and the tests and closes the work order; a fail
+/// records what is still wrong and sends it back to work.
 async fn verify(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<VerifyRequest>) -> AppResult<Json<WorkOrderFull>> {
     need(&user, Permission::VerifyWork)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -434,6 +539,9 @@ async fn verify(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     }
     if o.completed_by == Some(user.0.id) {
         return Err(AppError::forbidden("You marked this work complete. Someone else has to record its verification."));
+    }
+    if req.passed && (req.criteria.trim().is_empty() || req.tests.trim().is_empty()) {
+        return Err(AppError::bad("Record the acceptance criteria and the tests done before passing the work."));
     }
     if !req.passed && req.remaining_defects.trim().is_empty() {
         return Err(AppError::bad("Record what is still wrong."));
@@ -458,7 +566,7 @@ async fn verify(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     update(&txn, "maint_work_orders", &o, Some(req.version)).await?;
     work_event(&txn, o.id, if req.passed { "verified" } else { "failed-verification" }, json!({ "verifier_worker_id": req.verifier_worker_id }), &req.remaining_defects, user.0.id)
         .await?;
-    sync_concerns(&txn, &scope, o.id, user.0.id).await?;
+    sync_concerns(&txn, o.id, user.0.id, false).await?;
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -472,7 +580,8 @@ struct ReasonRequest {
     version: i32,
 }
 
-/// Reopens verified work (the problem came back); the earlier closure stays in the history.
+/// Reopens verified work (the problem came back); the earlier closure stays in
+/// the history, and its concerns follow the work again.
 async fn reopen(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<ReasonRequest>) -> AppResult<Json<WorkOrderFull>> {
     need(&user, Permission::AssignWork)?;
     let scope = Scope::load(&state.db, &user).await?;
@@ -487,7 +596,7 @@ async fn reopen(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     if o.status != WorkStatus::Closed {
         return Err(AppError::bad("Only closed work can be reopened."));
     }
-    let prior = json!({ "closed_at": o.closed_at, "completed_at": o.completed_at });
+    let prior = json!({ "closed_at": o.closed_at, "completed_at": o.completed_at, "results": o.completion_results });
     o.status = WorkStatus::InProgress;
     o.status_reason = req.reason.trim().into();
     o.closed_at = None;
@@ -497,11 +606,10 @@ async fn reopen(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     o.version += 1;
     update(&txn, "maint_work_orders", &o, Some(req.version)).await?;
     work_event(&txn, o.id, "reopened", prior, &req.reason, user.0.id).await?;
-    // The concern comes back with its work.
     for issue in ids(&txn, "SELECT issue_id FROM maint_work_order_issues WHERE work_order_id = $1", o.id, "issue_id").await? {
-        txn.execute(st("UPDATE maint_concern_details SET status = 'InProgress', closed_at = NULL, version = version + 1 WHERE issue_id = $1", vec![issue.into()])).await?;
         concern_event(&txn, issue, "reopened", json!({ "work_order_id": o.id }), &req.reason, user.0.id).await?;
     }
+    sync_concerns(&txn, o.id, user.0.id, true).await?;
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -509,7 +617,8 @@ async fn reopen(State(state): State<AppState>, user: CurrentUser, Path(id): Path
 }
 
 /// Cancels a work order with its reason; the person cancelling is its approver
-/// and needs concern triage rights too.
+/// and needs concern triage rights too. Its concerns go back to their owner
+/// (or to Open) when no other work remains on them.
 async fn cancel(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<ReasonRequest>) -> AppResult<Json<WorkOrderFull>> {
     need(&user, Permission::AssignWork)?;
     need(&user, Permission::ManageIssues)?;
@@ -532,7 +641,7 @@ async fn cancel(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     o.version += 1;
     update(&txn, "maint_work_orders", &o, Some(req.version)).await?;
     work_event(&txn, o.id, "cancelled", json!({ "from": from }), &req.reason, user.0.id).await?;
-    sync_concerns(&txn, &scope, o.id, user.0.id).await?;
+    sync_concerns(&txn, o.id, user.0.id, false).await?;
     let out = full(&txn, &scope, o).await?;
     txn.commit().await?;
     notify(&state).await;
@@ -551,7 +660,7 @@ async fn work_logs(State(state): State<AppState>, user: CurrentUser, Query(q): Q
     let list = state
         .db
         .query_all(st(
-            "SELECT jsonb_build_object('log', to_jsonb(l), 'wo_number', w.wo_number, 'title', w.title, 'status', w.status, 'area_id', w.area_id) AS j \
+            "SELECT jsonb_build_object('log', to_jsonb(l), 'work_order_id', w.id, 'wo_number', w.wo_number, 'title', w.title, 'status', w.status, 'area_id', w.area_id) AS j \
              FROM maint_work_logs l JOIN maint_work_orders w ON w.id = l.work_order_id WHERE l.worker_id = $1 ORDER BY l.started_at DESC LIMIT 500",
             vec![q.worker.into()],
         ))

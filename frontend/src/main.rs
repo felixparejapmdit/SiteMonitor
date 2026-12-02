@@ -383,16 +383,19 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
                 v.push(item(Route::Assignments {}, "Assignments", "check", here, Hue::Emerald));
             }
-            // Maintenance's own pages, for people with a maintenance permission.
-            if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
-                v.push(item(Route::MaintAlertsReports {}, "Alerts & reports", "bell", here, Hue::Rose));
-                v.push(item(Route::MaintMonitors {}, "Monitor assignments", "users", here, Hue::Teal));
-                v.push(item(Route::MaintForms {}, "Paper forms", "archive", here, Hue::Indigo));
-                v.push(item(Route::MaintInspections {}, "Inspections", "check", here, Hue::Emerald));
-                v.push(item(Route::MaintConcerns {}, "Concerns", "alert", here, Hue::Rose));
-                v.push(item(Route::MaintWorkOrders {}, "Work orders", "wrench", here, Hue::Amber));
-                v.push(item(Route::MaintEquipmentCare {}, "Equipment care", "battery", here, Hue::Sky));
-                if app.can(Permission::ViewIncidents) || app.can(Permission::ManageIncidents) {
+            // Maintenance's own pages, for people with a maintenance permission;
+            // Emergency response also for people with only the incident permissions.
+            if app.current_workspace() == Some(Domain::Maintenance) {
+                if views::maint::can_read(app) {
+                    v.push(item(Route::MaintAlertsReports {}, "Alerts & reports", "bell", here, Hue::Rose));
+                    v.push(item(Route::MaintMonitors {}, "Monitor assignments", "users", here, Hue::Teal));
+                    v.push(item(Route::MaintForms {}, "Paper forms", "archive", here, Hue::Indigo));
+                    v.push(item(Route::MaintInspections {}, "Inspections", "check", here, Hue::Emerald));
+                    v.push(item(Route::MaintConcerns {}, "Concerns", "alert", here, Hue::Rose));
+                    v.push(item(Route::MaintWorkOrders {}, "Work orders", "wrench", here, Hue::Amber));
+                    v.push(item(Route::MaintEquipmentCare {}, "Equipment care", "battery", here, Hue::Sky));
+                }
+                if views::maint::can_see_incidents(app) {
                     v.push(item(Route::MaintEmergency {}, "Emergency response", "shield", here, Hue::Rose));
                 }
             }
@@ -524,7 +527,12 @@ fn Shell() -> Element {
     rsx! {
         div { class: "min-h-screen flex flex-col", style: "--sidebar-w: {side_w}",
             if let Some(d) = app.current_workspace() {
-                document::Title { "{d.label()} \u{b7} SiteMonitor" }
+                // The page and its workspace, e.g. "Work orders · Maintenance · SiteMonitor".
+                if let Some(page) = nav.iter().find(|i| i.route == route).map(|i| i.label) {
+                    document::Title { "{page} \u{b7} {d.label()} \u{b7} SiteMonitor" }
+                } else {
+                    document::Title { "{d.label()} \u{b7} SiteMonitor" }
+                }
             }
             MobileTopBar { menu_open: drawer(), on_menu: move |_| drawer.set(true) }
             if drawer() {
@@ -587,6 +595,9 @@ fn Shell() -> Element {
                 main { class: "flex-1 min-w-0",
                     if app.is_staff() && (pending > 0 || !(app.is_online)()) {
                         OfflineBanner {}
+                    }
+                    if app.is_staff() && user.is_some() {
+                        views::maint::CriticalAlertsBanner {}
                     }
                     div { class: "w-full px-4 sm:px-6 lg:px-10 pt-6 pb-28 md:pb-16",
                         if user.is_some() {

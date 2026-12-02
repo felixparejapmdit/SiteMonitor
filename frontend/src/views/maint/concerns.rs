@@ -25,7 +25,7 @@ fn ConcernsView() -> Element {
     let people = workers.read().clone().unwrap_or_default();
     let mut reload = use_signal(|| 0u32);
     let mut adding = use_signal(|| false);
-    let mut open = use_signal(|| None::<Uuid>);
+    let mut open = use_signal(|| super::take_open("concerns"));
     let mut active_only = use_signal(|| true);
     let list = use_resource(move || async move {
         let _ = (EPOCH(), reload());
@@ -115,11 +115,15 @@ fn NewConcernModal(on_close: EventHandler<bool>) -> Element {
     let mut action = use_signal(String::new);
     let mut notified = use_signal(String::new);
     let mut serial = use_signal(String::new);
+    let mut related = use_signal(String::new);
+    let mut reviewer = use_signal(String::new);
+    let mut received = use_signal(|| crate::util::to_input(chrono::Utc::now()));
     let save = move |_| async move {
         let body = serde_json::json!({
             "area_id": area(), "title": title(), "description": description(), "priority": priority(), "location_detail": location(),
             "reporter_name": reporter(), "discovered_at": crate::util::from_input(&discovered()), "immediate_action": action(),
-            "notified": notified(), "f02_serial": serial(), "received_at": chrono::Utc::now()
+            "notified": notified(), "f02_serial": serial(), "received_at": crate::util::from_input(&received()),
+            "related_f01_serial": related(), "reviewer_name": reviewer()
         });
         match api::post::<_, Concern>("/maintenance/concerns", &body).await {
             Ok(_) => {
@@ -178,6 +182,18 @@ fn NewConcernModal(on_close: EventHandler<bool>) -> Element {
                     label { class: "label", r#for: "cf-action", "Immediate protective action" }
                     input { id: "cf-action", class: "field", value: "{action}", oninput: move |e| action.set(e.value()) }
                 }
+                div {
+                    label { class: "label", r#for: "cf-related", "Related SM-F01 serial" }
+                    input { id: "cf-related", class: "field font-mono", "data-testid": "cf-related", value: "{related}", oninput: move |e| related.set(e.value()) }
+                }
+                div {
+                    label { class: "label", r#for: "cf-reviewer", "Reviewed by (zone monitor, as signed)" }
+                    input { id: "cf-reviewer", class: "field", "data-testid": "cf-reviewer", value: "{reviewer}", oninput: move |e| reviewer.set(e.value()) }
+                }
+                div {
+                    label { class: "label", r#for: "cf-received", "Received at the office" }
+                    input { id: "cf-received", r#type: "datetime-local", class: "field", value: "{received}", oninput: move |e| received.set(e.value()) }
+                }
                 div { class: "sm:col-span-2 flex justify-end gap-2",
                     button { class: "btn-secondary", onclick: move |_| on_close.call(false), "Cancel" }
                     button { class: "btn-primary", "data-testid": "cf-save", onclick: save, "Record concern" }
@@ -201,6 +217,10 @@ fn ConcernModal(id: Uuid, on_close: EventHandler<()>) -> Element {
     let mut dept = use_signal(String::new);
     let mut target = use_signal(String::new);
     let mut reason = use_signal(String::new);
+    let mut disposition = use_signal(String::new);
+    let mut close_reason = use_signal(String::new);
+    let mut project = use_signal(|| None::<Uuid>);
+    let mut owner_reason = use_signal(String::new);
     let mut loaded = use_signal(|| -1i32);
     use_effect(move || {
         let Some(f) = full().flatten() else { return };
@@ -232,8 +252,33 @@ fn ConcernModal(id: Uuid, on_close: EventHandler<()>) -> Element {
             Err(e) => app.error(e.message()),
         }
     };
+    let close = move |_| async move {
+        let body = serde_json::json!({ "disposition": disposition(), "reason": close_reason(), "version": version });
+        match api::post::<_, Concern>(&format!("/maintenance/concerns/{id}/close"), &body).await {
+            Ok(_) => {
+                app.success("Concern closed");
+                epoch += 1;
+            }
+            Err(e) => app.error(e.message()),
+        }
+    };
+    let to_owner = move |_| async move {
+        let Some(w) = project() else {
+            app.error("Pick the project the owner decides on.");
+            return;
+        };
+        match api::post::<_, Concern>(&format!("/maintenance/concerns/{id}/to-owner"), &serde_json::json!({ "work_item_id": w, "reason": owner_reason() })).await {
+            Ok(_) => {
+                app.success("Sent to the office review queue (not published to the owner yet)");
+                epoch += 1;
+            }
+            Err(e) => app.error(e.message()),
+        }
+    };
     let people = workers.read().clone().unwrap_or_default();
+    let projects: Vec<WorkItem> = app.work_items.read().clone().unwrap_or_default();
     let can_triage = app.can(Permission::ManageIssues) && c.detail.status.is_active();
+    let can_send = can_triage && app.can(Permission::PublishDecisions) && c.decision_status.is_none();
     rsx! {
         Modal { title: "{c.title}", wide: true, on_close: move |_| on_close.call(()),
             div { class: "space-y-4", "data-testid": "concern-detail",
@@ -246,6 +291,15 @@ fn ConcernModal(id: Uuid, on_close: EventHandler<()>) -> Element {
                         {if c.detail.f02_serial.is_empty() { String::new() } else { format!(" \u{b7} slip {}", c.detail.f02_serial) }}
                     }
                     if !c.detail.immediate_action.is_empty() { p { class: "text-muted", "Immediate action: {c.detail.immediate_action}" } }
+                    if !c.detail.related_f01_serial.is_empty() || !c.detail.reviewer_name.is_empty() {
+                        p { class: "text-muted", "Related SM-F01: {c.detail.related_f01_serial} \u{b7} reviewed by {c.detail.reviewer_name}" }
+                    }
+                    if !c.detail.disposition.is_empty() {
+                        p { class: "font-medium", "data-testid": "concern-disposition", "Closed as \u{201c}{c.detail.disposition}\u{201d}: {c.detail.disposition_reason}" }
+                    }
+                    if let Some(s) = c.decision_status.as_ref() {
+                        p { class: "text-muted", "In the owner's decision queue ({s})" }
+                    }
                 }
                 if !f.observations.is_empty() {
                     div { class: "space-y-1",
@@ -288,6 +342,30 @@ fn ConcernModal(id: Uuid, on_close: EventHandler<()>) -> Element {
                         }
                         div { class: "sm:col-span-2 flex justify-end",
                             button { class: "btn-primary", "data-testid": "tr-save", onclick: triage, "Save" }
+                        }
+                    }
+                    div { class: "grid sm:grid-cols-3 gap-2 border-t border-line pt-3", "data-testid": "close-form",
+                        p { class: "sm:col-span-3 eyebrow", "Close without a work order (authorized disposition)" }
+                        select { class: "field", "data-testid": "cl-disposition", "aria-label": "Disposition", onchange: move |e| disposition.set(e.value()),
+                            option { value: "", "How it is closed\u{2026}" }
+                            for d in DISPOSITIONS { option { key: "{d}", value: "{d}", "{d}" } }
+                        }
+                        input { class: "field sm:col-span-2", "data-testid": "cl-reason", placeholder: "Reason (kept in the history)", value: "{close_reason}", oninput: move |e| close_reason.set(e.value()) }
+                        div { class: "sm:col-span-3 flex justify-end",
+                            button { class: "btn-secondary", "data-testid": "cl-save", onclick: close, "Close concern" }
+                        }
+                    }
+                }
+                if can_send {
+                    div { class: "grid sm:grid-cols-3 gap-2 border-t border-line pt-3", "data-testid": "owner-form",
+                        p { class: "sm:col-span-3 eyebrow", "Send to the owner's decision queue (the office reviews before anything is published)" }
+                        select { class: "field", "data-testid": "ow-project", "aria-label": "Project", onchange: move |e| project.set(Uuid::parse_str(&e.value()).ok()),
+                            option { value: "", "Project\u{2026}" }
+                            for w in projects.iter() { option { key: "{w.id}", value: "{w.id}", "{w.title}" } }
+                        }
+                        input { class: "field sm:col-span-2", "data-testid": "ow-reason", placeholder: "Why the owner needs to decide", value: "{owner_reason}", oninput: move |e| owner_reason.set(e.value()) }
+                        div { class: "sm:col-span-3 flex justify-end",
+                            button { class: "btn-secondary", "data-testid": "ow-send", onclick: to_owner, "Send to the review queue" }
                         }
                     }
                 }

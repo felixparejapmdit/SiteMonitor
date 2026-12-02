@@ -44,8 +44,16 @@ fn InspectionsView() -> Element {
         api::get::<Vec<InspectionRow>>("/maintenance/inspections").await.ok()
     });
     let all = inspections().flatten().unwrap_or_default();
-    // Forms with a draft or a correction waiting are also "to encode".
-    let pending_forms: Vec<Uuid> = all.iter().filter(|r| matches!(r.inspection.status, InspectionStatus::Draft | InspectionStatus::ReturnedForCorrection)).map(|r| r.inspection.form_id).collect();
+    // Forms whose latest revision is a draft or was returned for correction are
+    // also "to encode" (older revisions keep their status for the history).
+    let mut latest: HashMap<Uuid, &InspectionRow> = HashMap::new();
+    for r in all.iter() {
+        let e = latest.entry(r.inspection.form_id).or_insert(r);
+        if r.inspection.revision > e.inspection.revision {
+            *e = r;
+        }
+    }
+    let pending: Vec<InspectionRow> = latest.values().filter(|r| matches!(r.inspection.status, InspectionStatus::Draft | InspectionStatus::ReturnedForCorrection)).map(|r| (*r).clone()).collect();
     let can_encode = app.can(Permission::EncodeInspections);
     rsx! {
         div { class: "space-y-5 rise-in",
@@ -66,8 +74,12 @@ fn InspectionsView() -> Element {
                             None => rsx! { Spinner {} },
                             Some(forms) => {
                                 let mut rows: Vec<(Uuid, String, String, String)> = forms.iter().map(|f| (f.form.id, f.form.serial.clone(), f.area_label.clone(), "Returned".to_string())).collect();
-                                for r in all.iter().filter(|r| pending_forms.contains(&r.inspection.form_id)) {
-                                    rows.push((r.inspection.form_id, r.serial.clone(), r.area_label.clone(), r.inspection.status.label().to_string()));
+                                for r in pending.iter() {
+                                    // One row per form: a returned form with a draft shows the draft's status.
+                                    match rows.iter_mut().find(|x| x.0 == r.inspection.form_id) {
+                                        Some(x) => x.3 = r.inspection.status.label().to_string(),
+                                        None => rows.push((r.inspection.form_id, r.serial.clone(), r.area_label.clone(), r.inspection.status.label().to_string())),
+                                    }
                                 }
                                 if rows.is_empty() {
                                     rsx! { EmptyState { icon: "check", title: "Nothing to encode", body: "Forms appear here once they are recorded as returned to the office." } }
@@ -229,6 +241,7 @@ fn Encoder(form_id: Uuid, on_close: EventHandler<()>) -> Element {
         }
     };
     let people = workers.read().clone().unwrap_or_default();
+    let equipment: Vec<shared::Asset> = app.assets.read().as_ref().map(|a| a.assets.iter().filter(|a| !a.is_retired).cloned().collect()).unwrap_or_default();
     rsx! {
         Modal { title: "SM-F01 {d.form.serial}", wide: true, on_close: move |_| on_close.call(()),
             div { class: "space-y-4", "data-testid": "encoder",
@@ -303,6 +316,11 @@ fn Encoder(form_id: Uuid, on_close: EventHandler<()>) -> Element {
                                                 oninput: { let key = key.clone(); move |e: dioxus::prelude::FormEvent| { if let Some(x) = answers.write().get_mut(&key) { x.location_detail = e.value(); } } } }
                                             input { class: "field text-sm", "data-testid": "ans-f02", placeholder: "SM-F02 serial (if written)", disabled: !editable, value: "{a.f02_ref}",
                                                 oninput: { let key = key.clone(); move |e: dioxus::prelude::FormEvent| { if let Some(x) = answers.write().get_mut(&key) { x.f02_ref = e.value(); } } } }
+                                            select { class: "field text-sm", "data-testid": "ans-asset", "aria-label": "Equipment", disabled: !editable,
+                                                onchange: { let key = key.clone(); move |e: dioxus::prelude::FormEvent| { if let Some(x) = answers.write().get_mut(&key) { x.asset_id = Uuid::parse_str(&e.value()).ok(); } } },
+                                                option { value: "", "Equipment (if any)" }
+                                                for eq in equipment.iter() { option { key: "{eq.id}", value: "{eq.id}", selected: a.asset_id == Some(eq.id), "{eq.name}" } }
+                                            }
                                             select { class: "field text-sm", "data-testid": "ans-priority", disabled: !editable,
                                                 onchange: { let key = key.clone(); move |e: dioxus::prelude::FormEvent| { if let Some(x) = answers.write().get_mut(&key) { x.priority = Priority::ALL.into_iter().find(|p| p.as_str() == e.value()); } } },
                                                 option { value: "", "Suggested priority\u{2026} (P3 if blank)" }

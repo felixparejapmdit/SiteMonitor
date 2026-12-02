@@ -130,7 +130,7 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/workspaces/reviews", get(workspaces::reviews))
         .route("/workspaces/classify", post(workspaces::classify))
         // Maintenance workspace (internal; every handler checks its own permission and zones)
-        .merge(maint::routes())
+        .merge(maint::routes().route_layer(middleware::from_fn_with_state(state.clone(), maint::gate)))
         .route_layer(middleware::from_fn_with_state(state, crate::auth::guard));
     // Full-resolution map pictures arrive base64-encoded (60 MB file ≈ 80 MB body).
     public.merge(private).layer(DefaultBodyLimit::max(90 * 1024 * 1024))

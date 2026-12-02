@@ -408,3 +408,89 @@ Follow-up (not blocking): when a dialog opened on top of another closes, focus s
 | `cargo test -p shared -p backend` | **65 passed** (41 backend, 24 shared, incl. escalation age, snapshot periods and snooze expiry) |
 | `node scripts/build.mjs` | OK |
 | `24` to `30` | **36/36 passed** on the first run |
+
+## 24. Phase 7: security, backup and readiness (2026-12-02)
+
+No production or NAS deployment was made; that still needs the owner's explicit approval.
+
+### Security review
+
+| Check | Result |
+|---|---|
+| Authorization sweep (`31-maintenance-security`) | All **82** maintenance endpoints × 3 callers (checked to be exactly the routed set). Without a session: 401 every time. The owner and staff without a maintenance permission: GETs 403, writes 403 or refused at body validation (400/422); never a success, never data. **Passed.** |
+| Workspace gate | Every maintenance endpoint answers 403 while the Workspaces module is off, and to anyone whose "Maintenance workspace" access is revoked, before any handler runs (tested both ways). |
+| Owner (VIP) block | Every maintenance permission is filtered out of the owner's effective access (`AccessOverrides::effective`) and refused again by `need()` on the server. |
+| Zone scope | Site Monitors see only their zones and what is inside them; anything outside reads as "not found" (404), the same as a missing record. Estate-wide snapshots are office only. |
+| Restricted records | Incidents need ViewIncidents or ManageIncidents; View maintenance alone doesn't show them, and incident alerts follow the same rule. |
+| Separation of duties | No self-review of an encoding; a verifier can't have done or led the work; the person who completed work can't record its verification; the writer of a turnover can't acknowledge it. Each refusal is covered by a test. |
+| SQL | Every maintenance query binds request values as parameters. Table names in the shared helpers come only from the code; `update()` builds column names from our own typed structs, never from request JSON. |
+| Personnel privacy | Overnight Duty and personnel records stay encrypted at rest; maintenance reads them only through the workforce service. Maintenance alerts are not sent through the role-wide notification centre. |
+| Paper and emergencies | No equipment control, no built-in safe limits, no rescue instructions; emergencies go through DECT, security and emergency services. |
+
+### Backup, restore and migration rehearsal
+
+| Check | Result |
+|---|---|
+| Package drill (`32-maintenance-backup`) | Records in every maintenance area (concern, work order and log, profile, limits, reading, plan and tasks, incident, turnover, alerts, snapshot) travel in the encrypted package (nothing readable in the file), leave with Clear data, a wrong passphrase changes nothing, and the right one restores every count exactly. **Passed.** |
+| Migration rehearsal on a scratch copy of the 2026-11-28 data (repeated after `000018`) | From `000010` up to `000018`: 174 people and 13,686 workforce records intact, `audit-data` 0 plain, 31 maintenance tables, the report revision key in place, every other table's row count unchanged. |
+| Rollback rehearsal | Every `down()` from `000018` back to `000011` in one transaction: back to exactly `000010` (no maintenance or workspace tables, `decision_alerts.work_item_id` required again), and every table identical to the restored copy, row counts and content checksums alike. Migrating up again gave the same database as the first time. The scratch database was dropped. |
+
+### Readiness audit and fixes
+
+A review of Phases 0 to 6 against the plan and the paper forms found about 60 problems. The fixes need one more migration, `m20261209_000018_maintenance_fixes`. It adds columns and the `maint_consolidations` table, and replaces the one-report-per-period key with one per period and revision. It is in packages and Clear data, and packages from `000017` restore.
+
+| Area | Fix |
+|---|---|
+| Access | The whole maintenance API is closed while the module is off, or to anyone without "Maintenance workspace" access. Each handler's own permission and zone checks still apply. |
+| Work orders | One zone per order. Completing needs the results. After a failed verification or a reopening, someone has to log new work before it can be completed again. A pass needs the acceptance criteria and the tests recorded. Crew can be added later. Concern statuses follow their orders under row locks, so two updates can't race. Filters by equipment, project and dates. The worker dossier shows actual maintenance contributions. |
+| Concerns | Closing without work needs Manage concerns, one of four listed dispositions, a reason and no live work order. Duplicate and Not a defect cancel it; the other two close it. The SM-F02 related SM-F01 serial and reviewer are recorded. "Waiting" now reads "materials, approval or contractor". A concern with an owner but no live order reads as Assigned. |
+| Owner's queue | Editing a maintenance concern from Decisions keeps its own zone. Removing it from the owner's queue sends it back to the maintenance registry, noted in its history, instead of deleting it. |
+| Inspections | A new draft starts at version 1, so a second encoder who never loaded it gets a conflict instead of overwriting it. Everyone who saved or submitted a sheet counts as an encoder and can't review it. An SM-F02 serial on a defect line must belong to a live concern the encoder can see. Defect lines can name the equipment. "To encode" shows each form once, at its latest revision. |
+| Paper forms | Issuing checks the zone is writable. A return records who received the form and when. **SM-F03 zone consolidation** is new: expected, received and missing forms for a zone and period come from the register, then are recorded with the zone monitor's name, frozen, and printable. |
+| Ending things | An assignment can't be extended by "ending" it, or ended twice. Ending a schedule excepts only today's and later inspections; missed ones stay missed. Ending a plan removes only later tasks nobody did. Excepting an occurrence locks it first. |
+| Equipment care | Readings are checked against the limits approved when they were taken. Observation checks take text. A reading can be marked as the retest of an earlier one. SM-F08, F09 and F10 log sheets print. Done tasks keep their checklist, exceptions and verifier. Deferring needs the new date. A profile save can't overwrite certificate details. |
+| Emergency | The roster is read through the workforce service, and shift times are read as Service 5 stores them ("21:00", "22:00-06:00", "9:00 PM", "10:00 PM to 6:00 AM"). A turnover lists every open incident. A repair concern from an incident needs its own title and description and doesn't copy the narrative. Duty officer fields, timed steps and the SM-F07 and SM-F12 prints were added. |
+| Alerts | New rules: waiting for materials, overdue work order, and a recurring problem (a reopened work order, or two concerns on the same equipment within 30 days). A reading outside its limits stays an alert until a retest or a later reading is within them. An alert that comes back after it was resolved starts again, unacknowledged. P1 clears any snooze, and who snoozed is kept. Critical alerts (P1 or escalated, not yet acknowledged) show as a banner on every page for maintenance staff, in either workspace. |
+| Reports | Snapshots have revisions (a retake needs a reason), a period end, a confidentiality label, approval by a second office person, and a CSV export guarded against spreadsheet formulas. Weekly covers the previous Monday to Sunday; monthly covers the previous month. Morning and evening reports can't be taken before their time. KPIs show N/A when there is nothing to measure. Critical risk comes first. Incident counts are withheld from people without incident access. Reports missed while the server was off are taken late, with a note. |
+| Packages | Consolidations travel in the package. Every maintenance account column, including encoder lists, is remapped on restore. Export reads one consistent snapshot. |
+| Screens | Maintenance pages switch to the Maintenance workspace on arrival and leave when you switch away. Page titles read "page · workspace · SiteMonitor". Incident-only staff see Emergency in the menu. Notices show their workspace and an open count. |
+
+### Second review of the Phase 7 changes
+
+Five read-only reviewers went through the changes above, one per area. A skeptic per area then tried to refute every finding. 24 findings were confirmed and 3 refuted (two concerned Phase 6 snapshot keys that no install can have, one a deliberate clearing rule). All 24 are fixed:
+
+| Area | Fix |
+|---|---|
+| Backup (the one high finding) | A package taken before the upgrade (`000013` to `000017`) failed to restore, because the columns added by `000018` were filled with explicit NULLs. Restore now names only the columns a package carries, so newer columns take their defaults. A new test in spec 32 turns a fresh package into a `000017` one and restores it. |
+| Races | Closing a concern and creating a work order now lock the concern first, so a live order can't end up on a closed concern. Concern locks are always taken in id order, so two orders sharing concerns can't deadlock. Ending a monitor assignment locks it, so it can't be ended twice. |
+| Local dates | The database session runs in UTC, so two queries used the UTC date before 08:00. Ending a schedule now uses the local date, so a missed inspection stays missed. SM-F03 picks slips by the local day. |
+| History searches | Work-order filters (equipment, project, dates) and the SM-F03 list (zone, the monitor's zones) are applied before the row cap, so older records are found. |
+| Readings | Text is refused for a parameter with approved limits, since it would never be checked against them. The form and the printed log sheet no longer offer a check with the same name as a limited parameter. The check and retest dropdowns clear after a save. |
+| Preventive tasks | A deferred task is checked for a Quiet Day on its new date. Open tasks (due, deferred, missed) are listed whatever their age, so a missed task can still be recorded as done. |
+| Emergency | A shift starting after midnight counts as the next morning, so evening incidents are still flagged outside rostered hours. A start-only shift runs to 06:00. Response times show read-only to view-only users and on closed incidents. "Record" saves the click time, to the minute. |
+| Alerts | A duplicate concern isn't a recurring problem. An alert that comes back, or loses its snooze because it became P1, now refreshes open pages at once. Reports missed while the server was off are caught up for the previous scheduled run of each kind as well as today's, but only once that kind has been taken before. |
+| Reports | Incident alerts are taken out of the alert counts and the critical-risk line of a frozen report for people without incident access, matching the live dashboard. |
+| Inspections | An SM-F02 serial on a defect line is checked even when a concern is also picked, and must name the same concern. |
+| Screens | The critical banner sends incident-only staff to Emergency response, the page they can open. A maintenance page now pins the workspace for its own tab, so switching workspace on another device or tab no longer pushes it out. |
+
+Still open:
+
+- The notification centre shows an open-notice count, but not unread counts per workspace.
+- No end-to-end test restores a package into a database with different account ids, or exports while records are being written. Both are covered by code review only.
+- Snapshot catch-up goes back one scheduled run per kind. After a longer outage, older reports have to be taken by hand ("Take now" for a missed day).
+- The new locking and the restore column list are covered by tests and review, but not by a concurrency test.
+
+### Readiness
+
+- [RUNBOOK.md](RUNBOOK.md): turning the workspace on, suggested grants, upgrade, rollback (with the rehearsal result), backups, a two-week paper pilot, the decisions still open for the owner, and known limits.
+- [FEATURES.md](../FEATURES.md) section 11 lists the workspace and maintenance features.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `cargo test -p shared -p backend` | **71 passed** (42 backend, 29 shared), including the new restore-columns, previous-run, incident-alert-share and after-midnight-shift tests |
+| `node scripts/build.mjs` | OK, no warnings |
+| Full regression, specs `01` to `33`, before the second review's fixes | **210/210 passed** (42.8 min, Chromium and WebKit) |
+| After the second review's fixes: `14` (backup) and `24` to `33` | **53/53 passed**, including the new tests: a pre-upgrade package restores, an alert that comes back is live and unacknowledged again, text is refused for a limited parameter, and a duplicate concern isn't a recurrence |
+| Migration rehearsal including `000018` | Passed (see above) |

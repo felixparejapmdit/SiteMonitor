@@ -60,16 +60,27 @@ async fn tick(state: &AppState) {
     if now == settings.digest_time {
         log_run(run(state, AutomationJob::VipDailyDigest).await);
     }
-    // Maintenance has its own jobs (the ones above are unchanged): alerts every
-    // five minutes, report snapshots at 06:00 and 18:00.
+    // Maintenance has its own jobs (the ones above are unchanged): preventive
+    // tasks hourly (a month back for lapsed periods, a month ahead), alerts
+    // every five minutes, and the 06:00, 18:00, Monday 07:00 and 1st-of-month
+    // 08:00 reports once their time has come (late after a restart).
     if settings.workspaces_enabled {
-        if Local::now().minute() % 5 == 0 {
+        let minute = Local::now().minute();
+        if minute == 3 {
+            let today = Local::now().date_naive();
+            match crate::routes::maint::assets::generate_all(&state.db, None, today - chrono::Duration::days(31), today + chrono::Duration::days(30)).await {
+                Ok((created, _)) if created > 0 => tracing::info!(created, "preventive maintenance tasks generated"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "preventive maintenance generation failed"),
+            }
+        }
+        if minute % 5 == 0 {
             match crate::routes::maint::alerts::sweep(state).await {
                 Ok(summary) => tracing::debug!(%summary, "maintenance alert sweep"),
                 Err(e) => tracing::warn!(error = %e, "maintenance alert sweep failed"),
             }
         }
-        crate::routes::maint::alerts::scheduled_snapshots(state, &now).await;
+        crate::routes::maint::alerts::scheduled_snapshots(state).await;
     }
 }
 

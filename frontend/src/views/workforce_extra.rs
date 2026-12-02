@@ -513,6 +513,18 @@ pub fn Dossier() -> Element {
     let ot = use_records("ot_entries");
     let visits = use_records("visitations");
     let mut who = use_signal(String::new);
+    // The person's actual maintenance work (SM-F05 contributions), for those who may read maintenance.
+    let app = crate::state::use_app();
+    let maint_ok = app.workspaces_on() && app.can(shared::Permission::AccessMaintenance) && crate::views::maint::can_read(app);
+    let maint_work = use_resource(move || async move {
+        let a = who();
+        if !maint_ok || a.is_empty() {
+            return vec![];
+        }
+        let id = workers.read().as_ref().and_then(|list| list.iter().find(|w| w.a_number == a).map(|w| w.id));
+        let Some(id) = id else { return vec![] };
+        crate::api::get::<Vec<Value>>(&format!("/maintenance/work-logs?worker={id}")).await.unwrap_or_default()
+    });
     let people = active(&workers);
     let Some(w) = people.iter().find(|w| w.a_number == who()).cloned() else {
         return rsx! {
@@ -585,6 +597,21 @@ pub fn Dossier() -> Element {
             p { class: "font-semibold", "Visits" }
             Table { head: vec!["Date", "Minister", "Status"], rows: visit_rows, empty: "No visits." }
             if !nights.is_empty() { p { class: "text-sm", span { class: "font-semibold", "Duty nights: " } {nights.join(", ")} } }
+            if maint_ok {
+                p { class: "font-semibold", "Maintenance work (actual contributions)" }
+                Table {
+                    head: vec!["Date", "Work order", "Task", "Status"],
+                    rows: maint_work
+                        .read()
+                        .clone()
+                        .unwrap_or_default()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| (format!("m{i}"), vec![s(&e["log"], "started_at").chars().take(10).collect(), format!("{} {}", s(e, "wo_number"), s(e, "title")), s(&e["log"], "task"), s(e, "status")]))
+                        .collect::<Vec<_>>(),
+                    empty: "No maintenance work recorded."
+                }
+            }
         }
     }
 }

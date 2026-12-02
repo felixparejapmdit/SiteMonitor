@@ -21,6 +21,21 @@ pub mod work;
 /// Bumped by live updates (`DataScope::Maintenance`) so the pages reload.
 pub static EPOCH: GlobalSignal<u32> = Signal::global(|| 0);
 
+/// A record to open when its page mounts (an alert's "Open"): the page key and the id.
+pub static OPEN_RECORD: GlobalSignal<Option<(&'static str, Uuid)>> = Signal::global(|| None);
+
+/// The record waiting for this page, if any (taken once).
+pub fn take_open(page: &'static str) -> Option<Uuid> {
+    let waiting = *OPEN_RECORD.peek();
+    match waiting {
+        Some((p, id)) if p == page => {
+            *OPEN_RECORD.write() = None;
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 /// Seeing any maintenance page needs one of these.
 pub const READERS: [Permission; 12] = [
     Permission::ViewMaintenance,
@@ -41,21 +56,109 @@ pub fn can_read(app: AppState) -> bool {
     READERS.iter().any(|p| app.can(*p))
 }
 
-/// Maintenance pages live in the Maintenance workspace only.
+/// Incident records are restricted: they need one of these (View maintenance isn't enough).
+pub fn can_see_incidents(app: AppState) -> bool {
+    app.can(Permission::ViewIncidents) || app.can(Permission::ManageIncidents)
+}
+
+/// Maintenance pages live in the Maintenance workspace. Opening one from a
+/// link or a bookmark switches to Maintenance once; switching to Construction
+/// from here leaves for the Construction overview (it never switches back).
+/// `incidents`: the page also opens for people with only the incident permissions.
 #[component]
-pub fn MaintGate(children: Element) -> Element {
+pub fn MaintGate(#[props(default)] incidents: bool, children: Element) -> Element {
     let app = use_app();
-    if !app.workspaces_on() || !app.can(Permission::AccessMaintenance) {
+    let nav = use_navigator();
+    let mut arrived = use_signal(|| false);
+    use_effect(move || {
+        let ws = app.current_workspace();
+        if !app.workspaces_on() || !app.can(Permission::AccessMaintenance) {
+            return;
+        }
+        if !*arrived.peek() {
+            arrived.set(true);
+            // Pin this tab: the remembered workspace can change from another tab or device.
+            if *app.workspace.peek() != Some(Domain::Maintenance) {
+                crate::views::workspaces::switch_workspace(app, Domain::Maintenance);
+            }
+        } else if ws.is_some() && ws != Some(Domain::Maintenance) {
+            nav.push(crate::Route::Home {});
+        }
+    });
+    if !app.workspaces_on() {
         return rsx! { crate::components::ui::EmptyState { icon: "wrench", title: "The Maintenance workspace is off", body: "An admin can switch it on in Access \u{2192} Modules." } };
     }
-    if !can_read(app) {
-        return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "You don't have access to maintenance records", body: "Ask the Office Admin for \u{201c}See maintenance records\u{201d}." } };
+    if !app.can(Permission::AccessMaintenance) {
+        return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "The Maintenance workspace isn't open to you", body: "Ask the Office Admin to open the Maintenance workspace to you in Access." } };
     }
-    if app.current_workspace() != Some(Domain::Maintenance) {
-        let mut ws = app.workspace;
-        ws.set(Some(Domain::Maintenance));
+    if !(can_read(app) || (incidents && can_see_incidents(app))) {
+        return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "You don't have access to these maintenance records", body: "Ask the Office Admin for the permission this page needs." } };
     }
     rsx! { {children} }
+}
+
+/// Critical maintenance alerts (P1, or escalated and not acknowledged) in a
+/// bar over every workspace, so switching to Construction never hides them.
+/// The response itself still goes through DECT, security and emergency services.
+#[component]
+pub fn CriticalAlertsBanner() -> Element {
+    let app = use_app();
+    let nav = use_navigator();
+    let allowed = app.workspaces_on() && app.can(Permission::AccessMaintenance) && (can_read(app) || can_see_incidents(app));
+    let alerts = use_resource(move || async move {
+        let _ = EPOCH();
+        if !allowed {
+            return vec![];
+        }
+        crate::api::get::<Vec<shared::maint_alerts::MaintAlert>>("/maintenance/alerts/critical").await.unwrap_or_default()
+    });
+    let list = alerts().unwrap_or_default();
+    if !allowed || list.is_empty() {
+        return rsx! {};
+    }
+    let first = list[0].title.clone();
+    let n = list.len();
+    // Incident-only staff can't open Alerts & reports; their critical alerts are incidents.
+    let reader = can_read(app);
+    rsx! {
+        div { class: "no-print flex flex-wrap items-center gap-2 px-4 py-2 text-sm font-medium bg-red-700 text-white", role: "alert", "data-testid": "critical-banner",
+            crate::components::ui::Icon { name: "alert" }
+            span { class: "flex-1",
+                if n == 1 { "Critical maintenance alert: {first}" } else { "{n} critical maintenance alerts. First: {first}" }
+            }
+            button { class: "rounded-md bg-white/15 hover:bg-white/25 px-3 py-1", "data-testid": "critical-open",
+                onclick: move |_| {
+                    if app.current_workspace() != Some(Domain::Maintenance) {
+                        crate::views::workspaces::switch_workspace(app, Domain::Maintenance);
+                    }
+                    nav.push(if reader { crate::Route::MaintAlertsReports {} } else { crate::Route::MaintEmergency {} });
+                },
+                if reader { "Open alerts" } else { "Open incidents" }
+            }
+        }
+    }
+}
+
+/// The common head of a printed maintenance sheet: code, revision, title and serial.
+pub fn print_head(code: &str, rev: &str, title: &str, serial: &str) -> String {
+    format!(
+        "<div class=head><div><div class=code>{} \u{b7} Rev. {} \u{b7} SiteMonitor Maintenance</div><h1>{}</h1></div><div class=serial>{}</div></div>",
+        esc(code),
+        esc(rev),
+        title,
+        esc(serial)
+    )
+}
+
+/// The common foot: serial, print date and issuer, page X of Y.
+pub fn print_foot(app: AppState, serial: &str, page: usize, pages: usize) -> String {
+    let who = app.current_user.read().as_ref().map(|u| u.name.clone()).unwrap_or_default();
+    format!(
+        "<div class=foot><span>{} \u{b7} Printed {} by {}</span><span>Pahina {page} ng {pages}</span></div>",
+        esc(serial),
+        chrono::Local::now().format("%b %-d, %Y %H:%M"),
+        esc(&who)
+    )
 }
 
 /// Live zones and sub-zones, as "Zone › Sub-zone" labels in map order.
