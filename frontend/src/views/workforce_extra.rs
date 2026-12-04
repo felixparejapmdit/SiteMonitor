@@ -140,6 +140,43 @@ fn FrequentAbsentees() -> Element {
     }
 }
 
+/// Service 5's `areaPriorityComparator`: CC areas, then Station 1, then Mall, then the rest; by name within each.
+fn area_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_uppercase(), b.to_uppercase());
+    let rank = |n: &str| if n.contains("CC") { 0 } else if n.contains("STATION 1") { 1 } else if n.contains("MALL") { 2 } else { 3 };
+    rank(&a).cmp(&rank(&b)).then_with(|| a.cmp(&b))
+}
+
+/// An area's own colour (data, not chrome), only if it is a plain hex colour; otherwise Service 5's default blue.
+fn area_color(c: &str) -> String {
+    let hex = c.strip_prefix('#').unwrap_or("");
+    if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|ch| ch.is_ascii_hexdigit()) { c.to_string() } else { "#3b82f6".into() }
+}
+
+/// One column's piece of an area: (id, name, colour, the area's total, its people in this column).
+type RosterBlock<T> = (String, String, String, usize, Vec<T>);
+
+/// Columns of at most `per` people, in order; an area that doesn't fit continues at the top of the next column.
+fn roster_columns<T: Clone>(areas: &[(String, String, String, Vec<T>)], per: usize) -> Vec<Vec<RosterBlock<T>>> {
+    let mut cols: Vec<Vec<RosterBlock<T>>> = Vec::new();
+    let mut room = 0;
+    for (id, name, color, people) in areas {
+        for person in people {
+            if room == 0 {
+                cols.push(Vec::new());
+                room = per;
+            }
+            let col = cols.last_mut().expect("a column was just pushed");
+            match col.last_mut() {
+                Some(b) if b.0 == *id => b.4.push(person.clone()),
+                _ => col.push((id.clone(), name.clone(), color.clone(), people.len(), vec![person.clone()])),
+            }
+            room -= 1;
+        }
+    }
+    cols
+}
+
 #[component]
 pub fn DashboardMore() -> Element {
     let app = use_app();
@@ -152,7 +189,8 @@ pub fn DashboardMore() -> Element {
     });
     let people = active(&workers);
     let map = by_a_number(&people);
-    let area_name: HashMap<String, String> = areas.read().clone().unwrap_or_default().iter().map(|a| (s(a, "id"), s(a, "name"))).collect();
+    let area_info: HashMap<String, (String, String)> = areas.read().clone().unwrap_or_default().iter().map(|a| (s(a, "id"), (s(a, "name"), s(a, "color")))).collect();
+    let nav = use_navigator();
     // Service 5's "Tonight's Duty Roster": any night (← Today →), grouped by area.
     let mut night = use_signal(|| 0i64);
     let mut stale_open = use_signal(|| true);
@@ -162,7 +200,8 @@ pub fn DashboardMore() -> Element {
         -1 => format!("Last Night · {}", duty_day.format("%A, %B %-d")),
         _ => duty_day.format("%A, %B %-d").to_string(),
     };
-    let mut tonight: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    // (area id, name, colour, [(person, trade, their record if known)]), in Service 5's area order.
+    let mut tonight: Vec<(String, String, String, Vec<(String, String, Option<Worker>)>)> = Vec::new();
     for a in schedules
         .read()
         .clone()
@@ -172,9 +211,21 @@ pub fn DashboardMore() -> Element {
         .and_then(|d| d["assignments"].as_array().cloned())
         .unwrap_or_default()
     {
-        let trade = map.get(&s(&a, "aNumber")).map(|w| w.trade.clone()).unwrap_or_default();
-        tonight.entry(area_name.get(&s(&a, "areaId")).cloned().unwrap_or_else(|| "Area".into())).or_default().push((name_of(&map, &s(&a, "aNumber")), trade));
+        let worker = map.get(&s(&a, "aNumber")).cloned();
+        let trade = worker.as_ref().map(|w| w.trade.clone()).unwrap_or_default();
+        let id = s(&a, "areaId");
+        let person = (name_of(&map, &s(&a, "aNumber")), trade, worker);
+        match tonight.iter_mut().find(|t| t.0 == id) {
+            Some(t) => t.3.push(person),
+            None => {
+                let (name, color) = area_info.get(&id).cloned().unwrap_or_else(|| ("Unassigned Area".into(), String::new()));
+                tonight.push((id, name, area_color(&color), vec![person]));
+            }
+        }
     }
+    tonight.sort_by(|a, b| area_order(&a.1, &b.1));
+    let columns = roster_columns(&tonight, 10);
+    let can_duty = app.can(Permission::ManageDuty);
     let mut tiers: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut housing: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for w in &people {
@@ -209,68 +260,90 @@ pub fn DashboardMore() -> Element {
     rsx! {
         div { class: "grid gap-4",
             FrequentAbsentees {}
-            section { class: "card p-4 space-y-3", "data-testid": "wf-tonight",
-                p { class: "font-semibold", "Tonight's Duty Roster" }
-                div { class: "flex items-center justify-between gap-2",
-                    p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "data-testid": "wf-tonight-date", "{duty_label}" }
-                    div { class: "flex gap-1",
-                        button { class: "btn-secondary h-8 px-2", "aria-label": "Previous night", "data-testid": "wf-tonight-prev", onclick: move |_| night -= 1, "←" }
-                        button { class: if night() == 0 { "btn-primary h-8 px-3" } else { "btn-secondary h-8 px-3" }, "data-testid": "wf-tonight-today", onclick: move |_| night.set(0), "Today" }
-                        button { class: "btn-secondary h-8 px-2", "aria-label": "Next night", "data-testid": "wf-tonight-next", onclick: move |_| night += 1, "→" }
-                    }
-                }
-                if tonight.is_empty() { p { class: "text-sm text-muted", "No duty roster for this night." } }
-                for (area, list) in tonight.iter() {
-                    div { key: "{area}", class: "space-y-1",
-                        p { class: "flex justify-between text-xs font-semibold uppercase tracking-wide text-muted border-b border-line pb-1",
-                            span { "{area}" } span { class: "tabular", "{list.len()}" }
+            // The roster (about two thirds) beside the stale-task alerts on wide screens; stacked below 1280 px.
+            div { class: "grid gap-4 items-start xl:grid-cols-12", "data-testid": "wf-duty-row",
+                section { class: "card p-4 space-y-3 min-w-0 xl:col-span-8", "data-testid": "wf-tonight",
+                    p { class: "font-semibold", "Tonight's Duty Roster" }
+                    div { class: "flex items-center justify-between gap-2",
+                        p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "data-testid": "wf-tonight-date", "{duty_label}" }
+                        div { class: "flex gap-1",
+                            button { class: "btn-secondary h-8 px-2", "aria-label": "Previous night", "data-testid": "wf-tonight-prev", onclick: move |_| night -= 1, "←" }
+                            button { class: if night() == 0 { "btn-primary h-8 px-3" } else { "btn-secondary h-8 px-3" }, "data-testid": "wf-tonight-today", onclick: move |_| night.set(0), "Today" }
+                            button { class: "btn-secondary h-8 px-2", "aria-label": "Next night", "data-testid": "wf-tonight-next", onclick: move |_| night += 1, "→" }
                         }
-                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2", "data-testid": "wf-tonight-grid",
-                            for (i, (who, trade)) in list.iter().enumerate() {
-                                div { key: "{i}", class: "flex min-w-0 items-center gap-2 text-sm", "data-testid": "wf-tonight-person",
-                                    crate::components::ui::Avatar { name: who.clone(), size: 22 }
-                                    span { class: "flex-1 min-w-0 truncate font-medium", title: "{who}", "{who}" }
-                                    span { class: "max-w-[40%] truncate text-xs text-muted", title: "{trade}", "{trade}" }
+                    }
+                    if tonight.is_empty() { p { class: "text-sm text-muted", "No duty roster for this night." } }
+                    div { class: "roster-cols items-start", "data-testid": "wf-tonight-grid",
+                        for (c, col) in columns.into_iter().enumerate() {
+                            div { key: "{c}", class: "space-y-2 min-w-0",
+                                for (id, area, color, total, list) in col {
+                                    div { key: "{id}", class: "rounded-md border border-line overflow-hidden", "data-testid": "wf-tonight-area",
+                                        div { class: "flex items-center gap-2 px-2.5 h-8 bg-hover text-sm font-semibold",
+                                            span { class: "w-2 h-2 rounded-full shrink-0", style: "background: {color}" }
+                                            span { class: "flex-1 min-w-0 truncate", title: "{area}", "{area}" }
+                                            span { class: "pill bg-tag-gray-bg text-tag-gray-text tabular", "{total}" }
+                                        }
+                                        for (i, (who, trade, worker)) in list.iter().enumerate() {
+                                            div { key: "{i}", class: "flex min-w-0 items-center gap-2 px-2.5 h-8 text-sm",
+                                                style: "background: color-mix(in srgb, {color} 8%, transparent)",
+                                                title: "{who} : {trade}", "data-testid": "wf-tonight-person",
+                                                match worker {
+                                                    Some(w) => rsx! { WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 } },
+                                                    None => rsx! { crate::components::ui::Avatar { name: who.clone(), size: 24 } },
+                                                }
+                                                span { class: "flex-1 min-w-0 truncate font-medium", "{who}" }
+                                                if !trade.is_empty() {
+                                                    span { class: "max-w-[45%] truncate rounded bg-surface border border-line px-1.5 text-xs text-muted", "{trade}" }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
-        // Service 5's "Stale Task Alerts": present people on the same task for 3+ days.
-        section { class: "card p-4 space-y-2", "data-testid": "wf-stale",
-            div { class: "flex flex-wrap items-center gap-2",
-                button { class: "flex items-center gap-2 font-semibold", "aria-expanded": stale_open(), "data-testid": "stale-toggle", onclick: move |_| stale_open.toggle(),
-                    span { class: "text-tag-red-text", "⚠" } "Stale Task Alerts" span { class: "text-muted", {if stale_open() { "⌄" } else { "›" }} }
-                }
-                span { class: "pill bg-tag-red-text text-white text-[11px]", "{stale.len()} Flagged" }
-                span { class: "ml-auto text-xs font-semibold uppercase tracking-wide text-muted", "3+ days on same task" }
-            }
-            if stale_open() {
-                if !stale.is_empty() {
-                    // Service 5: mark everyone flagged at once, or dismiss the whole list.
-                    div { class: "flex flex-wrap gap-1",
-                        for (st, label, tone) in [(WorkerStatus::Present, "All Present", ""), (WorkerStatus::Absent, "All Absent", "text-tag-red-text"), (WorkerStatus::OnPass, "All Passes", "text-tag-amber-text")] {
-                            button { key: "{label}", class: "btn-secondary h-7 px-2 text-xs {tone}", "data-testid": "stale-all-{st:?}",
-                                onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move {
-                                    for w in list {
-                                        if let Err(e) = api::put::<_, Worker>(&format!("/workers/{}/status", w.id), &shared::api::WorkerStatusRequest { status: st, reason: String::new() }).await { return app.error(e.message()); }
-                                    }
-                                    *WORKERS_CHANGED.write() += 1;
-                                } } }, "{label}" }
+                    if can_duty {
+                        button { class: "btn-secondary w-full h-8 text-xs", "data-testid": "wf-tonight-manage",
+                            onclick: move |_| { crate::components::ui::PAGE_TABS.write().insert("operations", "Overnight Duty"); nav.push(crate::Route::Operations {}); },
+                            "Manage Overnight Duty"
                         }
-                        button { class: "btn-secondary h-7 px-2 text-xs text-tag-blue-text", "data-testid": "stale-dismiss-all",
-                            onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move { for w in list { dismiss(w).await; } } } }, "Dismiss Page" }
                     }
                 }
-                if stale.is_empty() { p { class: "text-sm text-muted", "Nobody is stuck on an old task." } }
-                for (w, days) in stale.iter().cloned() {
-                    div { key: "{w.id}", class: "text-sm flex items-center gap-2",
-                        crate::views::workforce_ops::WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 }
-                        span { class: "flex-1 truncate", "{w.name}" span { class: "text-muted", " · {w.task}" } }
-                        span { class: "tabular text-muted", "{days} days" }
-                        button { class: "btn-ghost h-7 px-2 text-xs", "aria-label": "Stop alerts for {w.name}", "data-testid": "stale-dismiss", onclick: move |_| dismiss(w.clone()), "Dismiss" }
+                // Service 5's "Stale Task Alerts": present people on the same task for 3+ days.
+                section { class: "card p-4 space-y-3 min-w-0 xl:col-span-4", "data-testid": "wf-stale",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        button { class: "flex items-center gap-2 font-semibold", "aria-expanded": stale_open(), "data-testid": "stale-toggle", onclick: move |_| stale_open.toggle(),
+                            span { class: "text-tag-red-text", "⚠" } "Stale Task Alerts" span { class: "text-muted", {if stale_open() { "⌄" } else { "›" }} }
+                        }
+                        span { class: "pill bg-tag-red-text text-white text-[11px]", "{stale.len()} Flagged" }
+                    }
+                    p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "3+ days on same task" }
+                    if stale_open() {
+                        if !stale.is_empty() {
+                            // Service 5: mark everyone flagged at once, or dismiss the whole list.
+                            div { class: "flex flex-wrap gap-1",
+                                for (st, label, tone) in [(WorkerStatus::Present, "All Present", ""), (WorkerStatus::Absent, "All Absent", "text-tag-red-text"), (WorkerStatus::OnPass, "All Passes", "text-tag-amber-text")] {
+                                    button { key: "{label}", class: "btn-secondary h-7 px-2 text-xs {tone}", "data-testid": "stale-all-{st:?}",
+                                        onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move {
+                                            for w in list {
+                                                if let Err(e) = api::put::<_, Worker>(&format!("/workers/{}/status", w.id), &shared::api::WorkerStatusRequest { status: st, reason: String::new() }).await { return app.error(e.message()); }
+                                            }
+                                            *WORKERS_CHANGED.write() += 1;
+                                        } } }, "{label}" }
+                                }
+                                button { class: "btn-secondary h-7 px-2 text-xs text-tag-blue-text", "data-testid": "stale-dismiss-all",
+                                    onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move { for w in list { dismiss(w).await; } } } }, "Dismiss Page" }
+                            }
+                        }
+                        if stale.is_empty() { p { class: "text-sm text-muted", "Nobody is stuck on an old task." } }
+                        for (w, days) in stale.iter().cloned() {
+                            div { key: "{w.id}", class: "text-sm flex items-center gap-2 min-w-0",
+                                crate::views::workforce_ops::WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 }
+                                span { class: "flex-1 min-w-0 truncate", title: "{w.name} · {w.task}", "{w.name}" span { class: "text-muted", " · {w.task}" } }
+                                span { class: "shrink-0 tabular text-muted", "{days} days" }
+                                button { class: "btn-ghost shrink-0 h-7 px-2 text-xs", "aria-label": "Stop alerts for {w.name}", "data-testid": "stale-dismiss", onclick: move |_| dismiss(w.clone()), "Dismiss" }
+                            }
+                        }
                     }
                 }
             }
@@ -1106,6 +1179,29 @@ pub fn BackupPicker(on_save: EventHandler<String>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duty_areas_in_service5_order_with_safe_colours() {
+        let mut names = vec!["Woodland | Mason", "GV | Power House", "Mall | Elec", "Station 1 | Utility", "CC | Water", "CC | Elec Rm"];
+        names.sort_by(|a, b| area_order(a, b));
+        assert_eq!(names, ["CC | Elec Rm", "CC | Water", "Station 1 | Utility", "Mall | Elec", "GV | Power House", "Woodland | Mason"]);
+        assert_eq!(area_color("#ef4444"), "#ef4444");
+        assert_eq!(area_color(""), "#3b82f6");
+        assert_eq!(area_color("red; background: url(x)"), "#3b82f6");
+    }
+
+    #[test]
+    fn roster_columns_hold_ten_people_and_continue_an_area() {
+        let area = |id: &str, n: usize| (id.to_string(), id.to_string(), String::new(), (0..n).collect::<Vec<_>>());
+        let cols = roster_columns(&[area("a", 3), area("b", 16), area("c", 2)], 10);
+        let shape: Vec<Vec<(String, usize, usize)>> = cols.iter().map(|c| c.iter().map(|b| (b.0.clone(), b.3, b.4.len())).collect()).collect();
+        assert_eq!(shape, vec![
+            vec![("a".into(), 3, 3), ("b".into(), 16, 7)],
+            vec![("b".into(), 16, 9), ("c".into(), 2, 1)],
+            vec![("c".into(), 2, 1)],
+        ]);
+        assert!(roster_columns::<u8>(&[], 10).is_empty());
+    }
 
     #[test]
     fn frequent_absentees_need_more_than_two_this_week() {

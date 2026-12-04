@@ -118,6 +118,8 @@
   .page-tab.active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: rgb(var(--c-accent-ink)); }
   .tab-link { @apply flex flex-col items-center justify-center gap-0.5 text-[11px] text-muted flex-1 h-full; }
   .tab-link.active { @apply text-accent-ink font-medium; }
+  /* Tonight's Duty Roster: two columns when its card has room for two 16rem columns, else one; never more. */
+  .roster-cols { display: grid; gap: .5rem .75rem; grid-template-columns: repeat(auto-fill, minmax(max(16rem, calc((100% - .75rem) / 2)), 1fr)); }
 
   /* ---------- progress ---------- */
   .progress-track { @apply h-1.5 w-full rounded-full bg-hover overflow-hidden; }

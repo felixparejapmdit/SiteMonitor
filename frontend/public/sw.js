@@ -10,7 +10,7 @@
  * - The live API and WebSocket are never cached; offline writes are queued
  *   by the app in IndexedDB instead.
  */
-const VERSION = "sitemonitor-v2";
+const VERSION = "sitemonitor-v3";
 const SHELL = ["/", "/manifest.json", "/fonts/inter-variable.woff2", "/icons/icon.svg", "/seed/estate-map-v1.svg", "/print/s5print.js", "/print/s5print.css"];
 
 self.addEventListener("install", (event) => {
@@ -57,7 +57,8 @@ self.addEventListener("fetch", (event) => {
           caches.open(VERSION).then((c) => c.put("/", copy));
           return res;
         })
-        .catch(() => caches.match("/"))
+        // respondWith() needs a Response: with no cached shell, a plain network error.
+        .catch(() => caches.match("/").then((hit) => hit || Response.error()))
     );
     return;
   }
@@ -90,7 +91,7 @@ self.addEventListener("fetch", (event) => {
           }
           return res;
         })
-        .catch(() => hit);
+        .catch(() => hit || Response.error());
       return hit || network;
     })
   );

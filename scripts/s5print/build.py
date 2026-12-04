@@ -132,7 +132,7 @@ CORE = ["esc", "parseDateSafe", "formatDateLocal", "todayLocal", "getAge", "getF
         "getWorkerStatusForDate", "checkJobOrderEligibility", "getWorkerClearanceState", "isEligibleForJobOrder", "tradeThemeColors", "getTradeStyle",
         "getCombinedMedicalCondition", "waitForImagesThenCall", "safePrint", "queryWorkerSnapshots", "todayStr", "areaPriorityComparator",
         "DEPARTMENT_META", "getWorkerDeployability", "areaThemeColors", "getAreaStyle", "getResidenceStyle",
-        "STORAGE_KEY", "debounce", "showConfirm", "dbStores", "table.js:ctxEditSvg", "table.js:ctxGroupSvg", "table.js:ctxArchiveSvg", "toDateStr", "guardClick", "showUndoToast", "SIG_STORAGE_KEY", "defaultSignatories"]
+        "STORAGE_KEY", "debounce", "showConfirm", "dbStores", "safeUUID", "table.js:ctxEditSvg", "table.js:ctxGroupSvg", "table.js:ctxArchiveSvg", "toDateStr", "guardClick", "showUndoToast", "SIG_STORAGE_KEY", "defaultSignatories"]
 
 
 CORE_RAW = [("core.js", "// ---- Confirm modal (replaces blocking confirm()) ----", "function showConfirm")]

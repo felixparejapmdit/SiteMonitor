@@ -1,5 +1,7 @@
 import { expect, openAs, resetDatabase, test } from "./helpers";
 
+const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 test.describe.configure({ mode: "serial" });
 test.beforeAll(() => resetDatabase());
 
@@ -108,24 +110,52 @@ test("work areas retain map identity through renames and invalid deployment zone
   expect((await request.put(`/api/estate/areas/${root}`, { data: { is_archived: false } })).ok()).toBeTruthy();
 });
 
-test("tonight's roster uses two columns on desktop and one on phones", async ({ page, request }) => {
+test("tonight's roster: 10 people per column, Service 5's area order, photos, one column on phones", async ({ page, request }) => {
   const date = new Date();
   const today = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  // One rostered person on file with a photo; the rest are known only by A#.
+  // (A# 991xx: earlier tests here already use 99001-99003.)
+  const backup = { version: 11, workers: [{ aNumber: "99101", name: "Roster Photo", trade: "Mason", dailyStatus: "Present" }] };
+  expect((await request.post("/api/workforce/import?file_name=roster.json&mode=Merge", { data: Buffer.from(JSON.stringify(backup)), headers: { "content-type": "application/octet-stream" } })).ok()).toBeTruthy();
+  const pictured = (await (await request.get("/api/workers")).json()).find((w: any) => w.a_number === "99101");
+  expect((await request.put(`/api/workers/${pictured.id}/profile`, { data: { photoUrl: PNG } })).ok()).toBeTruthy();
   expect((await request.put("/api/workforce/records/duty_areas/ui-roster", { data: { name: "UI Roster Gate" } })).ok()).toBeTruthy();
+  expect((await request.put("/api/workforce/records/duty_areas/ui-roster-cc", { data: { name: "CC | UI Water", color: "#ef4444" } })).ok()).toBeTruthy();
+  const gate = Array.from({ length: 11 }, (_, i) => ({ areaId: "ui-roster", aNumber: String(99101 + i) }));
   expect((await request.put(`/api/workforce/records/duty_schedules/${today}`, { data: {
-    dateStr: today, assignments: [{ areaId: "ui-roster", aNumber: "99001" }, { areaId: "ui-roster", aNumber: "99002" }],
+    dateStr: today, assignments: [...gate, { areaId: "ui-roster-cc", aNumber: "99112" }],
   } })).ok()).toBeTruthy();
   await openAs(page, "OfficeAdmin", "/workforce");
   const roster = page.getByTestId("wf-tonight");
   const grid = roster.getByTestId("wf-tonight-grid");
-  await expect(grid.getByTestId("wf-tonight-person")).toHaveCount(2);
+  await expect(grid.getByTestId("wf-tonight-person")).toHaveCount(12);
   const columns = () => grid.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
   expect(await columns()).toBe(2);
+  // CC areas first; 10 people in the left column, the gate continuing on the right under its own header.
+  const [left, right] = [grid.locator(":scope > div").nth(0), grid.locator(":scope > div").nth(1)];
+  await expect(left.getByTestId("wf-tonight-person")).toHaveCount(10);
+  await expect(right.getByTestId("wf-tonight-person")).toHaveCount(2);
+  await expect(left.getByTestId("wf-tonight-area").first()).toHaveText(/CC \| UI Water\s*1/);
+  await expect(right.getByTestId("wf-tonight-area")).toHaveText(/UI Roster Gate\s*11/);
+  expect(await left.getByTestId("wf-tonight-person").first().evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
+  // The person's photo beside the name.
+  await expect(grid.getByTestId("wf-tonight-person").filter({ hasText: "Roster Photo" }).getByTestId("worker-photo")).toBeVisible();
+  // Beside the stale-task alerts on wide screens: about two thirds and one third, tops aligned.
+  const stale = page.getByTestId("wf-stale");
+  const [t, s] = [(await roster.boundingBox())!, (await stale.boundingBox())!];
+  expect(Math.abs(t.y - s.y)).toBeLessThanOrEqual(1);
+  expect(s.x).toBeGreaterThan(t.x + t.width);
+  expect(t.width / (t.width + s.width)).toBeGreaterThan(0.6);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(columns).toBe(1);
+  const [tp, sp] = [(await roster.boundingBox())!, (await stale.boundingBox())!];
+  expect(sp.y).toBeGreaterThanOrEqual(tp.y + tp.height); // stacked on phones
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
   await page.getByTestId("wf-tonight-next").click();
   await expect(roster).toContainText("No duty roster for this night.");
   await page.getByTestId("wf-tonight-today").click();
-  await expect(grid.getByTestId("wf-tonight-person")).toHaveCount(2);
+  await expect(grid.getByTestId("wf-tonight-person")).toHaveCount(12);
+  await page.getByTestId("wf-tonight-manage").click();
+  await expect(page).toHaveURL(/\/operations$/);
+  await expect(page.getByTestId("s5-page-duty")).toBeVisible();
 });

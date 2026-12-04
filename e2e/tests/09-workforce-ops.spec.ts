@@ -98,6 +98,21 @@ test("overnight duty: the original Service 5 screen generates the week from the 
   await expect.poll(async () => ((await records(request, "duty_schedules")) as any[]).some((d) => d.assignments?.length > 0), { timeout: 20_000 }).toBe(true);
 });
 
+test("overnight duty: a new area saves from the Service 5 screen (it needs Service 5's safeUUID)", async ({ page, request }) => {
+  const errors: string[] = [];
+  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+  await openAs(page, "OfficeAdmin", "/operations");
+  await page.getByTestId("tab-Overnight Duty").click();
+  const duty = page.frameLocator("[data-testid=s5-page-duty]");
+  await expect(duty.locator("body[data-ready=\"1\"]")).toBeAttached({ timeout: 20_000 });
+  await duty.locator("#btn-add-duty-area").click();
+  await duty.locator("#duty-area-name").fill("Night Gate Two");
+  await duty.getByRole("button", { name: "Save Area", exact: true }).click();
+  await expect.poll(async () => ((await records(request, "duty_areas")) as any[]).some((a) => a.name === "Night Gate Two" && !!a.id), { timeout: 10_000 }).toBe(true);
+  await expect(duty.locator("#duty-areas-list")).toContainText("Night Gate Two");
+  expect(errors.filter((e) => e.includes("safeUUID"))).toEqual([]);
+});
+
 test("the clinic ledger is office-only and every change is audited", async ({ page, request }) => {
   const jun = await userFor(request, "SiteMonitor", "Jun");
   const vip = await userFor(request, "VipClient");
