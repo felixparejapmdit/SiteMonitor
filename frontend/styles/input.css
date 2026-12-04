@@ -417,6 +417,8 @@ html[data-design="golden-gate"] .glass {
 /* Sidebar: near-white (not the grey --c-sidebar, which insets and table rows
    still use), flush rows, a quiet selection, symbols tinted with the accent. */
 html[data-design="golden-gate"] :is([data-testid="sidebar"], #mobile-drawer aside) { background: rgb(var(--gg-sidebar)); }
+/* Primary icons (top-level rows and category headers) in the accent, as in the reference; chevrons stay quiet. */
+html[data-design="golden-gate"] nav[aria-label="Main"] :is(.nav-link > span > svg, .nav-parent > svg:first-child) { color: rgb(var(--c-accent)); }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link, .nav-parent) { border-radius: 8px; }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link, .nav-parent):hover { background: var(--gg-fill); }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link).active { background: var(--gg-fill-strong); color: rgb(var(--c-ink)); }

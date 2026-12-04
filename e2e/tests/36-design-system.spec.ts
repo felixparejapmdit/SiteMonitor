@@ -324,6 +324,11 @@ test("Auto follows the device, and the desktop window appears only on wide scree
   await page.emulateMedia({ colorScheme: "light" });
   expect(await page.evaluate(() => getComputedStyle(document.querySelector("main")!).color)).toBe("rgb(38, 38, 38)");
   expect(await sidebar()).toBe("rgb(251, 251, 251)"); // near-white, like the Golden Gate reference
+  // Primary icons take the accent; the dropdown chevron stays quiet.
+  const iconColor = (sel: string) => page.evaluate((s) => getComputedStyle(document.querySelector(s)!).color, sel);
+  expect(await iconColor("[data-testid=sidebar] .nav-parent > svg:first-child")).toBe("rgb(0, 122, 255)");
+  expect(await iconColor("[data-testid=sidebar] .nav-link > span > svg")).toBe("rgb(0, 122, 255)");
+  expect(await iconColor("[data-testid=sidebar] .nav-parent > svg:last-child")).not.toBe("rgb(0, 122, 255)");
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".app-shell")!).borderRadius)).toBe("12px");
   mkdirSync(join(OUT, "golden-gate-desktop-window"), { recursive: true });
   await page.screenshot({ path: join(OUT, "golden-gate-desktop-window", "home.png") });
