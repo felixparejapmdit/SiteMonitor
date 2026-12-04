@@ -15,6 +15,7 @@ mod migrations;
 mod routes;
 mod seed;
 mod services;
+mod setup;
 mod state;
 mod ws;
 
@@ -38,28 +39,16 @@ const DEFAULT_DATABASE_URL: &str = "postgres://sitemonitor:sitemonitor_dev@local
 const DEFAULT_PORT: u16 = 8737;
 
 /// Validate production settings before connecting to or changing the database.
-fn production_admin_password<'a>(
-    production: bool,
-    demo: bool,
-    database_url: Option<&str>,
-    password: Option<&'a str>,
-    command: &str,
-) -> anyhow::Result<Option<&'a str>> {
+/// Production never seeds accounts: the first administrator is created on the
+/// first-time setup screen, over HTTPS.
+fn check_production(production: bool, demo: bool, database_url: Option<&str>, command: &str) -> anyhow::Result<()> {
     if !production {
-        return Ok(None);
+        return Ok(());
     }
     anyhow::ensure!(!demo, "SITEMONITOR_DEMO must be off in production");
     anyhow::ensure!(command != "reset-sample", "reset-sample is unavailable in production");
     anyhow::ensure!(database_url.is_some_and(|url| !url.trim().is_empty()), "DATABASE_URL must be set in production");
-    let password = password.ok_or_else(|| anyhow::anyhow!("SITEMONITOR_ADMIN_PASSWORD must be set in production"))?;
-    anyhow::ensure!(
-        password.trim().chars().count() >= 16 && !password.trim().eq_ignore_ascii_case(auth::DEMO_PASSWORD),
-        "SITEMONITOR_ADMIN_PASSWORD must have at least 16 characters and differ from the demo password"
-    );
-    if let Some(problem) = shared::access::password_problem(password, "marco") {
-        anyhow::bail!("SITEMONITOR_ADMIN_PASSWORD: {problem}");
-    }
-    Ok(Some(password))
+    Ok(())
 }
 
 #[tokio::main]
@@ -73,16 +62,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let command = std::env::args().nth(1).unwrap_or_default();
-    let production = std::env::var("SITEMONITOR_PRODUCTION").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let configured_database_url = std::env::var("DATABASE_URL").ok();
-    let configured_admin_password = std::env::var("SITEMONITOR_ADMIN_PASSWORD").ok();
-    let admin_password = production_admin_password(
-        production,
-        auth::demo_mode(),
-        configured_database_url.as_deref(),
-        configured_admin_password.as_deref(),
-        &command,
-    )?;
+    check_production(auth::production(), auth::demo_mode(), configured_database_url.as_deref(), &command)?;
+    if std::env::var_os("SITEMONITOR_ADMIN_PASSWORD").is_some() {
+        tracing::warn!(
+            "SITEMONITOR_ADMIN_PASSWORD is no longer used and was ignored: the first administrator is created on the first-time setup screen. Remove it from the environment."
+        );
+    }
     let database_url = configured_database_url.unwrap_or_else(|| DEFAULT_DATABASE_URL.into());
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let static_dir = PathBuf::from(std::env::var("STATIC_DIR").unwrap_or_else(|_| "target/dx/frontend/release/web/public".into()));
@@ -94,14 +80,14 @@ async fn main() -> anyhow::Result<()> {
     let db = Database::connect(opts).await?;
 
     match command.as_str() {
-        // An empty estate with just the sign-in accounts (the default state).
+        // A fresh install: an empty estate and no accounts (first-time setup opens next).
         "reset" => {
             Migrator::fresh(&db).await?;
-            seed::seed_empty(&db, admin_password).await?;
-            tracing::info!("database reset: sign-in accounts and an empty estate");
+            seed::seed_empty(&db).await?;
+            tracing::info!("database reset: an empty estate and no accounts; first-time setup opens at the next start");
             return Ok(());
         }
-        // The same accounts plus the sample estate (demos and the test suite).
+        // The demo accounts plus the sample estate (demos and the test suite).
         "reset-sample" => {
             Migrator::fresh(&db).await?;
             seed::seed(&db).await?;
@@ -152,8 +138,8 @@ async fn main() -> anyhow::Result<()> {
     if sealed > 0 {
         tracing::info!(records = sealed, "encrypted personnel data stored before encryption was on");
     }
-    if seed::seed_if_empty(&db, admin_password).await? {
-        tracing::info!("seeded a fresh estate");
+    if seed::seed_if_empty(&db).await? {
+        tracing::info!("created an empty estate for a fresh installation (no accounts)");
     }
     // Construction / Maintenance: classify by rule, queue the rest for an admin.
     services::domains::reconcile(&db).await?;
@@ -161,7 +147,16 @@ async fn main() -> anyhow::Result<()> {
     convert::CLINIC_ON.store(services::load_settings(&db).await?.clinic_enabled, std::sync::atomic::Ordering::Relaxed);
     auth::ensure_passwords(&db).await?;
 
-    let state = AppState { db, hub: ws::Hub::default(), upload_dir: upload_dir.clone(), throttle: Default::default() };
+    let state = AppState {
+        db,
+        hub: ws::Hub::default(),
+        upload_dir: upload_dir.clone(),
+        throttle: Default::default(),
+        setup: setup::SetupGate::new(&upload_dir),
+    };
+    if !setup::is_done(&state.db).await? {
+        state.setup.ensure()?;
+    }
     let _scheduler = services::scheduler::start(state.clone()).await?;
     tokio::spawn(routes::estate::backfill_tiles(state.clone()));
 
@@ -175,10 +170,10 @@ async fn main() -> anyhow::Result<()> {
             "/uploads",
             Router::new()
                 .fallback_service(ServeDir::new(&upload_dir))
-                .layer(SetResponseHeaderLayer::overriding(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, max-age=31536000, immutable"),
-                ))
+                // Never reused without asking the server, so after sign-out the
+                // browser's HTTP cache can't show them (the service worker keeps
+                // its own offline copies, cleared at sign-out).
+                .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")))
                 // Site photos and maps are private to signed-in people.
                 .layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard)),
         )
@@ -205,28 +200,24 @@ mod tests {
     use super::*;
 
     const DATABASE: &str = "postgres://app:password@database/sitemonitor";
-    const PASSWORD: &str = "initial-admin-password-9236";
 
     #[test]
-    fn production_requires_explicit_database_and_admin_credentials() {
-        assert!(production_admin_password(true, false, None, Some(PASSWORD), "serve").is_err());
-        assert!(production_admin_password(true, false, Some("  "), Some(PASSWORD), "serve").is_err());
-        assert!(production_admin_password(true, false, Some(DATABASE), None, "serve").is_err());
-        for password in ["", "short-password", auth::DEMO_PASSWORD, "aaaaaaaaaaaaaaaa", &"a".repeat(129)] {
-            assert!(production_admin_password(true, false, Some(DATABASE), Some(password), "serve").is_err());
-        }
-        assert_eq!(production_admin_password(true, false, Some(DATABASE), Some(PASSWORD), "serve").unwrap(), Some(PASSWORD));
+    fn production_requires_an_explicit_database_and_no_admin_password() {
+        assert!(check_production(true, false, None, "serve").is_err());
+        assert!(check_production(true, false, Some("  "), "serve").is_err());
+        // No bootstrap password any more: the first administrator comes from first-time setup.
+        assert!(check_production(true, false, Some(DATABASE), "serve").is_ok());
     }
 
     #[test]
     fn production_refuses_demo_mode_and_sample_reset() {
-        assert!(production_admin_password(true, true, Some(DATABASE), Some(PASSWORD), "serve").is_err());
-        assert!(production_admin_password(true, false, Some(DATABASE), Some(PASSWORD), "reset-sample").is_err());
+        assert!(check_production(true, true, Some(DATABASE), "serve").is_err());
+        assert!(check_production(true, false, Some(DATABASE), "reset-sample").is_err());
     }
 
     #[test]
-    fn local_development_retains_demo_bootstrap() {
-        assert_eq!(production_admin_password(false, true, None, None, "reset-sample").unwrap(), None);
-        assert_eq!(production_admin_password(false, false, Some(DATABASE), Some(PASSWORD), "serve").unwrap(), None);
+    fn local_development_keeps_the_explicit_demo_fixture() {
+        assert!(check_production(false, true, None, "reset-sample").is_ok());
+        assert!(check_production(false, false, Some(DATABASE), "serve").is_ok());
     }
 }

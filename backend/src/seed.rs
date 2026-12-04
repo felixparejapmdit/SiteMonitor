@@ -54,12 +54,14 @@ fn poly(points: &[(f32, f32)]) -> Vec<Point2D> {
     points.iter().map(|(x, y)| Point2D { x: *x, y: *y }).collect()
 }
 
-/// Seeds only when the database is empty. Returns `true` if data was added.
-pub async fn seed_if_empty(db: &DatabaseConnection, admin_password: Option<&str>) -> anyhow::Result<bool> {
-    if user::Entity::find().count(db).await? > 0 {
+/// A brand-new database gets an empty estate on a blank map. It never gets
+/// accounts: the first administrator is created on the first-time setup screen.
+/// Returns `true` if the estate was created.
+pub async fn seed_if_empty(db: &DatabaseConnection) -> anyhow::Result<bool> {
+    if user::Entity::find().count(db).await? > 0 || base_map_version::Entity::find().count(db).await? > 0 {
         return Ok(false);
     }
-    seed_empty(db, admin_password).await?;
+    seed_empty(db).await?;
     Ok(true)
 }
 
@@ -370,27 +372,29 @@ impl Ctx<'_> {
     }
 }
 
-/// A fresh install: the sign-in accounts and an empty estate on a blank map
-/// (sample data is one click away in Settings → Estate data). A production
-/// password enables only the office admin; other base accounts start disabled.
-pub async fn seed_empty(db: &DatabaseConnection, admin_password: Option<&str>) -> anyhow::Result<()> {
+/// A fresh install (`backend reset` and a brand-new database): an empty estate
+/// on a blank map and no accounts, so the first-time setup screen opens.
+pub async fn seed_empty(db: &DatabaseConnection) -> anyhow::Result<()> {
     let txn = db.begin().await?;
-    accounts(&txn, admin_password).await?;
     blank_map(&txn).await?;
     txn.commit().await?;
     Ok(())
 }
 
-/// The sign-in accounts plus the sample estate (`backend reset-sample`; the test suite uses it).
+/// The demo and test fixture (`backend reset-sample` only, refused in
+/// production): the four demo accounts plus the sample estate. Setup counts as
+/// done, so the test suite signs straight in.
 pub async fn seed(db: &DatabaseConnection) -> anyhow::Result<()> {
     let txn = db.begin().await?;
-    let [_vip, admin, monitor, monitor2] = accounts(&txn, None).await?;
+    let [_vip, admin, monitor, monitor2] = accounts(&txn).await?;
+    txn.execute_unprepared("INSERT INTO installation_setup (id) VALUES (1) ON CONFLICT (id) DO NOTHING").await?;
     sample_estate(db, txn, Team { admin, monitor, monitor2 }).await
 }
 
-/// The base sign-in accounts: owner, office admin and two site monitors.
-async fn accounts(txn: &DatabaseTransaction, admin_password: Option<&str>) -> anyhow::Result<[user::Model; 4]> {
-    let initial_hash = crate::auth::hash_password(admin_password.unwrap_or(crate::auth::DEMO_PASSWORD))?;
+/// The demo accounts: owner, office admin and two site monitors, sharing the
+/// demo password. Only the demo fixture uses them.
+async fn accounts(txn: &DatabaseTransaction) -> anyhow::Result<[user::Model; 4]> {
+    let initial_hash = crate::auth::hash_password(crate::auth::DEMO_PASSWORD)?;
     let mut people = Vec::new();
     for (name, role, phone, username) in [
         ("Victoria Ashford", UserRole::VipClient, "+63 917 555 0001", "victoria"),
@@ -398,7 +402,6 @@ async fn accounts(txn: &DatabaseTransaction, admin_password: Option<&str>) -> an
         ("Jun Dela Cruz", UserRole::SiteMonitor, "+63 917 555 0202", "jun"),
         ("Ana Santos", UserRole::SiteMonitor, "+63 917 555 0203", "ana"),
     ] {
-        let enabled = admin_password.is_none() || role == UserRole::OfficeAdmin;
         let person = user::ActiveModel {
             id: Set(Uuid::new_v4()),
             name: Set(name.into()),
@@ -406,12 +409,13 @@ async fn accounts(txn: &DatabaseTransaction, admin_password: Option<&str>) -> an
             phone: Set(phone.into()),
             username: Set(username.into()),
             assigned_area_ids: Set(to_json(&Vec::<Uuid>::new())),
-            is_active: Set(enabled),
-            password_hash: Set(enabled.then(|| initial_hash.clone())),
-            must_change_password: Set(admin_password.is_some() && enabled),
+            is_active: Set(true),
+            password_hash: Set(Some(initial_hash.clone())),
+            must_change_password: Set(false),
             permission_overrides: Set(serde_json::json!({})),
             last_sign_in_at: Set(None),
             last_workspace: Set(None),
+            appearance: Set(serde_json::json!({})),
         };
         people.push(person.insert(txn).await?);
     }
@@ -817,7 +821,7 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
 async fn complete_seed_phase(db: &DatabaseConnection, gazebo: Uuid, phase: Uuid, monitor: Uuid) -> anyhow::Result<()> {
     use crate::state::AppState;
     use crate::ws::Hub;
-    let state = AppState { db: db.clone(), hub: Hub::default(), upload_dir: std::env::temp_dir(), throttle: Default::default() };
+    let state = AppState { db: db.clone(), hub: Hub::default(), upload_dir: std::env::temp_dir(), throttle: Default::default(), setup: crate::setup::SetupGate::new(&std::env::temp_dir()) };
     let txn = db.begin().await?;
     site_photo::ActiveModel {
         id: Set(Uuid::new_v4()),

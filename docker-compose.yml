@@ -35,7 +35,6 @@ services:
       DATABASE_URL: postgres://sitemonitor:${POSTGRES_PASSWORD:?Generate the deployment .env first}@db:5432/sitemonitor
       SITEMONITOR_PRODUCTION: "1"
       SITEMONITOR_DEMO: "0"
-      SITEMONITOR_ADMIN_PASSWORD: ${SITEMONITOR_ADMIN_PASSWORD:?Generate an initial administrator password}
       SITEMONITOR_DATA_KEY: ${SITEMONITOR_DATA_KEY:?Generate a permanent 64-character hexadecimal personnel key}
       SITEMONITOR_SECURE_COOKIES: ${SITEMONITOR_SECURE_COOKIES:-0}
       PORT: "8737"

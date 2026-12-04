@@ -113,7 +113,7 @@ fn PersonRow(user: User, zones: String, is_me: bool, on_edit: EventHandler<User>
 fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
     let app = use_app();
     let (id, start) = match &editing {
-        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None }),
+        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default() }),
         Editing::Existing(u) => (Some(u.id), u.clone()),
     };
     let is_me = id.is_some() && id == app.user_id();
@@ -203,7 +203,7 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                                     rsx! {
                                         label { key: "{aid}", class: "flex items-center gap-3 pr-3 h-10 text-sm cursor-pointer hover:bg-hover",
                                             style: "padding-left:{0.75 + a.depth as f32}rem",
-                                            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", checked: zones().contains(&aid),
+                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", checked: zones().contains(&aid),
                                                 onchange: move |e| {
                                                     let mut z = zones();
                                                     if e.checked() { if !z.contains(&aid) { z.push(aid) } } else { z.retain(|x| *x != aid) }
@@ -272,7 +272,7 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                 }
                 if id.is_some() {
                     label { class: if is_me { "flex items-start gap-3 text-sm opacity-60" } else { "flex items-start gap-3 text-sm cursor-pointer" },
-                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-[#064e3b]", "data-testid": "person-active", disabled: is_me, checked: active(), onchange: move |e| active.set(e.checked()) }
+                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-accent", "data-testid": "person-active", disabled: is_me, checked: active(), onchange: move |e| active.set(e.checked()) }
                         span {
                             span { class: "font-medium", "Active" }
                             span { class: "block text-muted",

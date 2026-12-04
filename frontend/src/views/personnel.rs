@@ -199,7 +199,7 @@ pub fn PersonnelView() -> Element {
                     FilterSelect { id: "f-cat", label: "Archive reason", all: "All archived", options: ARCHIVE_CATEGORIES.iter().map(|c| c.to_string()).collect::<Vec<_>>(), value: f_cat(), on_change: move |v| f_cat.set(v) }
                 }
                 label { class: "flex items-center gap-2 text-sm px-1",
-                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "hide-assigned", checked: hide_assigned(), onchange: move |e| hide_assigned.set(e.checked()) }
+                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "hide-assigned", checked: hide_assigned(), onchange: move |e| hide_assigned.set(e.checked()) }
                     "Hide assigned"
                 }
                 div { class: "relative ml-auto",
@@ -208,7 +208,7 @@ pub fn PersonnelView() -> Element {
                         div { class: "absolute right-0 top-11 z-30 w-56 card shadow-pop p-2 scale-in", "data-testid": "columns-menu",
                             for (k, label) in column_choices {
                                 label { key: "{k}", class: "flex items-center gap-2 text-sm px-2 py-1.5 rounded hover:bg-hover",
-                                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "col-{k}", checked: cols_now.iter().any(|c| c == k),
+                                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "col-{k}", checked: cols_now.iter().any(|c| c == k),
                                         onchange: move |e| {
                                             let mut c = cols.write();
                                             c.retain(|x| x != k);
@@ -237,7 +237,7 @@ pub fn PersonnelView() -> Element {
             } else {
                 if can_edit {
                     label { class: "flex items-center gap-2 text-sm text-muted px-1 no-print",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "select-all", checked: all_picked,
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "select-all", checked: all_picked,
                             onchange: move |e| {
                                 let mut p = picked.write();
                                 for id in &shown_ids { if e.checked() { p.insert(*id); } else { p.remove(id); } }
@@ -264,7 +264,7 @@ pub fn PersonnelView() -> Element {
                                 }
                             },
                             if can_edit {
-                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b] shrink-0", "aria-label": "Select {w.name}", "data-testid": "select-worker",
+                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent shrink-0", "aria-label": "Select {w.name}", "data-testid": "select-worker",
                                     checked: picked().contains(&w.id),
                                     onchange: { let id = w.id; move |e: FormEvent| { if e.checked() { picked.write().insert(id); } else { picked.write().remove(&id); } } }
                                 }
@@ -851,17 +851,17 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
                 }
                 div { class: "flex flex-wrap gap-6",
                     label { class: "flex items-center gap-2 text-sm",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "worker-jorder", checked: ex("jOrder") != "NO",
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "worker-jorder", checked: ex("jOrder") != "NO",
                             onchange: move |e| extra.write()["jOrder"] = serde_json::json!(if e.checked() { "YES" } else { "NO" }) }
                         "Issue job order?"
                     }
                     label { class: "flex items-center gap-2 text-sm",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "worker-stale-alerts", checked: !(x["disableStaleAlerts"].as_bool() == Some(true)),
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "worker-stale-alerts", checked: !(x["disableStaleAlerts"].as_bool() == Some(true)),
                             onchange: move |e| extra.write()["disableStaleAlerts"] = serde_json::json!(!e.checked()) }
                         "Enable stale task alerts?"
                     }
                     label { class: "flex items-center gap-2 text-sm",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "worker-archived", checked: f.archived, onchange: move |e| form.write().archived = e.checked() }
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "worker-archived", checked: f.archived, onchange: move |e| form.write().archived = e.checked() }
                         "Archived (no longer working here; kept for the records)"
                     }
                 }
@@ -970,7 +970,7 @@ pub fn WorkforceData(#[props(default = "all")] part: &'static str) -> Element {
                         input { id: "workforce-pass", r#type: "password", class: "field", "data-testid": "workforce-passphrase", autocomplete: "off", value: "{passphrase}", oninput: move |e| passphrase.set(e.value()) }
                     }
                     if show_restore { label { class: "flex items-start gap-2 text-sm self-end pb-2",
-                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-[#064e3b]", "data-testid": "workforce-replace", checked: replace(), onchange: move |e| replace.set(e.checked()) }
+                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-accent", "data-testid": "workforce-replace", checked: replace(), onchange: move |e| replace.set(e.checked()) }
                         span { "Replace instead of merge" span { class: "block text-xs text-muted", "Parts that are empty in the file never wipe your data." } }
                     } }
                 }

@@ -41,6 +41,12 @@ pub fn demo_mode() -> bool {
     std::env::var("SITEMONITOR_DEMO").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
 }
 
+/// `SITEMONITOR_PRODUCTION=1`: a real installation (refuses demo mode and
+/// sample resets; first-time setup only over HTTPS).
+pub fn production() -> bool {
+    std::env::var("SITEMONITOR_PRODUCTION").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
 fn secure_cookies() -> bool {
     std::env::var("SITEMONITOR_SECURE_COOKIES").map(|v| v == "1").unwrap_or(false)
 }
@@ -170,6 +176,14 @@ pub async fn end_sessions(db: &impl ConnectionTrait, user_id: Uuid, keep_token: 
     Ok(())
 }
 
+/// Serializes account and access changes, and first-time setup, for the rest
+/// of the transaction, so concurrent requests can't both pass a "keep one
+/// administrator" check or both create the first administrator.
+pub async fn lock_accounts(txn: &impl ConnectionTrait) -> AppResult<()> {
+    txn.execute_unprepared("SELECT pg_advisory_xact_lock(7342001)").await?;
+    Ok(())
+}
+
 /// Records an access or account change for the audit list.
 pub async fn audit(db: &impl ConnectionTrait, actor: Uuid, target: Uuid, summary: &str) -> AppResult<()> {
     db.execute(Statement::from_sql_and_values(
@@ -234,10 +248,16 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
 
 // ------------------------------------------------------------------ handlers
 
-/// `GET /api/auth/options` — public: the demo accounts (demo mode only).
+/// `GET /api/auth/options` — public: whether first-time setup is waiting, and
+/// the demo accounts (demo mode only).
 pub async fn options(State(state): State<AppState>) -> AppResult<Json<AuthOptions>> {
+    let setup_needed = !crate::setup::is_done(&state.db).await?;
+    if setup_needed {
+        // A code expires after an hour; the setup screen asking again writes a new one.
+        state.setup.ensure()?;
+    }
     if !demo_mode() {
-        return Ok(Json(AuthOptions::default()));
+        return Ok(Json(AuthOptions { setup_needed, ..Default::default() }));
     }
     let mut demo_accounts: Vec<DemoAccount> = Users::find()
         .all(&state.db)
@@ -247,7 +267,7 @@ pub async fn options(State(state): State<AppState>) -> AppResult<Json<AuthOption
         .map(|u| DemoAccount { name: u.name, role: convert::dec(&u.role), username: u.username })
         .collect();
     demo_accounts.sort_by_key(|a| (UserRole::ALL.iter().position(|r| *r == a.role), a.name.clone()));
-    Ok(Json(AuthOptions { demo_accounts, demo_password: Some(DEMO_PASSWORD.into()) }))
+    Ok(Json(AuthOptions { demo_accounts, demo_password: Some(DEMO_PASSWORD.into()), setup_needed }))
 }
 
 /// `POST /api/auth/login`
@@ -283,11 +303,16 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req):
         return Err(AppError::forbidden("This account has been deactivated. Please contact the Office Admin."));
     }
     state.throttle.clear(&username);
+    open_session(&state.db, row, &headers).await
+}
+
+/// Signs an account in: a new session, its cookie, and the sign-in time.
+pub async fn open_session(db: &impl ConnectionTrait, row: user::Model, headers: &HeaderMap) -> AppResult<Response> {
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let token = start_session(&state.db, row.id, ua).await?;
+    let token = start_session(db, row.id, ua).await?;
     let mut a = row.into_active_model();
     a.last_sign_in_at = Set(Some(Utc::now()));
-    let user = convert::user(a.update(&state.db).await?);
+    let user = convert::user(a.update(db).await?);
     let mut res = Json(SessionResponse { user, token: token.clone() }).into_response();
     res.headers_mut().insert(header::SET_COOKIE, cookie(&token, SESSION_DAYS * 86_400));
     Ok(res)
@@ -317,6 +342,20 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
     Ok(Json(user_for_token(&state.db, &token).await?.map(convert::user)))
 }
 
+/// `PUT /api/auth/appearance` — my own look (Settings → Appearance). Anyone
+/// signed in may change their own; it never touches anyone else's account.
+pub async fn save_appearance(State(state): State<AppState>, me: CurrentUser, Json(a): Json<Appearance>) -> AppResult<axum::http::StatusCode> {
+    state
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE users SET appearance = $1 WHERE id = $2",
+            [serde_json::to_value(a).unwrap_or_default().into(), me.0.id.into()],
+        ))
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 /// `POST /api/auth/password` — change my own password; signs out my other devices.
 pub async fn change_password(
     State(state): State<AppState>,
@@ -334,7 +373,7 @@ pub async fn change_password(
     if req.new_password == req.current_password {
         return Err(AppError::bad("Choose a password you haven't just used."));
     }
-    let hash = hash_blocking(req.new_password.trim().to_string()).await?;
+    let hash = hash_blocking(req.new_password.clone()).await?;
     let mut a = row.into_active_model();
     a.password_hash = Set(Some(hash));
     a.must_change_password = Set(false);
@@ -347,30 +386,21 @@ pub async fn change_password(
 
 // ------------------------------------------------------------------ bootstrap
 
-/// Gives accounts that have never had a password the demo password (demo mode
-/// only), so an existing database stays usable after sign-in arrives.
+/// Reports active accounts that have no password (they can't sign in). Nothing
+/// is changed: no account ever receives a shared default password.
 pub async fn ensure_passwords(db: &impl ConnectionTrait) -> AppResult<()> {
     let missing = db
-        .query_one(Statement::from_string(DatabaseBackend::Postgres, "SELECT count(*) AS n FROM users WHERE password_hash IS NULL"))
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM users WHERE password_hash IS NULL AND is_active",
+        ))
         .await?
         .map(|r| r.try_get::<i64>("", "n"))
         .transpose()?
         .unwrap_or(0);
-    if missing == 0 {
-        return Ok(());
-    }
-    if demo_mode() {
-        let hash = hash_blocking(DEMO_PASSWORD.into()).await?;
-        db.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE users SET password_hash = $1 WHERE password_hash IS NULL",
-            [hash.into()],
-        ))
-        .await?;
-        tracing::info!("gave {missing} account(s) the demo password");
-    } else {
+    if missing > 0 {
         tracing::warn!(
-            "{missing} account(s) have no password and can't sign in. Set one with: backend set-password <username> <password>"
+            "{missing} active account(s) have no password and can't sign in. Reset it on the People page, or run: backend set-password <username> <password>"
         );
     }
     Ok(())

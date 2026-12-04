@@ -3,14 +3,15 @@
 
 import argparse
 import json
+import subprocess
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 
-def request(base, path, payload=None, token=None):
-    headers = {"Content-Type": "application/json"}
+def request(base, path, payload=None, token=None, headers=None):
+    headers = {"Content-Type": "application/json", **(headers or {})}
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(
@@ -32,6 +33,7 @@ def main():
     parser.add_argument("--web-dir", type=Path)
     parser.add_argument("--after-restart", action="store_true")
     parser.add_argument("--expect-database-down", action="store_true")
+    parser.add_argument("--setup-code-command", help="prints the one-time setup code (e.g. docker compose exec ... cat)")
     args = parser.parse_args()
 
     if args.expect_database_down:
@@ -69,26 +71,30 @@ def main():
         for line in args.env_file.read_text().splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     )
-    bootstrap = env["SITEMONITOR_ADMIN_PASSWORD"]
-    replacement = "ci-changed-" + bootstrap
-    password = replacement if args.after_restart else bootstrap
-    status, _, body = request(args.url, "/api/auth/login", {"username": "marco", "password": password})
-    assert status == 200, "The isolated administrator must be able to sign in"
-    session = json.loads(body)
+    # This isolated stack's administrator; the password only needs to be stable across the restart check.
+    admin = {"name": "CI Administrator", "username": "ci.admin", "password": "ci-admin-" + env["SITEMONITOR_DATA_KEY"][:24]}
+    for name in ("marco", "victoria", "jun", "ana"):
+        assert request(args.url, "/api/auth/login", {"username": name, "password": "SiteMonitor-demo"})[0] == 401, \
+            "Production must never contain demo accounts"
+    https = {"X-Forwarded-Proto": "https"}
     if args.after_restart:
-        assert not session["user"]["must_change_password"], "Password change must persist after recreation"
-        status, _, _ = request(args.url, "/api/auth/login", {"username": "marco", "password": bootstrap})
-        assert status == 401, "Bootstrap credentials must never overwrite an existing account"
+        assert options.get("setup_needed") is False, "First-time setup must not reopen after recreation"
+        status, _, _ = request(args.url, "/api/setup", {**admin, "code": "ANY"}, headers=https)
+        assert status == 403, "Setup must stay closed once done"
     else:
-        assert session["user"]["must_change_password"], "Initial administrator must choose a new password"
-        status, _, _ = request(
-            args.url,
-            "/api/auth/password",
-            {"current_password": bootstrap, "new_password": replacement},
-            token=session["token"],
-        )
-        assert status == 200, "Initial administrator must be able to change the bootstrap password"
-    print("Rust server, database, WebAssembly, and production account checks passed")
+        assert options.get("setup_needed") is True, "A fresh production database must wait for first-time setup"
+        if not args.setup_code_command:
+            parser.error("--setup-code-command is required for the first-time setup check")
+        code = subprocess.run(args.setup_code_command, shell=True, check=True, capture_output=True, text=True).stdout.strip()
+        status, _, _ = request(args.url, "/api/setup", {**admin, "code": code})
+        assert status == 403, "Production setup must be refused over plain HTTP"
+        status, _, body = request(args.url, "/api/setup", {**admin, "code": code}, headers=https)
+        assert status == 200, "The installer must be able to create the first administrator over HTTPS"
+        user = json.loads(body)["user"]
+        assert user["role"] == "OfficeAdmin" and not user["must_change_password"], "Setup creates a ready Office Admin"
+    status, _, body = request(args.url, "/api/auth/login", {"username": admin["username"], "password": admin["password"]})
+    assert status == 200, "The administrator created at setup must be able to sign in"
+    print("Rust server, database, WebAssembly, first-time setup and production account checks passed")
 
 
 if __name__ == "__main__":

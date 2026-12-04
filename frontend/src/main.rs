@@ -136,9 +136,15 @@ async fn bootstrap(app: AppState) {
         if c.peek().is_some() {
             c.set(None);
         }
+        spawn(forget_private_files());
     });
-    if let Ok(Some(me)) = api::get::<Option<User>>("/auth/me").await {
-        start_session(app, me).await;
+    match api::get::<Option<User>>("/auth/me").await {
+        Ok(Some(me)) => start_session(app, me).await,
+        // Nobody is signed in: offline copies left by an earlier session go.
+        Ok(None) => {
+            spawn(forget_private_files());
+        }
+        Err(_) => {}
     }
     ready.set(true);
     // Give the stylesheet a frame to apply before revealing the app.
@@ -150,6 +156,7 @@ async fn bootstrap(app: AppState) {
 /// estate *before* setting the user: setting it swaps the sign-in screen for
 /// the app, which would cancel this task if it were still running.
 pub async fn start_session(app: AppState, user: User) {
+    services::appearance::apply(user.appearance);
     let mut current = app.current_user;
     let mut details = app.details;
     let mut parent = app.active_parent_area;
@@ -164,7 +171,26 @@ pub async fn start_session(app: AppState, user: User) {
 /// Ends the session on the server and reloads to a clean sign-in page.
 pub async fn sign_out() {
     let _ = api::post::<_, serde_json::Value>("/auth/logout", &()).await;
+    forget_private_files().await;
     let _ = util::window().location().set_href("/");
+}
+
+/// Removes the site photos and maps the service worker kept for offline use,
+/// so they don't outlive the session on a shared device.
+async fn forget_private_files() {
+    let mut done = document::eval(
+        "try {
+           if (self.caches) {
+             for (const name of await caches.keys()) {
+               const cache = await caches.open(name);
+               for (const req of await cache.keys()) {
+                 if (new URL(req.url).pathname.startsWith('/uploads/')) await cache.delete(req);
+               }
+             }
+           }
+         } finally { dioxus.send(true); }",
+    );
+    let _ = done.recv::<bool>().await;
 }
 
 #[derive(Clone, PartialEq)]
@@ -312,16 +338,16 @@ impl Hue {
     /// The icon colour (phone tab bar).
     fn ink(self) -> &'static str {
         match self {
-            Hue::Emerald => "text-emerald-600",
-            Hue::Sky => "text-sky-600",
-            Hue::Amber => "text-amber-600",
-            Hue::Rose => "text-rose-600",
-            Hue::Violet => "text-violet-600",
-            Hue::Teal => "text-teal-600",
-            Hue::Stone => "text-stone-500",
-            Hue::Blue => "text-blue-600",
-            Hue::Indigo => "text-indigo-600",
-            Hue::Slate => "text-slate-500",
+            Hue::Emerald => "nav-hue text-emerald-600",
+            Hue::Sky => "nav-hue text-sky-600",
+            Hue::Amber => "nav-hue text-amber-600",
+            Hue::Rose => "nav-hue text-rose-600",
+            Hue::Violet => "nav-hue text-violet-600",
+            Hue::Teal => "nav-hue text-teal-600",
+            Hue::Stone => "nav-hue text-stone-500",
+            Hue::Blue => "nav-hue text-blue-600",
+            Hue::Indigo => "nav-hue text-indigo-600",
+            Hue::Slate => "nav-hue text-slate-500",
         }
     }
 }
@@ -456,9 +482,9 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
     if app.can(Permission::ManageAccess) {
         v.push(item(Route::Access {}, "Access", "shield", ADMIN, Hue::Indigo));
     }
-    if app.can(Permission::ManageSettings) {
-        v.push(item(Route::Settings {}, "Settings", "settings", ADMIN, Hue::Slate));
-    }
+    // Everyone reaches Settings for their own Appearance; the estate tabs still need the permission.
+    let group = if app.can(Permission::ManageSettings) { ADMIN } else { "Account" };
+    v.push(item(Route::Settings {}, "Settings", "settings", group, Hue::Slate));
     v
 }
 
@@ -525,7 +551,7 @@ fn Shell() -> Element {
     }
 
     rsx! {
-        div { class: "min-h-screen flex flex-col", style: "--sidebar-w: {side_w}",
+        div { class: "app-shell min-h-screen flex flex-col", style: "--sidebar-w: {side_w}",
             if let Some(d) = app.current_workspace() {
                 // The page and its workspace, e.g. "Work orders · Maintenance · SiteMonitor".
                 if let Some(page) = nav.iter().find(|i| i.route == route).map(|i| i.label) {
@@ -1169,10 +1195,9 @@ fn MaintAlertsReports() -> Element {
 
 #[component]
 fn Settings() -> Element {
-    let app = use_app();
-    if !app.can(Permission::ManageSettings) {
-        return rsx! { components::ui::EmptyState { icon: "settings", title: "You don't have access to Settings", body: "Ask the Office Admin to give you \u{201c}Change estate settings\u{201d}." } };
-    }
+    // Everyone may open Settings: without "Change estate settings" only the
+    // personal Appearance tab is offered (views::settings_tabs), and the
+    // server still refuses estate changes.
     rsx! { SettingsView {} }
 }
 

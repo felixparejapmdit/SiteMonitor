@@ -23,13 +23,14 @@ Everything is Rust: an **Axum + SeaORM + PostgreSQL** backend and a **Dioxus 0.7
 9. [Configuration](#configuration)
 10. [Before real use](#before-real-use)
 11. [Access and modules](#access-and-modules)
-12. [Printing](#printing)
-13. [Data privacy and backups](#data-privacy-and-backups)
-14. [Tests](#tests)
-15. [Automations](#automations)
-16. [Troubleshooting](#troubleshooting)
-17. [Project layout](#project-layout)
-18. [NAS deployment](#nas-deployment)
+12. [Appearance (two designs)](#appearance-two-designs)
+13. [Printing](#printing)
+14. [Data privacy and backups](#data-privacy-and-backups)
+15. [Tests](#tests)
+16. [Automations](#automations)
+17. [Troubleshooting](#troubleshooting)
+18. [Project layout](#project-layout)
+19. [NAS deployment](#nas-deployment)
 
 ---
 
@@ -51,7 +52,7 @@ node scripts/build.mjs
 cargo run -p backend --release
 ```
 
-Open **http://localhost:8737**, sign in as the Office Admin (see [Sign in](#sign-in)), and go to **Settings → Estate data → Load sample data** if you want something to look at.
+Open **http://localhost:8737**, create the first Office Admin on the setup screen (see [First-time setup](#first-time-setup)), and go to **Settings → Estate data → Load sample data** if you want something to look at.
 
 | What | Address / port |
 | --- | --- |
@@ -197,20 +198,27 @@ Then start it again. Database changes are applied automatically on start. After 
 
 ## Sign in
 
-People sign in with a **username** and password. A new database has four accounts:
+People sign in with a **username** and password. Usernames are 3 to 40 letters, digits, dots, dashes or underscores; passwords need at least 8 characters and can't start or end with a space.
 
-| Person | Role | Username |
-| --- | --- | --- |
-| Victoria Ashford | Estate owner (VIP client) | `victoria` |
-| Marco Villanueva | Office Admin | `marco` |
-| Jun Dela Cruz | Site Monitor | `jun` |
-| Ana Santos | Site Monitor | `ana` |
+### First-time setup
 
-On a brand-new database they all start with the password **`SiteMonitor-demo`**; change them right away (**People → Reset password**, or `set-password` below). Usernames are 3 to 40 letters, digits, dots, dashes or underscores; passwords need at least 8 characters. In demo mode (`SITEMONITOR_DEMO=1`) the sign-in page lists the accounts.
+A new installation has **no accounts**. The first time you open it, SiteMonitor shows **Set up SiteMonitor** instead of the sign-in page, and you create the first Office Admin: your name, a username and a password.
+
+The screen also asks for a **one-time setup code**, which proves you are the person installing it. The server writes the code to `setup-code.txt` beside the uploads folder (`data/setup-code.txt` by default). The server window and log show where the file is, never the code itself. The code works once and lasts an hour; opening the setup screen after that writes a new one. After setup the file is deleted, and the setup screen never comes back, not even after a restart or if accounts are later removed.
+
+- In production (`SITEMONITOR_PRODUCTION=1`), setup is accepted only over HTTPS, as reported by the reverse proxy (`X-Forwarded-Proto: https`).
+- Each installation creates its own administrator. Accounts and passwords live only in that installation's database, never in Git, so a fresh clone or pull brings no accounts with it.
+- Installations that already have accounts are not affected: they count as set up when they update.
+
+Then add everyone else on **People**.
+
+### Accounts and passwords
 
 - Passwords are stored as Argon2 hashes. Sessions are server-side and last 14 days from last use. Browsers get an HttpOnly, SameSite=Lax cookie; API clients can send `Authorization: Bearer <token>` from the sign-in response. Behind HTTPS, set `SITEMONITOR_SECURE_COOKIES=1`.
 - After 5 wrong passwords for one username, sign-in pauses for 15 minutes.
-- The Office Admin adds people with a first password and can reset a password from **People**. Either way, the person must choose their own password at their next sign-in, and a reset signs them out everywhere.
+- The Office Admin adds people, other Office Admins included, with a first password, and can reset a password from **People**. Either way, the person must choose their own password at their next sign-in, and a reset signs them out everywhere.
+- Only someone with **Change access** can add, promote, reset or switch off an administrator, or anyone with more access than they have. Someone who only has **Add people & reset passwords** manages ordinary staff within their own access.
+- At least one active person always keeps **Add people & reset passwords**, **Change access** and **Change estate settings**; SiteMonitor refuses the change that would remove the last one.
 - Locked out? Set a new password from the command line:
 
   ```bash
@@ -221,7 +229,7 @@ On a brand-new database they all start with the password **`SiteMonitor-demo`**;
 
 ## Data: empty, sample, clear
 
-A fresh install starts **empty**: only the sign-in accounts, a blank map and no workforce.
+A fresh install starts **empty**: no accounts until [first-time setup](#first-time-setup), a blank map and no workforce.
 
 In the app, as the Office Admin, **Settings → Estate data**:
 
@@ -230,12 +238,30 @@ In the app, as the Office Admin, **Settings → Estate data**:
 
 Both ask you to type a confirmation word first.
 
-From the command line (stop the app first; **this replaces everything, sign-in accounts included**, and recreates the four accounts above):
+From the command line (stop the app first; **this replaces everything, sign-in accounts included**). Never run these against a database you want to keep:
 
 ```bash
-cargo run -p backend --release -- reset          # empty, like a fresh install
-cargo run -p backend --release -- reset-sample   # with the sample estate (the tests use it)
+cargo run -p backend --release -- reset          # empty, like a fresh install: no accounts, first-time setup opens
+cargo run -p backend --release -- reset-sample   # the sample estate plus four demo accounts (demos and the tests)
 ```
+
+`reset-sample` is refused in production. Its demo accounts share the password `SiteMonitor-demo`: `victoria` (owner), `marco` (Office Admin), `jun` and `ana` (Site Monitors). In demo mode (`SITEMONITOR_DEMO=1`) the sign-in page lists them. Normal start-up never creates them.
+
+### Try first-time setup without touching your data (Windows)
+
+`scripts\scratch-windows.ps1` runs a second, disposable SiteMonitor next to yours. It has its own database (`sitemonitor_scratch`), port (**8739**), uploads, encryption key and setup code, all under `data\scratch\`, which is never committed. Your normal database, `data\uploads` and `data\keys` are never touched. It needs the PostgreSQL from [One-time database setup](#one-time-database-setup) and a current build.
+
+```powershell
+git pull
+node scripts\build.mjs                                                        # stop SiteMonitor first on Windows
+powershell -ExecutionPolicy Bypass -File scripts\scratch-windows.ps1          # creates and starts the scratch copy
+Get-Content data\scratch\setup-code.txt                                       # the one-time setup code
+# open http://localhost:8739 and create the first administrator yourself
+powershell -ExecutionPolicy Bypass -File scripts\scratch-windows.ps1 -Stop    # stop it
+powershell -ExecutionPolicy Bypass -File scripts\scratch-windows.ps1 -Recreate  # wipe it and start over (type RECREATE)
+```
+
+Nothing creates an account for you. Each developer who runs it gets an independent installation with their own first administrator. `-Recreate` refuses to run with `SITEMONITOR_PRODUCTION` set, and only drops a `sitemonitor_scratch` database that this script created and marked. The script stops with a message if the build is older than the source.
 
 Other command-line tools:
 
@@ -276,7 +302,7 @@ Settings are read from environment variables or a `.env` file in the project fol
 | `SITEMONITOR_DATA_KEY` | — | The key itself (64 hex characters); used instead of the key file |
 | `SITEMONITOR_DEMO` | off | `1` lists the accounts on the sign-in page (demo mode; the tests need it) |
 | `SITEMONITOR_PRODUCTION` | off | `1` requires explicit database and administrator configuration, disables sample reset, and safely bootstraps an empty production database |
-| `SITEMONITOR_ADMIN_PASSWORD` | — | In production, the initial `marco` password (at least 16 characters); existing passwords are retained |
+| `SITEMONITOR_PRODUCTION` | off | `1` for a real installation: refuses demo mode and `reset-sample`, requires `DATABASE_URL`, and accepts first-time setup only over HTTPS |
 | `SITEMONITOR_SECURE_COOKIES` | off | Secure cookies; turn on behind HTTPS |
 | `RUST_LOG` | `backend=info,tower_http=warn` | Log detail |
 | `SITEMONITOR_PG_BIN`, `SITEMONITOR_PG_DATA` | `%USERPROFILE%\tools\pgsql\bin`, `%USERPROFILE%\tools\sitemonitor-pgdata` | Where the Windows start script finds PostgreSQL |
@@ -286,7 +312,7 @@ Settings are read from environment variables or a `.env` file in the project fol
 ## Before real use
 
 1. Keep demo mode off (the default): don't set `SITEMONITOR_DEMO=1`.
-2. Sign in as the Office Admin and change every account's starting password (**People → Reset password**), or deactivate the ones you don't need and add your own people.
+2. Create the first Office Admin on the [first-time setup](#first-time-setup) screen, then add your people on **People**.
 3. **Back up the personnel key** `data/keys/personnel.key` somewhere safe and private (not Git). Without it, personnel data cannot be read.
 4. Change the database password from `sitemonitor_dev` and update `DATABASE_URL`.
 5. Serve it over HTTPS and set `SITEMONITOR_SECURE_COOKIES=1`.
@@ -305,6 +331,20 @@ Personnel forms include **Deployable to jobsites**. Unchecking it reveals an ass
 The estate map and Map Studio preserve uploaded image proportions, support mouse-wheel zoom and drag panning, and provide a reset-view button. The dashboard's **Tonight's Duty Roster** uses two columns on wider screens and one on phones.
 
 The **Clinic module is switched off** for everyone by default (**Access → Modules**). While it is off nobody has clinic access, whatever their permissions say, and the Clinic ledger page is hidden; its code, routes and records are kept, and each person's clinic permission is preserved. **Access → Modules → Switch on** brings it all back.
+
+---
+
+## Appearance (two designs)
+
+Everyone can open **Settings → Appearance** and choose, for their own account only:
+
+- **Interface design:** **SiteMonitor Classic** (the original look; the default for everyone) or **macOS Golden Gate** (system colours and type, capsule controls, a flush sidebar).
+- **Color appearance:** Light, Dark or Auto (follows the device). Golden Gate only; Classic always keeps its original light look.
+- **Window presentation:** the full screen, or (Golden Gate on screens at least 1,024 px wide) a desktop-style window.
+
+A choice shows at once on every page: nothing reloads, nothing typed is lost, and no data is requested again. It follows the account to other devices and never changes anyone else's look. People without "Change estate settings" see only the Appearance tab in Settings.
+
+Developers: every page must use the shared colour tokens and classes so both designs apply. See [docs/design-system/DESIGN_SYSTEM.md](docs/design-system/DESIGN_SYSTEM.md) and [CLAUDE.md](CLAUDE.md).
 
 ---
 
@@ -368,7 +408,7 @@ npx playwright install chromium webkit       # once
 npx playwright test                          # 107 end-to-end tests in 16 files
 ```
 
-The end-to-end tests need the app running in demo mode: on Windows `$env:SITEMONITOR_DEMO="1"` before the start script, elsewhere `SITEMONITOR_DEMO=1 cargo run -p backend --release`. **They reset the database to the sample estate**, so back up anything you want to keep first (**Settings → Backup DB**, or `pg_dump`). A full run takes about 30 minutes; run one file with `npx playwright test tests/07-estate-data.spec.ts`.
+The end-to-end tests need the app running in demo mode: on Windows `$env:SITEMONITOR_DEMO="1"` before the start script, elsewhere `SITEMONITOR_DEMO=1 cargo run -p backend --release`. **They reset the database to the sample estate with its four demo accounts**, so point them at a separate database: set `DATABASE_URL`, `PORT`, `SITEMONITOR_PORT`, `UPLOAD_DIR` and `DATA_KEY_FILE` to test values before running them (the helpers and the test server both read these). Specs 07 and 35 also reset to a fresh install and complete first-time setup with the code file. A full run takes about 30 minutes; run one file with `npx playwright test tests/07-estate-data.spec.ts`.
 
 They cover the API rules and permissions, the owner portal, the staff portal, sign-in and the access matrix, real-time updates, the offline queue and PWA, every Service 5 page and module (import of real Service 5 backups, assignments, signatories, duty, overtime, visitations, print centre, clinic), desktop / tablet / phone layouts, sample and clear data, encryption and backups, and a sweep that clicks every control on every page for each role with zero console errors allowed. Print checks also run in WebKit (Safari's engine).
 
@@ -440,6 +480,6 @@ python deploy-to-nas.py
 
 You can also double-click `deploy-to-nas.bat`, or run `bash deploy-to-nas.sh` on macOS/Linux. To prepare a package without connecting to the NAS, run `python deploy-to-nas.py --prepare-only`; the results are `dist/nas/` and `dist/sitemonitor-nas.tar.gz`.
 
-The wizard builds the WebAssembly frontend on the PC and the Linux Rust backend inside Docker on the NAS. It generates private first-deployment credentials, preserves them and the data on updates, and checks database readiness and the homepage. A fresh production database activates only the Office Admin, **`marco`**, using the generated bootstrap password; the other initial accounts are inactive.
+The wizard builds the WebAssembly frontend on the PC and the Linux Rust backend inside Docker on the NAS. It generates private first-deployment credentials (the database password and the encryption key), preserves them and the data on updates, and checks database readiness and the homepage. A fresh production database has no accounts: open SiteMonitor over HTTPS and create the first administrator on the setup screen, with the one-time code from `data/setup-code.txt` on the NAS (the wizard prints the command that shows it).
 
 See the [NAS deployment guide](docs/DEPLOYMENT_GUIDE.md) for DSM prerequisites, manual upload, HTTPS/WebSocket setup, backups, restores and rollback. Deployment to the actual NAS must still be verified after the containers are started.

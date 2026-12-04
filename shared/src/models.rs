@@ -49,6 +49,99 @@ pub struct User {
     /// The workspace this person last used (only honoured while still authorized).
     #[serde(default)]
     pub last_workspace: Option<Domain>,
+    /// This person's own look (Settings → Appearance); never affects anyone else.
+    #[serde(default)]
+    pub appearance: Appearance,
+}
+
+/// Settings → Appearance, stored on each account and mirrored in the browser so
+/// the right look is on screen before the app has loaded.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Appearance {
+    #[serde(default)]
+    pub design: InterfaceDesign,
+    #[serde(default)]
+    pub color: ColorAppearance,
+    #[serde(default)]
+    pub window: WindowPresentation,
+}
+
+/// The two interface designs; Classic stays the default for everyone.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum InterfaceDesign {
+    #[default]
+    Classic,
+    GoldenGate,
+}
+
+/// Light, dark, or following the device. Golden Gate only: Classic stays light.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ColorAppearance {
+    Light,
+    Dark,
+    #[default]
+    Auto,
+}
+
+/// The whole browser window, or (Golden Gate, wide screens) a Mac-style window on a desktop.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WindowPresentation {
+    #[default]
+    FullScreen,
+    Desktop,
+}
+
+impl InterfaceDesign {
+    pub const ALL: [InterfaceDesign; 2] = [InterfaceDesign::Classic, InterfaceDesign::GoldenGate];
+    /// The value of `<html data-design>`.
+    pub fn attr(self) -> &'static str {
+        match self {
+            InterfaceDesign::Classic => "classic",
+            InterfaceDesign::GoldenGate => "golden-gate",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            InterfaceDesign::Classic => "SiteMonitor Classic",
+            InterfaceDesign::GoldenGate => "macOS Golden Gate",
+        }
+    }
+}
+
+impl ColorAppearance {
+    pub const ALL: [ColorAppearance; 3] = [ColorAppearance::Light, ColorAppearance::Dark, ColorAppearance::Auto];
+    /// The value of `<html data-appearance>`.
+    pub fn attr(self) -> &'static str {
+        match self {
+            ColorAppearance::Light => "light",
+            ColorAppearance::Dark => "dark",
+            ColorAppearance::Auto => "auto",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorAppearance::Light => "Light",
+            ColorAppearance::Dark => "Dark",
+            ColorAppearance::Auto => "Auto (System)",
+        }
+    }
+}
+
+impl WindowPresentation {
+    pub const ALL: [WindowPresentation; 2] = [WindowPresentation::FullScreen, WindowPresentation::Desktop];
+    /// The value of `<html data-window>`.
+    pub fn attr(self) -> &'static str {
+        match self {
+            WindowPresentation::FullScreen => "full",
+            WindowPresentation::Desktop => "desktop",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowPresentation::FullScreen => "Full-screen application",
+            WindowPresentation::Desktop => "Desktop-style window",
+        }
+    }
 }
 
 impl User {
@@ -854,6 +947,25 @@ pub struct Worker {
 
 fn yes() -> bool {
     true
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn existing_accounts_stay_classic_and_choices_round_trip() {
+        // `{}` is what every existing account holds after the migration.
+        let stored: Appearance = serde_json::from_str("{}").unwrap();
+        assert_eq!(stored.design, InterfaceDesign::Classic);
+        assert_eq!(stored, Appearance::default());
+        // These exact names are what index.html reads before the app loads.
+        let chosen = Appearance { design: InterfaceDesign::GoldenGate, color: ColorAppearance::Dark, window: WindowPresentation::Desktop };
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(json, r#"{"design":"GoldenGate","color":"Dark","window":"Desktop"}"#);
+        assert_eq!(serde_json::from_str::<Appearance>(&json).unwrap(), chosen);
+        assert_eq!([chosen.design.attr(), chosen.color.attr(), chosen.window.attr()], ["golden-gate", "dark", "desktop"]);
+    }
 }
 
 #[cfg(test)]

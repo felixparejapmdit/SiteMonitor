@@ -1310,7 +1310,7 @@ fn DutyAreaModal(id: String, initial: Value, fields: Vec<Field>, on_close: Event
                     div { class: "max-h-80 overflow-y-auto grid sm:grid-cols-2 gap-1", "data-testid": "duty-roster",
                         for w in people.into_iter().filter(|w| !w.archived && !w.a_number.is_empty()) {
                             label { key: "{w.id}", class: "flex items-center gap-2 text-sm py-1",
-                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", checked: roster().contains(&w.a_number),
+                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", checked: roster().contains(&w.a_number),
                                     onchange: move |e| {
                                         let mut r = roster.write();
                                         if e.checked() { r.push(w.a_number.clone()) } else { r.retain(|x| x != &w.a_number) }

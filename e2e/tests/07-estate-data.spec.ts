@@ -2,7 +2,7 @@
  * Settings → Estate data: clear everything, or load the sample estate.
  * People, their sign-ins and settings always survive.
  */
-import { BASE_URL, api, expect, openAs, resetDatabase, resetDatabaseEmpty, test, userFor } from "./helpers";
+import { BASE_URL, DEMO_PASSWORD, api, completeSetup, expect, openAs, resetDatabase, resetDatabaseEmpty, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.beforeAll(() => resetDatabase());
@@ -75,13 +75,16 @@ test("load sample data brings the sample estate back, worked by the people alrea
   for (const m of users.filter((u: any) => u.role === "SiteMonitor")) expect(m.assigned_area_ids.length).toBe(3);
 });
 
-test("a fresh install starts empty: only the sign-in accounts, no estate, no workforce", async ({ playwright }) => {
+test("a fresh install starts empty: no accounts until first-time setup, no estate, no workforce", async ({ playwright }) => {
   resetDatabaseEmpty();
-  // Sign in again: the reset ended every session.
-  const admin = await userFor(undefined as any, "OfficeAdmin");
+  // No demo or default accounts: the demo sign-in fails and setup is waiting.
+  const anonymous = await playwright.request.newContext({ baseURL: BASE_URL });
+  expect((await json(await anonymous.get("/api/auth/options"))).setup_needed).toBe(true);
+  expect((await anonymous.post("/api/auth/login", { data: { username: "marco", password: DEMO_PASSWORD } })).status()).toBe(401);
+  const admin = await completeSetup();
   const request = await playwright.request.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${admin.token}` } });
   const users = await json(await request.get("/api/users"));
-  expect(users.length).toBe(4);
+  expect(users.map((u: any) => [u.username, u.role])).toEqual([["first.admin", "OfficeAdmin"]]);
   expect(await json(await request.get("/api/work-items"))).toEqual([]);
   expect((await json(await request.get("/api/estate/map"))).areas).toEqual([]);
   expect(await json(await request.get("/api/workers"))).toEqual([]);

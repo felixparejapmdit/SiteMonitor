@@ -92,7 +92,7 @@ pub fn SyncReview(
                                                         let on = choices().get(&id).map(String::as_str) == Some(v);
                                                         rsx! {
                                                             label { key: "{v}", class: "flex items-center gap-1.5",
-                                                                input { r#type: "radio", name: "res_{id}", class: "accent-[#064e3b]", "data-testid": "sync-res-{v}", checked: on,
+                                                                input { r#type: "radio", name: "res_{id}", class: "accent-accent", "data-testid": "sync-res-{v}", checked: on,
                                                                     onchange: move |_| { choices.write().insert(id.clone(), v.to_string()); } }
                                                                 "{l}"
                                                             }

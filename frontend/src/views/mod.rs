@@ -4,6 +4,7 @@ pub mod access;
 pub mod admin_map_studio;
 pub mod auth;
 pub mod agenda_view;
+pub mod appearance;
 pub mod archive;
 pub mod assignments;
 pub mod home;
@@ -43,6 +44,10 @@ pub const OPERATIONS_TABS: &[&str] = &[
 pub const CLINIC_TABS: &[&str] = &["Health episodes", "Clearance", "Clinic visits", "Vaccines", "Medications", "Contact tracing", "Audit trail"];
 
 pub fn settings_tabs(app: AppState) -> Vec<&'static str> {
+    // Appearance is personal, so everyone has it; the estate's settings need the permission.
+    if !app.can(Permission::ManageSettings) {
+        return vec!["Appearance"];
+    }
     let mut t = vec!["General", "Crew", "Issues", "Schedule"];
     // Service 5's Admin & tools: Backup DB, Restore DB, Daily Snapshot.
     if app.can(Permission::BackupWorkforce) {
@@ -50,6 +55,7 @@ pub fn settings_tabs(app: AppState) -> Vec<&'static str> {
     }
     t.push("Estate data");
     t.push("Workspaces");
+    t.push("Appearance");
     t
 }
 

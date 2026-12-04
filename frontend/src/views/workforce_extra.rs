@@ -417,7 +417,7 @@ pub fn GroupModal(name: Option<String>, on_close: EventHandler<()>) -> Element {
                     div { class: "max-h-72 overflow-y-auto grid sm:grid-cols-2 gap-1", "data-testid": "gm-members",
                         for w in people.iter().filter(|w| ql.is_empty() || w.name.to_lowercase().contains(&ql) || w.a_number.contains(&ql)).cloned() {
                             label { key: "{w.id}", class: "flex items-center gap-2 text-sm py-1",
-                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "gm-member", checked: ticked.contains(&w.id),
+                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "gm-member", checked: ticked.contains(&w.id),
                                     onchange: move |e| { if let Some(m) = members.write().as_mut() { if e.checked() { m.insert(w.id); } else { m.remove(&w.id); } } } }
                                 span { class: "flex-1 truncate", "{w.name}" }
                                 if !w.project_group.is_empty() && w.project_group != old { span { class: "text-xs text-muted truncate", "{w.project_group}" } }
@@ -941,7 +941,7 @@ pub fn VisitGroupMembers() -> Element {
                     }
                 }
                 label { class: "flex items-center gap-2 text-sm pb-2",
-                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "vgroup-officers", checked: officers(), onchange: move |e| officers.set(e.checked()) }
+                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "vgroup-officers", checked: officers(), onchange: move |e| officers.set(e.checked()) }
                     "Include officers in rows"
                 }
                 button { class: "btn-secondary", "data-testid": "vgroup-print-month", onclick: { let g = g.clone(); move |_| s5print("monthlySheet", json!([{ "group": g, "year": y, "month": m - 1, "paperSize": paper(), "officers": officers() }])) }, Icon { name: "archive" } "Print active sheet" }
@@ -997,7 +997,7 @@ pub fn VisitGroupMembers() -> Element {
                     div { class: "max-h-64 overflow-y-auto grid sm:grid-cols-2 gap-1 pt-2",
                         for w in unassigned.iter().cloned() {
                             label { key: "{w.id}", class: "flex items-center gap-2 text-sm py-1",
-                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "vgroup-unassigned", checked: adding().contains(&w.id),
+                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "vgroup-unassigned", checked: adding().contains(&w.id),
                                     onchange: move |e| { if e.checked() { adding.write().insert(w.id); } else { adding.write().remove(&w.id); } } }
                                 span { class: "flex-1 truncate", "{w.name}" }
                                 span { class: "text-xs text-muted truncate", "{w.housing}" }
@@ -1092,7 +1092,7 @@ pub fn BackupPicker(on_save: EventHandler<String>) -> Element {
             div { class: "grid sm:grid-cols-3 gap-1 pt-2",
                 for (k, label) in BACKUP_LISTS.iter().copied() {
                     label { key: "{k}", class: "flex items-center gap-2 text-sm py-1",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "backup-pick-{k}", checked: picked().contains(k),
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "backup-pick-{k}", checked: picked().contains(k),
                             onchange: move |e| { if e.checked() { picked.write().insert(k); } else { picked.write().remove(k); } } }
                         "{label}"
                     }

@@ -18,6 +18,8 @@ pub struct Model {
     pub permission_overrides: Json,
     pub last_sign_in_at: Option<DateTimeUtc>,
     pub last_workspace: Option<String>,
+    /// Settings -> Appearance (design, colour, window); `{}` = the defaults.
+    pub appearance: Json,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

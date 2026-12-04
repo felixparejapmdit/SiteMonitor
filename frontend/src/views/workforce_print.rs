@@ -176,7 +176,7 @@ fn IdCards() -> Element {
         div { class: "card flex flex-wrap items-center gap-3 p-3 no-print", "data-testid": "cards-tray",
             span { class: "text-sm font-medium", "data-testid": "cards-selected-count", "{n} selected" }
             label { class: "flex items-center gap-2 text-sm",
-                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "print-only-picked", checked: only_picked(), onchange: move |e| only_picked.set(e.checked()) }
+                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "print-only-picked", checked: only_picked(), onchange: move |e| only_picked.set(e.checked()) }
                 "View Selected Only"
             }
             input { id: "cards-group-name", class: "field w-56", placeholder: "Group name for list...", "data-testid": "cards-group-name", value: "{list_name}", oninput: move |e| list_name.set(e.value()) }
@@ -190,7 +190,7 @@ fn IdCards() -> Element {
         div { class: card_class, "data-testid": "id-cards",
             for w in chosen {
                 label { key: "{w.id}", class: "id-card card p-4 flex gap-3 relative cursor-pointer",
-                    input { r#type: "checkbox", class: "absolute top-2 right-2 w-4 h-4 accent-[#064e3b]", "aria-label": "Tick {w.name}", "data-testid": "card-pick",
+                    input { r#type: "checkbox", class: "absolute top-2 right-2 w-4 h-4 accent-accent", "aria-label": "Tick {w.name}", "data-testid": "card-pick",
                         checked: picked().contains(&w.id),
                         onchange: { let id = w.id; move |e: FormEvent| { if e.checked() { picked.write().insert(id); } else { picked.write().remove(&id); } } } }
                     if w.has_photo { img { src: "/api/workers/{w.id}/photo", alt: "", class: "w-16 h-20 object-cover rounded" } }

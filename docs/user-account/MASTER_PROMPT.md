@@ -1,0 +1,9 @@
+# Claude Code — SiteMonitor account enhancement
+
+Act as a senior Rust/Axum, Dioxus, PostgreSQL and application security engineer. Read USER_ACCOUNT_AUDIT.md, USER_ACCOUNT_PLAN.md and TESTING_CHECKLIST.md before editing. Revalidate the audit against the current branch. Implement the plan in phases, reusing existing People, Access, authentication and role definitions. Do not introduce a Super Admin or duplicate user management. Use relevant installed skills/MCP only when useful.
+
+Prioritize fixing privilege escalation, then secure one-time OfficeAdmin setup and removal of normal startup account seeding. Preserve existing installations and explicit demo/test paths. Keep operational data and authentication isolated between installations, including backup import behavior. Address the specified cache and account exposure issues. For unresolved backup identity mapping or deployment compatibility decisions, report the issue and obtain approval rather than guessing.
+
+For manual testing, prepare a separate scratch PostgreSQL database with separate port, uploads and encryption key; never clear the existing operational database. Provide exact Windows-friendly commands for both developers after git pull. Require confirmation before recreating any scratch database. Leave the setup screen ready for me to create the first administrator manually. Do not seed a replacement account.
+
+Verify the checklist, review Git tracking and staged changes for sensitive data, update README.md, FEATURES.md and deployment instructions. Do not commit, push, force-push, rewrite history, reset production or delete existing operational accounts. Report actual modified files, migrations, test results, blockers, remaining security findings and commands. Keep the changes lightweight and scoped. Do not claim tests passed unless executed successfully.

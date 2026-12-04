@@ -175,7 +175,7 @@ pub fn AccessView() -> Element {
                     }
                 }
                 label { class: "inline-flex items-center gap-2 text-sm text-muted ml-auto cursor-pointer",
-                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", checked: show_inactive(), onchange: move |e| show_inactive.set(e.checked()) }
+                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", checked: show_inactive(), onchange: move |e| show_inactive.set(e.checked()) }
                     "Show deactivated"
                 }
             }

@@ -113,14 +113,14 @@ pub fn PrintExportModal(people: Vec<Worker>, on_close: EventHandler<()>) -> Elem
                         div { class: "flex flex-wrap gap-4",
                             for (v, l) in [("roster", "Family roster (cards)"), ("family-table", "Family roster (table)"), ("table", "Standard table"), ("profile", "CV / biodata profile")] {
                                 label { key: "{v}", class: "flex items-center gap-2 text-sm",
-                                    input { r#type: "radio", name: "pe-layout", class: "accent-[#064e3b]", "data-testid": "pe-layout-{v}", checked: layout() == v, onchange: move |_| layout.set(v) }
+                                    input { r#type: "radio", name: "pe-layout", class: "accent-accent", "data-testid": "pe-layout-{v}", checked: layout() == v, onchange: move |_| layout.set(v) }
                                     "{l}"
                                 }
                             }
                         }
                         if layout() == "profile" {
                             label { class: "flex items-center gap-2 text-sm",
-                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "pe-individual", checked: individual(), onchange: move |e| individual.set(e.checked()) }
+                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "pe-individual", checked: individual(), onchange: move |e| individual.set(e.checked()) }
                                 "Print each volunteer on a separate page"
                             }
                         }
@@ -137,14 +137,14 @@ pub fn PrintExportModal(people: Vec<Worker>, on_close: EventHandler<()>) -> Elem
                                 rsx! {
                                     fieldset { key: "{cid}", class: "card p-3 space-y-1",
                                         label { class: "flex items-center gap-2 text-sm font-semibold",
-                                            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "pe-cat-{cid}", checked: all_on,
+                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "pe-cat-{cid}", checked: all_on,
                                                 onchange: move |e| { let mut f = fields.write(); for (id, _) in cfields.iter() { if e.checked() { f.insert(id); } else if *id != "name" { f.remove(id); } } } }
                                             "{clabel}"
                                             span { class: "text-xs text-muted font-normal ml-auto tabular", "{on}/{cfields.len()}" }
                                         }
                                         for (id, l) in cfields.iter() {
                                             label { key: "{id}", class: "flex items-center gap-2 text-sm pl-6",
-                                                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "pe-field-{id}", checked: fields().contains(id), disabled: *id == "name",
+                                                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "pe-field-{id}", checked: fields().contains(id), disabled: *id == "name",
                                                     onchange: move |e| { if e.checked() { fields.write().insert(id); } else { fields.write().remove(id); } } }
                                                 "{l}"
                                             }

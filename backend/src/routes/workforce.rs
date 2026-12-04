@@ -1025,7 +1025,7 @@ mod tests {
     #[tokio::test]
     async fn deployment_validation_clears_assignment_on_yes_and_leaves_unrelated_patches_alone() {
         let state = AppState {
-            db: Default::default(), hub: Default::default(), upload_dir: std::env::temp_dir(), throttle: Default::default(),
+            db: Default::default(), hub: Default::default(), upload_dir: std::env::temp_dir(), throttle: Default::default(), setup: crate::setup::SetupGate::new(&std::env::temp_dir()),
         };
         let current = json!({ "deployableToJobsites": false, "assignedZoneId": Uuid::new_v4(), "department": "Garden" });
         let mut unrelated = json!({ "phone": "123" }).as_object().unwrap().clone();

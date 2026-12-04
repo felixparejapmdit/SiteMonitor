@@ -22,6 +22,8 @@ pub struct AppState {
     /// Where uploaded photos and base maps are written.
     pub upload_dir: PathBuf,
     pub throttle: LoginThrottle,
+    /// The one-time code that authorizes first-time setup.
+    pub setup: crate::setup::SetupGate,
 }
 
 /// The signed-in person making the request.

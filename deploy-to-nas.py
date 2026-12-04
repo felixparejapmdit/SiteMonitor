@@ -287,7 +287,6 @@ def upload_file(ssh: Any, source: Path, remote_path: str) -> None:
 def generated_environment(args: argparse.Namespace, image: str) -> str:
     values = {
         "POSTGRES_PASSWORD": secrets.token_urlsafe(36),
-        "SITEMONITOR_ADMIN_PASSWORD": secrets.token_urlsafe(24),
         "SITEMONITOR_DATA_KEY": secrets.token_hex(32),
         "SITEMONITOR_IMAGE": image,
         "SITEMONITOR_PORT": str(args.app_port),
@@ -314,7 +313,7 @@ def ensure_remote_environment(ssh: Any, base: str, args: argparse.Namespace, ima
     quoted_temp = shlex.quote(temporary)
     run_ssh(ssh, f"chmod 600 {quoted_temp}; if test -e {quoted_env}; then rm -f {quoted_temp}; "
             f"else ln {quoted_temp} {quoted_env} && rm -f {quoted_temp}; fi")
-    print("Created private NAS .env. Initial admin password is stored there; it is not printed or uploaded from this PC.")
+    print("Created private NAS .env (database password and encryption key). It is not printed or uploaded from this PC.")
     return True
 
 
@@ -507,7 +506,7 @@ def deploy(args: argparse.Namespace, archive: Path | None, release_id: str | Non
         print(f"Uploading {archive.stat().st_size / (1024 * 1024):.1f} MiB release; local database and keys are excluded.")
         upload_file(ssh, archive, remote_archive)
         run_ssh(ssh, f"tar -xzf {shlex.quote(remote_archive)} -C {shlex.quote(release)}", timeout=120)
-        ensure_remote_environment(ssh, base, args, image)
+        fresh = ensure_remote_environment(ssh, base, args, image)
         compose_file = release + "/docker-compose.yml"
         command = compose_command(compose, base, compose_file, image)
         run_ssh(ssh, command + " config --quiet")
@@ -530,6 +529,10 @@ def deploy(args: argparse.Namespace, archive: Path | None, release_id: str | Non
                     "previous_release_id": previous.get("release_id")})
         run_ssh(ssh, "rm -f " + shlex.quote(base + "/" + ATTEMPT_FILENAME))
         print(f"Deployment recorded in {base}/{STATE_FILENAME}. Service 5 was not modified.")
+        if fresh:
+            # The setup code stays on the NAS: read it there, never here or in a log.
+            print("New installation: open SiteMonitor over HTTPS (DSM reverse proxy) and create the first administrator.")
+            print(f"The one-time setup code is on the NAS. Read it with: sudo cat {shlex.quote(base + '/data/setup-code.txt')}")
     finally:
         ssh.close()
 

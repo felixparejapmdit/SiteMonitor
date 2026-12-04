@@ -39,10 +39,13 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/auth/options", get(crate::auth::options))
         .route("/auth/login", post(crate::auth::login))
         .route("/auth/logout", post(crate::auth::logout))
-        .route("/auth/me", get(crate::auth::me));
+        .route("/auth/me", get(crate::auth::me))
+        // First-time setup: refused once done; needs the one-time setup code.
+        .route("/setup", post(crate::setup::complete));
     // Everything else needs a session.
     let private = Router::new()
         .route("/auth/password", post(crate::auth::change_password))
+        .route("/auth/appearance", put(crate::auth::save_appearance))
         .route("/users", get(users).post(users::create))
         .route("/users/{id}", put(users::update))
         .route("/users/{id}/reset-password", post(users::reset_password))
@@ -148,9 +151,18 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthRespons
     (status, Json(HealthResponse { ok, version: env!("CARGO_PKG_VERSION").into() }))
 }
 
-/// `GET /api/users` — everyone on the estate team (for pickers and contact cards).
-async fn users(State(state): State<AppState>) -> AppResult<Json<Vec<User>>> {
-    let mut list: Vec<User> = Users::find().all(&state.db).await?.into_iter().map(convert::user).collect();
+/// `GET /api/users` — everyone on the estate team (for pickers and contact
+/// cards). Usernames, access and sign-in details are only for those who manage
+/// people or access; everyone else sees name, role, phone and zones.
+async fn users(State(state): State<AppState>, me: CurrentUser) -> AppResult<Json<Vec<User>>> {
+    let full = me.0.can(Permission::ManagePeople) || me.0.can(Permission::ManageAccess);
+    let mut list: Vec<User> = Users::find()
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(convert::user)
+        .map(|u| if full || u.id == me.0.id { u } else { User { username: String::new(), access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default(), ..u } })
+        .collect();
     list.sort_by_key(|u| (UserRole::ALL.iter().position(|r| *r == u.role), u.name.clone()));
     Ok(Json(list))
 }

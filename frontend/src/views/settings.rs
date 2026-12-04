@@ -40,9 +40,15 @@ pub fn SettingsView() -> Element {
         div { class: "space-y-6 rise-in pb-4",
             header { class: "space-y-1",
                 h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Settings" }
-                p { class: "text-[15px] text-muted", "When the automatic jobs run, and the choices people pick from." }
+                p { class: "text-[15px] text-muted",
+                    if app.can(Permission::ManageSettings) { "When the automatic jobs run, the choices people pick from, and how SiteMonitor looks for you." } else { "How SiteMonitor looks for you." }
+                }
             }
             PageTabs { page: "settings", tabs: tabs.clone() }
+
+            if tab == "Appearance" {
+                crate::views::appearance::AppearanceSettings {}
+            }
 
             if tab == "General" {
             Section { title: "Automatic jobs", hint: "Times are in the estate's local time. Changes start from the next minute.",
@@ -366,7 +372,7 @@ fn BackupRestore(part: &'static str) -> Element {
                     "Restore package"
                 }
                 if let Some(r) = result() {
-                    p { class: "text-sm text-tag-green-text", "data-testid": "pkg-result-line", "Restored: {r[\"workers\"]} people, {r[\"files\"]} files, {r[\"accounts_added\"]} accounts added." }
+                    p { class: "text-sm text-tag-green-text", "data-testid": "pkg-result-line", "Restored: {r[\"workers\"]} people, {r[\"files\"]} files. {r[\"accounts_added\"]} accounts from the package kept as history only (switched off, no sign-in)." }
                 }
             } }
         }

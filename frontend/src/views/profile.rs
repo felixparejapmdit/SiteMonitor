@@ -43,7 +43,7 @@ pub fn DeploymentFields(draft: Signal<Value>, #[props(default = "pf")] prefix: &
     rsx! {
         div { class: "space-y-3 sm:col-span-2", "data-testid": "{prefix}-deployment",
             label { class: "flex items-center gap-2 text-sm cursor-pointer",
-                input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "{prefix}-deployableToJobsites", checked: deployable,
+                input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "{prefix}-deployableToJobsites", checked: deployable,
                     onchange: move |e| {
                         let mut value = draft.write();
                         value["deployableToJobsites"] = json!(e.checked());
@@ -169,7 +169,7 @@ fn Check(draft: Signal<Value>, k: &'static str, label: &'static str, #[props(def
     let on = is_on(&draft.read()[k]) != inverted;
     rsx! {
         label { class: "flex items-center gap-2 text-sm cursor-pointer",
-            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "pf-{k}", checked: on,
+            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "pf-{k}", checked: on,
                 onchange: move |e| draft.write()[k] = if k == "jOrder" { json!(if e.checked() { "YES" } else { "NO" }) } else { json!(e.checked() != inverted) } }
             "{label}"
         }
@@ -205,7 +205,7 @@ fn Rows(draft: Signal<Value>, k: &'static str, title: &'static str, add: &'stati
                                 div { key: "{id}",
                                     if kind == "check" {
                                         label { class: "flex items-center gap-2 text-sm pt-6",
-                                            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "{id}", checked: is_on(&v),
+                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "{id}", checked: is_on(&v),
                                                 onchange: move |e| draft.write()[k][i][key] = json!(e.checked()) }
                                             "{label}"
                                         }
@@ -534,7 +534,7 @@ pub fn ProfileModal(worker: Worker, on_close: EventHandler<()>) -> Element {
                             div { class: "flex flex-wrap gap-4",
                                 for (v, l) in CRITICAL_AREAS.iter() {
                                     label { key: "{v}", class: "flex items-center gap-2 text-sm",
-                                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "pf-ca-{l}", checked: ca.iter().any(|x| x == v),
+                                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "pf-ca-{l}", checked: ca.iter().any(|x| x == v),
                                             onchange: move |e| {
                                                 let mut list: Vec<String> = draft.read()["caEligible"].as_array().map(|x| x.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
                                                 list.retain(|x| x != v);

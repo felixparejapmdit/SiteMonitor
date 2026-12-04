@@ -127,11 +127,14 @@ test("one unified sidebar: each role sees only its sections", async ({ browser }
   };
   const admin = await sidebarText("OfficeAdmin");
   for (const s of ["estate command", "workforce & crew", "operations & duty", "system & admin", "personnel", "clinic ledger", "operations"]) expect(admin, s).toContain(s);
+  // Everyone has Settings for their own Appearance, under "Account"; the admin section stays the admin's.
   const vip = await sidebarText("VipClient");
-  for (const s of ["personnel", "clinic", "operations", "workforce", "settings"]) expect(vip, s).not.toContain(s);
+  for (const s of ["personnel", "clinic", "operations", "workforce", "system & admin"]) expect(vip, s).not.toContain(s);
+  for (const s of ["account", "settings"]) expect(vip, s).toContain(s);
   const monitor = await sidebarText("SiteMonitor", "Jun");
   expect(monitor).toContain("personnel");
-  for (const s of ["clinic", "workforce records", "signatories", "settings"]) expect(monitor, s).not.toContain(s);
+  for (const s of ["clinic", "workforce records", "signatories", "system & admin"]) expect(monitor, s).not.toContain(s);
+  for (const s of ["account", "settings"]) expect(monitor, s).toContain(s);
 });
 
 test("live refresh: another open screen sees an attendance change without reloading", async ({ browser }) => {

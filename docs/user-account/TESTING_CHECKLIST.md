@@ -1,0 +1,21 @@
+# SiteMonitor — Acceptance Checklist
+
+- [ ] Existing installation signs in normally; roles, sessions, data and zone/workspace assignments remain intact.
+- [ ] Fresh isolated PostgreSQL database initializes schema and estate without default accounts.
+- [ ] Unauthorized setup requests fail; authorized installer manually creates OfficeAdmin.
+- [ ] Concurrent setup requests yield exactly one initial administrator; setup cannot reopen after completion or restart.
+- [ ] Password confirmation and validation work; no inconsistent whitespace handling.
+- [ ] Office Admin can create another authorized administrator and ordinary users via People.
+- [ ] ManagePeople-only actor cannot promote, create or reset privileged accounts to gain access.
+- [ ] Last effective administrator protected against deactivation, role/override changes and concurrent requests.
+- [ ] Existing Access matrix, Construction/Maintenance and zone checks continue working.
+- [ ] Deactivation/password reset revoke appropriate sessions.
+- [ ] Private cached uploads unavailable after sign-out; authorized offline behavior tested.
+- [ ] Operational package import does not introduce login access; attribution preserved; full recovery explicitly authorized.
+- [ ] Scratch environment uses separate database, port, uploads and encryption key; original data unchanged.
+- [ ] Scratch reset refuses production, unknown targets and unconfirmed requests.
+- [ ] Demo/e2e fixtures remain isolated and never seed normal startup.
+- [ ] Git tracked/staged files contain no real accounts, secrets, runtime databases or backups.
+- [ ] Colleague can pull and launch isolated fresh setup; both installations have independent accounts.
+- [ ] Production/NAS bootstrap and secure transport documented and tested as feasible.
+- [ ] Rust tests, frontend production build and relevant e2e tests pass or failures documented.

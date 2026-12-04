@@ -64,13 +64,23 @@ The wizard:
 
 The deployment never copies your PC's development database. A new NAS database starts with an empty estate. To move existing data, use SiteMonitor's encrypted backup/restore flow described below.
 
-### First sign-in
+### First-time setup (the first administrator)
 
-For initial LAN setup, open `http://10.45.1.3:8737`. Sign in as **`marco`**, using the generated `SITEMONITOR_ADMIN_PASSWORD` in the NAS's private `.env`. Change the bootstrap password when prompted, then create your staff accounts or activate the accounts you need.
+A new NAS database has **no accounts**. SiteMonitor opens on the **Set up SiteMonitor** screen, where the person installing it creates the first Office Admin (name, username and password), then adds everyone else on **People**.
 
-Production mode activates only the initial Office Admin. The initial owner and monitor accounts remain inactive. `SITEMONITOR_ADMIN_PASSWORD` initializes an empty database; editing it later does **not** reset an existing account password. Keep it configured so subsequent starts pass production configuration validation.
+1. Configure HTTPS first, as described in [HTTPS and WebSocket access](#https-and-websocket-access). In production, setup is refused over the plain `http://10.45.1.3:8737` address, so the password and setup code never cross the network unencrypted.
+2. On the NAS, read the one-time setup code. The wizard prints this command at the end of a new deployment:
 
-Before staff use, configure HTTPS as described below. The direct HTTP address is for initial setup and troubleshooting.
+   ```bash
+   sudo cat /volume1/docker/sitemonitor/data/setup-code.txt
+   ```
+
+   The code is never printed by the app, written to its log or stored in the database. It works once and lasts an hour; reopening the setup screen after that writes a new code to the same file.
+3. Open the HTTPS address, enter the code, and create the administrator. The code file is then deleted and the setup screen never returns, not even after a restart or an update.
+
+Existing NAS installations that already have accounts are unchanged by this release: they count as set up. `SITEMONITOR_ADMIN_PASSWORD` is no longer used. If an older `.env` still has it, it is ignored with a warning in the log, and you can delete the line. No demo or default account is ever created in production.
+
+The direct HTTP address remains useful for troubleshooting.
 
 ## Prepare a package without connecting to the NAS
 
@@ -96,7 +106,7 @@ This path is useful when you want to inspect the prepared package or use File St
 3. Copy `.env.nas.example` to `.env` in that directory. Replace every secret placeholder. Generate independent values on a trusted PC with:
 
    ```powershell
-   python -c "import secrets; print('POSTGRES_PASSWORD=' + secrets.token_urlsafe(32)); print('SITEMONITOR_ADMIN_PASSWORD=' + secrets.token_urlsafe(24)); print('SITEMONITOR_DATA_KEY=' + secrets.token_hex(32))"
+   python -c "import secrets; print('POSTGRES_PASSWORD=' + secrets.token_urlsafe(32)); print('SITEMONITOR_DATA_KEY=' + secrets.token_hex(32))"
    ```
 
    Use a URL-safe database password because it becomes part of `DATABASE_URL`. The administrator password must have at least 16 characters; the generated value satisfies the application's password rules. The encryption key must be exactly 64 hexadecimal characters. Keep `.env` private and outside Git.
@@ -133,7 +143,6 @@ The NAS uses `.env.nas.example` as its configuration template. The development `
 | Setting | Purpose |
 | --- | --- |
 | `POSTGRES_PASSWORD` | Password for the `sitemonitor` PostgreSQL role. Required; no shared development password is used. |
-| `SITEMONITOR_ADMIN_PASSWORD` | Bootstrap password for `marco` on an empty production database. |
 | `SITEMONITOR_DATA_KEY` | Stable 64-character hexadecimal personnel encryption key. Preserve it across deployments and restores. |
 | `SITEMONITOR_IMAGE` | Application image tag. The wizard selects the newly built release image. |
 | `SITEMONITOR_PORT` | NAS application port, normally `8737`. |
@@ -163,7 +172,7 @@ Set up a DNS name that resolves to the NAS and a certificate trusted by staff de
 1. Open **Control Panel > Login Portal > Advanced > Reverse Proxy** and create a SiteMonitor rule.
 2. Set the source to HTTPS, your SiteMonitor hostname, and port `443`.
 3. Set the destination to HTTP, `127.0.0.1`, and port `8737`.
-4. Under **Custom Header**, choose **Create > WebSocket**. SiteMonitor uses `/ws` for live updates; preserve the request paths through the proxy.
+4. Under **Custom Header**, choose **Create > WebSocket**. SiteMonitor uses `/ws` for live updates; preserve the request paths through the proxy. Also choose **Create**, then add the header `X-Forwarded-Proto` with the value `https`, so SiteMonitor knows the request arrived over HTTPS. First-time setup requires it.
 5. Assign the certificate to the SiteMonitor hostname under **Control Panel > Security > Certificate**.
 6. Set `SITEMONITOR_SECURE_COOKIES=1` in `/volume1/docker/sitemonitor/.env` and recreate the app service using the same release's Compose command.
 
@@ -300,7 +309,9 @@ The GitHub Actions workflow `.github/workflows/nas-container.yml` builds and smo
 | Build exits with an out-of-memory error | Stop the build, free NAS resources or use a machine with more memory to build the Linux image, then transfer the image with Docker save/load. |
 | `db` is unhealthy | Check `compose logs db`, storage permissions, free space and existing database credentials. |
 | `app` is unhealthy or `/api/ready` returns 503 | Check `compose logs app` and confirm PostgreSQL is healthy. |
-| Initial administrator cannot sign in | On a fresh production database use `marco` and the NAS bootstrap password. On an existing database the current account password is retained. |
+| Setup says "finish setup over HTTPS" | Open the HTTPS hostname, not the direct `http://` LAN address, and check that the reverse proxy sends `X-Forwarded-Proto: https`. |
+| Setup says the code isn't right or has expired | Read the newest code with `sudo cat /volume1/docker/sitemonitor/data/setup-code.txt` (a new one is written an hour after the last). |
+| Locked out of every administrator account | Run `backend set-password <username> <new password>` inside the app container. It also reactivates the account. |
 | Sign-in stops working after enabling secure cookies | Use the HTTPS hostname; secure cookies are not sent over the direct HTTP LAN URL. |
 | Live changes do not reach other browsers | Enable WebSocket headers on the DSM reverse proxy and verify `/ws` in the browser network panel. |
 | Personnel records cannot be decrypted | Restore the original `SITEMONITOR_DATA_KEY` or matching personnel key file. Do not generate another key. |

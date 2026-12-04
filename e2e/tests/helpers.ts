@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { APIRequestContext, Page, expect, request as pwRequest, test as base } from "@playwright/test";
 
 export { expect };
@@ -190,8 +190,36 @@ export async function setClinic(on: boolean) {
   await ctx.dispose();
 }
 
-/** The default state of a fresh install: sign-in accounts only, empty estate and workforce. */
+/** A fresh install (`backend reset`): empty estate and workforce, and no accounts until first-time setup. */
 export function resetDatabaseEmpty() {
   const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
   execFileSync(existsSync(exe) ? exe : "cargo", existsSync(exe) ? ["reset"] : ["run", "-p", "backend", "--release", "--", "reset"], { cwd: ROOT, stdio: "pipe" });
+}
+
+/**
+ * The one-time setup code a fresh install wrote beside its uploads folder
+ * (`data/setup-code.txt` by default; follows UPLOAD_DIR like the server).
+ */
+export async function setupCode(): Promise<string> {
+  // Asking for the sign-in options makes a waiting server write a code if it has none.
+  const ctx = await pwRequest.newContext({ baseURL: BASE_URL });
+  const options = await (await ctx.get("/api/auth/options")).json();
+  await ctx.dispose();
+  if (!options.setup_needed) throw new Error("first-time setup isn't waiting");
+  const uploads = process.env.UPLOAD_DIR ?? join("data", "uploads");
+  const file = join(isAbsolute(uploads) ? uploads : join(ROOT, uploads), "..", "setup-code.txt");
+  return readFileSync(file, "utf8").trim().split(/\r?\n/).pop()!.trim();
+}
+
+export const SETUP_PASSWORD = "first admin passphrase 2026";
+
+/** Completes first-time setup over the API; returns the new, signed-in Office Admin. */
+export async function completeSetup(username = "first.admin", name = "First Administrator"): Promise<User> {
+  const code = await setupCode();
+  const ctx = await pwRequest.newContext({ baseURL: BASE_URL });
+  const res = await ctx.post("/api/setup", { data: { code, name, username, password: SETUP_PASSWORD } });
+  expect(res.ok(), `first-time setup → ${res.status()} ${await res.text()}`).toBeTruthy();
+  const body = await res.json();
+  await ctx.dispose();
+  return { ...body.user, token: body.token };
 }

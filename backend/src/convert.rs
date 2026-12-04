@@ -65,6 +65,7 @@ pub fn user(m: user::Model) -> User {
         must_change_password: m.must_change_password,
         last_sign_in_at: m.last_sign_in_at,
         last_workspace: m.last_workspace.as_deref().and_then(Domain::parse),
+        appearance: serde_json::from_value(m.appearance.clone()).unwrap_or_default(),
     }
 }
 

@@ -553,6 +553,19 @@ pub struct AuthOptions {
     /// Only filled in demo mode (`SITEMONITOR_DEMO=1`).
     pub demo_accounts: Vec<DemoAccount>,
     pub demo_password: Option<String>,
+    /// A fresh installation: show the first-time setup screen instead of sign-in.
+    #[serde(default)]
+    pub setup_needed: bool,
+}
+
+/// `POST /api/setup` — creates the first Office Admin, once per installation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SetupRequest {
+    /// The one-time code from `setup-code.txt` in the server's data folder.
+    pub code: String,
+    pub name: String,
+    pub username: String,
+    pub password: String,
 }
 
 // ----------------------------------------------------------------- access matrix

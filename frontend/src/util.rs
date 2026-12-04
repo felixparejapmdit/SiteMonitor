@@ -269,6 +269,10 @@ pub fn mark_app_ready() {
 
 pub fn scroll_top() {
     window().scroll_to_with_x_and_y(0.0, 0.0);
+    // Golden Gate's desktop-style window scrolls inside the window instead.
+    if let Some(shell) = window().document().and_then(|d| d.query_selector(".app-shell").ok().flatten()) {
+        shell.set_scroll_top(0);
+    }
 }
 
 /// `tel:` link with spaces removed.

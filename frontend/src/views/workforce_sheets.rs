@@ -204,8 +204,8 @@ pub fn AttendanceGenerator() -> Element {
                     }
                 }
                 div { class: "flex items-end gap-4 pb-2",
-                    label { class: "flex items-center gap-2 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "ag-page-break", checked: page_break(), onchange: move |e| page_break.set(e.checked()) } "Separate page per group" }
-                    label { class: "flex items-center gap-2 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "ag-photos", checked: photos(), onchange: move |e| photos.set(e.checked()) } "Photos in print" }
+                    label { class: "flex items-center gap-2 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "ag-page-break", checked: page_break(), onchange: move |e| page_break.set(e.checked()) } "Separate page per group" }
+                    label { class: "flex items-center gap-2 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "ag-photos", checked: photos(), onchange: move |e| photos.set(e.checked()) } "Photos in print" }
                 }
             }
             div { class: "card p-4 space-y-3 no-print",
@@ -227,7 +227,7 @@ pub fn AttendanceGenerator() -> Element {
                 }
                 div { class: "flex flex-wrap items-center gap-2",
                     label { class: "flex items-center gap-2 text-sm",
-                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "ag-select-all-box", checked: all_in_view,
+                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "ag-select-all-box", checked: all_in_view,
                             onchange: { let ids: Vec<Uuid> = candidates.iter().map(|w| w.id).collect(); move |e: FormEvent| { let mut p = picked.write(); for id in &ids { if e.checked() { p.insert(*id); } else { p.remove(id); } } } } }
                         "{candidates.len()} shown"
                     }
@@ -244,7 +244,7 @@ pub fn AttendanceGenerator() -> Element {
                     if candidates.is_empty() { p { class: "text-sm text-muted", "No one matches these filters." } }
                     for w in candidates.iter() {
                         label { key: "{w.id}", class: "flex items-center gap-2 text-sm px-2 py-1 rounded hover:bg-hover",
-                            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "ag-pick", checked: picked().contains(&w.id),
+                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "ag-pick", checked: picked().contains(&w.id),
                                 onchange: { let id = w.id; move |e: FormEvent| { if e.checked() { picked.write().insert(id); } else { picked.write().remove(&id); } } } }
                             WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 26 }
                             span { class: "truncate", "{w.name}" }
@@ -365,7 +365,7 @@ pub fn UpdateFormsPrint() -> Element {
                     }
                 }
                 label { class: "flex items-center gap-2 text-sm",
-                    input { id: "vru-include-photo", r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "vru-photo", checked: photo(), onchange: move |e| photo.set(e.checked()) }
+                    input { id: "vru-include-photo", r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "vru-photo", checked: photo(), onchange: move |e| photo.set(e.checked()) }
                     "Include worker photo in header (if available on file)"
                 }
                 div { class: "rounded-md border border-line p-3 flex flex-wrap justify-between gap-3 text-sm", "data-testid": "vru-summary",

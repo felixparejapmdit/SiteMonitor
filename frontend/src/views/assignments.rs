@@ -259,7 +259,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                 input { class: "field w-auto min-w-[15rem] flex-1 max-w-sm", r#type: "search", "aria-label": "Search", "data-testid": "assign-search",
                     placeholder: "Search by name, A#, trade, phone, task…", value: "{query}", oninput: move |e| { query.set(e.value()); page.set(0); } }
                 label { class: "flex items-center gap-2 text-sm px-1",
-                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "assign-hide-assigned", checked: hide_assigned(), onchange: move |e| { hide_assigned.set(e.checked()); page.set(0); } }
+                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "assign-hide-assigned", checked: hide_assigned(), onchange: move |e| { hide_assigned.set(e.checked()); page.set(0); } }
                     "Hide assigned"
                 }
                 select { class: "field w-auto", "aria-label": "Status", "data-testid": "assign-status", onchange: move |e| { status.set(e.value()); page.set(0); },
@@ -277,7 +277,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                         div { class: "absolute right-0 top-11 z-30 w-60 card shadow-pop p-2 scale-in", "data-testid": "assign-columns-menu",
                             for (k, l) in COLUMNS.iter().copied().filter(|(k, _)| preset(&view()).contains(k) && *k != "name" && (*k != "medical" || clinic)) {
                                 label { key: "{k}", class: "flex items-center gap-2 text-sm px-2 py-1.5 rounded hover:bg-hover",
-                                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "assign-col-{k}", checked: !hidden().contains(k),
+                                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "assign-col-{k}", checked: !hidden().contains(k),
                                         onchange: move |e| {
                                             let mut h = hidden.write();
                                             if e.checked() { h.remove(k); } else { h.insert(k.to_string()); }
@@ -294,7 +294,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
             }
             if !cards() {
                 label { class: "inline-flex items-center gap-2 text-sm text-muted no-print",
-                    input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "assign-wrap", checked: wrap(), onchange: move |e| wrap.set(e.checked()) }
+                    input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "assign-wrap", checked: wrap(), onchange: move |e| wrap.set(e.checked()) }
                     "Wrap cells"
                 }
             }
@@ -314,7 +314,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                         div { key: "{w.id}", class: "card p-4 space-y-2", "data-testid": "assign-card",
                             div { class: "flex items-start gap-2",
                                 if can_edit {
-                                    input { r#type: "checkbox", class: "w-4 h-4 mt-1 accent-[#064e3b]", "aria-label": "Select {w.name}", checked: picked().contains(&w.id),
+                                    input { r#type: "checkbox", class: "w-4 h-4 mt-1 accent-accent", "aria-label": "Select {w.name}", checked: picked().contains(&w.id),
                                         onchange: { let id = w.id; move |e: FormEvent| { if e.checked() { picked.write().insert(id); } else { picked.write().remove(&id); } } } }
                                 }
                                 WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 36 }
@@ -337,7 +337,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                             tr { class: "text-left text-xs uppercase tracking-wide text-muted border-b border-line bg-hover/40",
                                 if can_edit {
                                     th { class: "px-3 py-2 w-8",
-                                        input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "aria-label": "Select this page", "data-testid": "assign-select-page", checked: all_on_page,
+                                        input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "aria-label": "Select this page", "data-testid": "assign-select-page", checked: all_on_page,
                                             onchange: move |e| { let mut p = picked.write(); for id in &page_ids { if e.checked() { p.insert(*id); } else { p.remove(id); } } } }
                                     }
                                 }
@@ -359,7 +359,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                                 tr { key: "{w.id}", class: if picked().contains(&w.id) { "bg-accent-soft/50" } else { "hover:bg-hover/50" }, "data-testid": "assign-row",
                                     if can_edit {
                                         td { class: "px-3 py-2",
-                                            input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "aria-label": "Select {w.name}", "data-testid": "assign-select", checked: picked().contains(&w.id),
+                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "aria-label": "Select {w.name}", "data-testid": "assign-select", checked: picked().contains(&w.id),
                                                 onchange: { let id = w.id; move |e: FormEvent| { if e.checked() { picked.write().insert(id); } else { picked.write().remove(&id); } } } }
                                         }
                                     }

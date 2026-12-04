@@ -4,11 +4,15 @@
 //! clinic) and the uploaded files, in one file encrypted with a passphrase
 //! (the `.agwcz` envelope: PBKDF2-HMAC-SHA256 600,000 rounds + AES-256-GCM).
 //!
-//! Login accounts travel too, so who reported or moved what still points at
-//! someone, but restoring never replaces a local account: package accounts are
-//! matched by id, then by username, and only missing ones are added.
+//! Accounts travel only as history (id, name, role, phone, username, zones; no
+//! password, permissions or sign-in state), so who reported or moved what still
+//! points at someone. Restoring never grants sign-in: an account with this
+//! installation's id stays as it is here; any other is added deactivated with
+//! no password, under its own id. Nothing is matched by username. A full
+//! recovery with working accounts is a database-level restore (pg_dump /
+//! pg_restore), which needs access to the database server itself.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -80,53 +84,7 @@ const TABLES: &[&str] = &[
 /// are additive and nullable or have a default (a restore names only the columns
 /// a package carries, so the others take their defaults), and workspaces are
 /// reclassified after restoring.
-const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots"];
-
-/// Columns that point at a login account.
-/// Columns that record an account: rewritten to the local account when a
-/// package account matched a local one (a JSON list of accounts is rewritten item by item).
-const USER_REFS: &[(&str, &str)] = &[
-    ("manpower_ledger_entries", "logged_by"),
-    ("decision_alerts", "reported_by"),
-    ("asset_transfer_logs", "moved_by"),
-    ("site_photos", "uploaded_by"),
-    ("domain_reviews", "decided_by"),
-    ("domain_changes", "changed_by"),
-    ("maint_monitor_assignments", "approved_by"),
-    ("maint_monitor_assignments", "created_by"),
-    ("maint_templates", "created_by"),
-    ("maint_templates", "published_by"),
-    ("maint_schedules", "created_by"),
-    ("maint_forms", "issued_by"),
-    ("maint_form_events", "actor"),
-    ("maint_concern_details", "encoded_by"),
-    ("maint_concern_events", "actor"),
-    ("maint_inspections", "encoded_by"),
-    ("maint_inspections", "reviewed_by"),
-    ("maint_inspections", "encoders"),
-    ("maint_work_orders", "created_by"),
-    ("maint_work_orders", "completed_by"),
-    ("maint_work_orders", "cancel_approved_by"),
-    ("maint_work_logs", "recorded_by"),
-    ("maint_work_materials", "recorded_by"),
-    ("maint_verifications", "recorded_by"),
-    ("maint_work_events", "actor"),
-    ("maint_reading_limits", "recorded_by"),
-    ("maint_readings", "recorded_by"),
-    ("maint_service_records", "recorded_by"),
-    ("maint_pm_plans", "approved_by"),
-    ("maint_pm_plans", "created_by"),
-    ("maint_pm_occurrences", "recorded_by"),
-    ("maint_incidents", "created_by"),
-    ("maint_incident_events", "actor"),
-    ("maint_turnovers", "created_by"),
-    ("maint_turnovers", "acknowledged_by"),
-    ("maint_alerts", "acknowledged_by"),
-    ("maint_alerts", "snoozed_by"),
-    ("maint_report_snapshots", "taken_by"),
-    ("maint_report_snapshots", "approved_by"),
-    ("maint_consolidations", "recorded_by"),
-];
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots", "m20261209_000018_maintenance_fixes", "m20261210_000019_first_time_setup"];
 
 fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)
@@ -135,6 +93,19 @@ fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
 async fn rows_of<C: ConnectionTrait>(db: &C, table: &str) -> AppResult<Value> {
     // Table names come only from the fixed lists above.
     let row = db.query_one(stmt(&format!("SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS j FROM {table} x"), vec![])).await?;
+    Ok(row.and_then(|r| r.try_get::<Value>("", "j").ok()).unwrap_or(json!([])))
+}
+
+/// The accounts as history only: who they are, never how they sign in or what
+/// they may do (no password hash, permissions or sign-in state).
+async fn account_history<C: ConnectionTrait>(db: &C) -> AppResult<Value> {
+    let row = db
+        .query_one(stmt(
+            "SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'role', role, 'phone', phone,
+                    'username', username, 'assigned_area_ids', assigned_area_ids)), '[]'::jsonb) AS j FROM users",
+            vec![],
+        ))
+        .await?;
     Ok(row.and_then(|r| r.try_get::<Value>("", "j").ok()).unwrap_or(json!([])))
 }
 
@@ -179,7 +150,7 @@ pub async fn build(db: &DatabaseConnection, upload_dir: &Path) -> AppResult<Valu
     walk(upload_dir, upload_dir, &mut uploads).map_err(|e| AppError::bad(format!("Could not read the uploaded files: {e}")))?;
     Ok(json!({
         "format": FORMAT, "version": 1, "createdAt": Utc::now().to_rfc3339(), "schema": schema(db).await?,
-        "users": rows_of(db, "users").await?, "tables": tables,
+        "users": account_history(db).await?, "tables": tables,
         "workforce": workforce::export(db).await?, "uploads": uploads,
     }))
 }
@@ -197,7 +168,10 @@ fn safe_path(base: &Path, rel: &str) -> Option<PathBuf> {
 #[derive(serde::Serialize)]
 pub struct Restored {
     pub tables: Vec<(String, usize)>,
+    /// Package accounts not found here, added deactivated with no password (history only).
     pub accounts_added: usize,
+    /// Of those, how many took a new username because theirs was taken here.
+    pub accounts_renamed: usize,
     pub workers: usize,
     pub files: usize,
 }
@@ -214,51 +188,52 @@ pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> 
         return Err(AppError::bad("This package was made by a different version of SiteMonitor. Update both machines to the same version first."));
     }
     let txn = db.begin().await?;
-    // Accounts: keep every local one; match package ones by id, then username.
+    // Accounts never bring sign-in access. One with a local account's id stays
+    // as it is here (only its zones come with the restored map); any other is
+    // added deactivated, with no password and no permission changes, under its
+    // own id so its records keep their names. Nothing is matched by username.
     let local = txn.query_all(stmt("SELECT id, lower(username) AS username FROM users", vec![])).await?;
-    let by_id: Vec<Uuid> = local.iter().filter_map(|r| r.try_get("", "id").ok()).collect();
-    let by_username: HashMap<String, Uuid> = local.iter().filter_map(|r| Some((r.try_get::<String>("", "username").ok()?, r.try_get::<Uuid>("", "id").ok()?))).collect();
-    let mut map: HashMap<String, String> = HashMap::new();
-    let mut added = 0;
+    let local_ids: HashSet<Uuid> = local.iter().filter_map(|r| r.try_get("", "id").ok()).collect();
+    let mut taken: HashSet<String> = local.iter().filter_map(|r| r.try_get("", "username").ok()).collect();
+    let (mut added, mut renamed) = (0, 0);
     for u in pkg["users"].as_array().into_iter().flatten() {
-        let id = u["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| AppError::bad("The package has a damaged account."))?;
-        // Packages made before usernames carry an email: its first part is the username.
-        let mut u = u.clone();
-        if u.get("username").is_none() {
-            let from_email = u["email"].as_str().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
-            u["username"] = json!(from_email);
-        }
-        let u = &u;
-        let username = u["username"].as_str().unwrap_or("").to_lowercase();
-        if by_id.contains(&id) {
-            // Same account: its zones come with the restored map.
+        let damaged = || AppError::bad("The package has a damaged account.");
+        let id = u["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(damaged)?;
+        if local_ids.contains(&id) {
             txn.execute(stmt("UPDATE users SET assigned_area_ids = $2 WHERE id = $1", vec![id.into(), u["assigned_area_ids"].clone().into()])).await?;
-        } else if let Some(local_id) = by_username.get(&username) {
-            map.insert(id.to_string(), local_id.to_string());
-            txn.execute(stmt("UPDATE users SET assigned_area_ids = $2 WHERE id = $1", vec![(*local_id).into(), u["assigned_area_ids"].clone().into()])).await?;
-        } else {
-            txn.execute(stmt("INSERT INTO users SELECT * FROM jsonb_populate_record(NULL::users, $1)", vec![u.clone().into()])).await?;
-            added += 1;
+            continue;
         }
+        let role: shared::UserRole = serde_json::from_value(u["role"].clone()).map_err(|_| damaged())?;
+        // Packages made before usernames carry an email: its first part is the username.
+        let wanted = u["username"].as_str().map(str::to_string).unwrap_or_else(|| u["email"].as_str().unwrap_or("").split('@').next().unwrap_or("").to_string());
+        let wanted = match wanted.trim().to_lowercase() {
+            w if w.is_empty() => "former-account".to_string(),
+            w => w,
+        };
+        let username = (1..).map(|n: u32| if n == 1 { wanted.clone() } else { format!("{wanted}-{n}") }).find(|c| !taken.contains(c)).unwrap_or_default();
+        if username != wanted {
+            renamed += 1;
+        }
+        taken.insert(username.clone());
+        txn.execute(stmt(
+            "INSERT INTO users (id, name, role, phone, username, assigned_area_ids, is_active, password_hash, must_change_password, permission_overrides)
+             VALUES ($1, $2, $3, $4, $5, $6, FALSE, NULL, FALSE, '{}'::jsonb)",
+            vec![
+                id.into(),
+                u["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Former account").to_string().into(),
+                crate::convert::enc(&role).into(),
+                u["phone"].as_str().unwrap_or("").to_string().into(),
+                username.into(),
+                (if u["assigned_area_ids"].is_array() { u["assigned_area_ids"].clone() } else { json!([]) }).into(),
+            ],
+        ))
+        .await?;
+        added += 1;
     }
     txn.execute_unprepared(&format!("TRUNCATE {}", TABLES.iter().rev().cloned().collect::<Vec<_>>().join(", "))).await?;
     let mut report = vec![];
     for t in TABLES {
-        let mut rows = pkg["tables"][*t].as_array().cloned().unwrap_or_default();
-        for (_, col) in USER_REFS.iter().filter(|(table, _)| table == t) {
-            for r in rows.iter_mut() {
-                let remapped = match &r[*col] {
-                    Value::String(from) => map.get(from.as_str()).map(|to| json!(to)),
-                    Value::Array(items) => Some(Value::Array(
-                        items.iter().map(|v| v.as_str().and_then(|from| map.get(from)).map(|to| json!(to)).unwrap_or_else(|| v.clone())).collect(),
-                    )),
-                    _ => None,
-                };
-                if let Some(v) = remapped {
-                    r[*col] = v;
-                }
-            }
-        }
+        let rows = pkg["tables"][*t].as_array().cloned().unwrap_or_default();
         if !rows.is_empty() {
             let columns = txn
                 .query_all(stmt(
@@ -304,7 +279,7 @@ pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> 
         std::fs::write(&path, bytes).map_err(|e| AppError::bad(e.to_string()))?;
         files += 1;
     }
-    Ok(Restored { tables: report, accounts_added: added, workers, files })
+    Ok(Restored { tables: report, accounts_added: added, accounts_renamed: renamed, workers, files })
 }
 
 #[cfg(test)]

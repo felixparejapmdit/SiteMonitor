@@ -50,15 +50,37 @@ async fn validate(state: &AppState, req: &SaveUserRequest, editing: Option<Uuid>
     Ok((name, role, phone, username, areas))
 }
 
+/// The administration permissions: whoever holds one can change other people's
+/// accounts, access or the whole estate.
+const ADMINISTRATION: [Permission; 3] = [Permission::ManagePeople, Permission::ManageAccess, Permission::ManageSettings];
+
+/// Whether `actor` may create, edit, reset or (de)activate an account whose
+/// permissions are `before` now and `after` afterwards. "Change access" is the
+/// top authority (it can grant anything, its holder included). Without it,
+/// "Add people" reaches only accounts with no administration permission and
+/// nothing the actor doesn't hold, so it can't mint or take over an admin.
+pub fn may_manage(actor: &User, before: &[Permission], after: &[Permission]) -> bool {
+    actor.can(Permission::ManageAccess) || before.iter().chain(after).all(|p| !ADMINISTRATION.contains(p) && actor.can(*p))
+}
+
+fn beyond_your_access() -> AppError {
+    AppError::forbidden(
+        "Only someone with \u{201c}Change access\u{201d} can add, change or reset an account with more access than yours, or an administrator.",
+    )
+}
+
 /// `POST /api/users` — add a person (Office Admin).
 pub async fn create(State(state): State<AppState>, me: CurrentUser, Json(req): Json<SaveUserRequest>) -> AppResult<Json<User>> {
     me.require(Permission::ManagePeople)?;
     let (name, role, phone, username, areas) = validate(&state, &req, None).await?;
+    if !may_manage(&me.0, &[], &convert::permissions(&AccessOverrides::default(), role)) {
+        return Err(beyond_your_access());
+    }
     let first = req.initial_password.clone().unwrap_or_default();
     if let Some(p) = password_problem(&first, &username) {
         return Err(AppError::bad(format!("First password: {p}")));
     }
-    let hash = auth::hash_blocking(first.trim().to_string()).await?;
+    let hash = auth::hash_blocking(first).await?;
     let saved = user::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(name),
@@ -72,6 +94,7 @@ pub async fn create(State(state): State<AppState>, me: CurrentUser, Json(req): J
         permission_overrides: Set(serde_json::json!({})),
         last_sign_in_at: Set(None),
         last_workspace: Set(None),
+        appearance: Set(serde_json::json!({})),
     }
     .insert(&state.db)
     .await?;
@@ -88,8 +111,11 @@ pub async fn update(
     Json(req): Json<SaveUserRequest>,
 ) -> AppResult<Json<User>> {
     me.require(Permission::ManagePeople)?;
-    let row = Users::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("person"))?;
     let (name, role, phone, username, areas) = validate(&state, &req, Some(id)).await?;
+    // One account change at a time, so two admins can't switch each other off at once.
+    let txn = state.db.begin().await?;
+    auth::lock_accounts(&txn).await?;
+    let row = Users::find_by_id(id).one(&txn).await?.ok_or_else(|| AppError::not_found("person"))?;
     let before = convert::user(row.clone());
     if id == me.0.id && (!req.is_active || role != before.role) {
         return Err(AppError::bad("You can't deactivate yourself or change your own role. Ask another Office Admin."));
@@ -103,7 +129,10 @@ pub async fn update(
         after.access = AccessOverrides::default();
     }
     after.permissions = convert::permissions(&after.access, role);
-    keep_an_access_admin(&state, &[after]).await?;
+    if id != me.0.id && !may_manage(&me.0, &before.permissions, &after.permissions) {
+        return Err(beyond_your_access());
+    }
+    keep_an_administrator(&txn, &[after]).await?;
     let mut a = row.into_active_model();
     if role_changed {
         a.permission_overrides = Set(serde_json::json!({}));
@@ -114,36 +143,42 @@ pub async fn update(
     a.username = Set(username);
     a.assigned_area_ids = Set(to_json(&areas));
     a.is_active = Set(req.is_active);
-    let saved = a.update(&state.db).await?;
+    let saved = a.update(&txn).await?;
     if role_changed {
         let msg = format!("Role changed from {} to {} (access reset to the role's defaults)", before.role.label(), role.label());
-        auth::audit(&state.db, me.0.id, id, &msg).await?;
+        auth::audit(&txn, me.0.id, id, &msg).await?;
     }
     if before.is_active != req.is_active {
-        auth::audit(&state.db, me.0.id, id, if req.is_active { "Account reactivated" } else { "Account deactivated and signed out" }).await?;
+        auth::audit(&txn, me.0.id, id, if req.is_active { "Account reactivated" } else { "Account deactivated and signed out" }).await?;
         if !req.is_active {
-            auth::end_sessions(&state.db, id, None).await?;
+            auth::end_sessions(&txn, id, None).await?;
         }
     }
+    txn.commit().await?;
     state.hub.changed(&[DataScope::Users]).await;
     Ok(Json(convert::user(saved)))
 }
 
-/// At least one active person must keep "Change access", or nobody could fix
-/// access again. `replaced` are users as they would be after the change.
-async fn keep_an_access_admin(state: &AppState, replaced: &[User]) -> AppResult<()> {
-    let all: Vec<User> = Users::find().all(&state.db).await?.into_iter().map(convert::user).collect();
-    let ok = all
-        .iter()
-        .map(|u| replaced.iter().find(|r| r.id == u.id).unwrap_or(u))
-        .any(|u| u.is_active && u.can(Permission::ManageAccess));
-    if ok {
-        Ok(())
-    } else {
-        Err(AppError::bad(
-            "At least one active person must keep \u{201c}Change access\u{201d}, or nobody could manage access any more.",
-        ))
+/// An active person who can run the administration: add people, change
+/// access and change estate settings.
+fn administrator(u: &User) -> bool {
+    u.is_active && ADMINISTRATION.iter().all(|p| u.can(*p))
+}
+
+/// The last active administrator stays one, or nobody could run SiteMonitor's
+/// administration again. `replaced` are users as they would be after the
+/// change. Call it inside a transaction holding `auth::lock_accounts`.
+async fn keep_an_administrator(db: &impl ConnectionTrait, replaced: &[User]) -> AppResult<()> {
+    let all: Vec<User> = Users::find().all(db).await?.into_iter().map(convert::user).collect();
+    let after = all.iter().map(|u| replaced.iter().find(|r| r.id == u.id).unwrap_or(u));
+    // Only a change that removes the last one is refused, so an installation
+    // that already lacks one can still be fixed.
+    if all.iter().any(administrator) && !after.clone().any(administrator) {
+        return Err(AppError::bad(
+            "At least one active person must keep \u{201c}Add people & reset passwords\u{201d}, \u{201c}Change access\u{201d} and \u{201c}Change estate settings\u{201d}, or nobody could run the administration any more.",
+        ));
     }
+    Ok(())
 }
 
 /// `POST /api/users/{id}/reset-password` — issues a one-time password and signs the person out.
@@ -157,6 +192,11 @@ pub async fn reset_password(
         return Err(AppError::bad("To change your own password, use \u{201c}Change password\u{201d} in your account menu."));
     }
     let row = Users::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("person"))?;
+    // A reset hands over the account, so it is held to the same limits as an edit.
+    let target = convert::user(row.clone());
+    if !may_manage(&me.0, &target.permissions, &target.permissions) {
+        return Err(beyond_your_access());
+    }
     let temporary_password = auth::temporary_password();
     let mut a = row.into_active_model();
     a.password_hash = Set(Some(auth::hash_blocking(temporary_password.clone()).await?));
@@ -212,9 +252,11 @@ pub async fn save_access(
     Json(req): Json<SaveAccessRequest>,
 ) -> AppResult<Json<AccessMatrixResponse>> {
     me.require(Permission::ManageAccess)?;
+    let txn = state.db.begin().await?;
+    auth::lock_accounts(&txn).await?;
     let mut planned: Vec<(User, String)> = vec![];
     for c in &req.changes {
-        let row = Users::find_by_id(c.user_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("person"))?;
+        let row = Users::find_by_id(c.user_id).one(&txn).await?.ok_or_else(|| AppError::not_found("person"))?;
         let before = convert::user(row);
         let mut access = c.access.normalized(before.role);
         // While the Clinic module is off its permission can't be seen or changed:
@@ -257,8 +299,7 @@ pub async fn save_access(
     if planned.is_empty() {
         return Ok(Json(matrix(&state).await?));
     }
-    keep_an_access_admin(&state, &planned.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>()).await?;
-    let txn = state.db.begin().await?;
+    keep_an_administrator(&txn, &planned.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>()).await?;
     for (u, summary) in &planned {
         txn.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -275,7 +316,61 @@ pub async fn save_access(
 
 #[cfg(test)]
 mod tests {
-    use super::username_ok;
+    use super::{administrator, may_manage, username_ok};
+    use shared::access::AccessOverrides;
+    use shared::{Permission, User, UserRole};
+
+    fn person(role: UserRole, granted: Vec<Permission>, revoked: Vec<Permission>) -> User {
+        let access = AccessOverrides { granted, revoked };
+        User {
+            id: uuid::Uuid::nil(),
+            name: String::new(),
+            role,
+            phone: String::new(),
+            username: String::new(),
+            assigned_area_ids: vec![],
+            is_active: true,
+            permissions: access.effective(role),
+            access,
+            must_change_password: false,
+            last_sign_in_at: None,
+            last_workspace: None,
+            appearance: Default::default(),
+        }
+    }
+
+    #[test]
+    fn add_people_alone_cannot_reach_an_administrator() {
+        use Permission::*;
+        use UserRole::*;
+        let admin = person(OfficeAdmin, vec![], vec![]);
+        let clerk = person(SiteMonitor, vec![ManagePeople], vec![]);
+        let monitor = person(SiteMonitor, vec![], vec![]);
+        let office = |p: &User| p.permissions.clone();
+        let office_defaults = office(&admin);
+
+        // The full administrator may do anything, including adding another administrator.
+        assert!(may_manage(&admin, &[], &office_defaults));
+        assert!(may_manage(&admin, &office_defaults, &office_defaults));
+
+        // "Add people" without "Change access": ordinary staff only.
+        assert!(may_manage(&clerk, &[], &office(&monitor)), "a Site Monitor within the clerk's own access");
+        assert!(!may_manage(&clerk, &[], &office_defaults), "creating an Office Admin");
+        assert!(!may_manage(&clerk, &office(&monitor), &office_defaults), "promoting a Site Monitor");
+        assert!(!may_manage(&clerk, &office_defaults, &office_defaults), "resetting an administrator's password");
+        assert!(!may_manage(&clerk, &office(&clerk), &office(&clerk)), "taking over another people manager");
+        let owner = person(VipClient, vec![], vec![]);
+        assert!(!may_manage(&clerk, &[], &office(&owner)), "access the clerk doesn't hold");
+
+        // An Office Admin whose "Change access" was removed is held to the same limits.
+        let limited = person(OfficeAdmin, vec![], vec![ManageAccess]);
+        assert!(!may_manage(&limited, &[], &office_defaults));
+        assert!(may_manage(&limited, &[], &office(&monitor)));
+
+        assert!(administrator(&admin));
+        assert!(!administrator(&limited));
+        assert!(!administrator(&User { is_active: false, ..admin.clone() }));
+    }
 
     #[test]
     fn usernames() {

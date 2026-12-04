@@ -296,7 +296,11 @@ pub fn can_see_report(user: &User, report: &DecisionAlert) -> bool {
 
 /// Minimum rules for a password; `None` when it's acceptable.
 pub fn password_problem(password: &str, username: &str) -> Option<&'static str> {
-    let p = password.trim();
+    let p = password;
+    // Never trimmed silently: a pasted space would make the password fail at sign-in.
+    if p.trim() != p {
+        return Some("Don't start or end the password with a space.");
+    }
     if p.chars().count() < 8 {
         return Some("Use at least 8 characters.");
     }
@@ -396,6 +400,7 @@ mod tests {
                 must_change_password: false,
                 last_sign_in_at: None,
                 last_workspace: None,
+                appearance: Default::default(),
             }
         };
         let (ana, jun, office, owner) =
@@ -435,6 +440,8 @@ mod tests {
         assert!(password_problem("aaaaaaaaaaaa", "").is_some());
         assert!(password_problem("ana@estate.ph", "ana@estate.ph").is_some());
         assert!(password_problem("correct horse battery", "ana@estate.ph").is_none());
+        assert!(password_problem("correct horse battery ", "").is_some(), "a trailing space is refused, not trimmed");
+        assert!(password_problem(" correct horse battery", "").is_some());
     }
 
     #[test]

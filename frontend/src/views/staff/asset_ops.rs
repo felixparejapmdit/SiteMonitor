@@ -666,7 +666,7 @@ fn EquipmentDialog(asset: Option<Asset>, zones: Vec<FlatArea>, on_close: EventHa
                 }
                 if id.is_some() {
                     label { class: "flex items-start gap-3 text-sm cursor-pointer",
-                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-[#064e3b]", "data-testid": "equip-in-use", checked: in_use(), onchange: move |e| in_use.set(e.checked()) }
+                        input { r#type: "checkbox", class: "w-4 h-4 mt-0.5 accent-accent", "data-testid": "equip-in-use", checked: in_use(), onchange: move |e| in_use.set(e.checked()) }
                         span {
                             span { class: "font-medium", "In use" }
                             span { class: "block text-muted", "Untick to retire it. It leaves the lists but stays in past records and movements." }

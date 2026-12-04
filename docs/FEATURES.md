@@ -33,12 +33,18 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 
 ## 2. Sign-in and accounts
 
-- Username and password sign-in. Passwords are hashed with Argon2.
+- **First-time setup:** a new installation has no accounts. Its first screen creates the first Office Admin, authorized by a one-time setup code that the server writes to `setup-code.txt` beside the uploads folder. The code is never logged or stored in the database, lasts an hour and works once. Setup is atomic (exactly one administrator, even under concurrent requests), never reopens, and in production is accepted only over HTTPS. Each installation has its own accounts; none are in Git.
+- Username and password sign-in. Passwords are hashed with Argon2 and are never trimmed silently: a leading or trailing space is refused.
 - Server-side sessions last 14 days, using an HttpOnly cookie or a Bearer token.
 - After 5 wrong passwords, that username is locked for 15 minutes.
-- **People** page (admin): add, edit, deactivate and reset passwords. A reset forces a new password at next sign-in and signs the person out everywhere.
-- Command line: `set-password`, `reset`, `reset-sample`, `audit-data`, `parity-check`.
-- Demo mode (`SITEMONITOR_DEMO=1`) lists the accounts on the sign-in page.
+- **People** page (admin): add people, other Office Admins included; edit, deactivate and reset passwords. A reset forces a new password at next sign-in and signs the person out everywhere.
+- **Administrator boundary:** only "Change access" can add, promote, reset or switch off an administrator, or anyone with more access than the actor. "Add people" alone manages ordinary staff within its own access. The last active person holding all three administration permissions can't lose them, and concurrent account changes are serialized.
+- The full team list (usernames, access, sign-in times) is only for people who manage people or access. Everyone else sees names, roles, phones and zones.
+- Private photos and maps are never reused from the browser's HTTP cache without asking the server, and the offline copies are cleared at sign-out.
+- Backup packages carry accounts as history only. Restoring one never grants sign-in: unknown accounts are added deactivated, with no password and no extra access.
+- Command line: `set-password`, `reset` (a fresh install: no accounts), `reset-sample` (the sample estate with four demo accounts, refused in production), `audit-data`, `parity-check`.
+- Demo mode (`SITEMONITOR_DEMO=1`) lists the demo accounts on the sign-in page. Normal start-up never creates accounts.
+- `scripts\scratch-windows.ps1`: an isolated scratch installation (its own database, port 8739, uploads and key) for trying first-time setup without touching real data.
 
 ## 3. Estate side
 
@@ -150,6 +156,7 @@ Five Service 5 screens run inside SiteMonitor: Departments, Overnight Duty, OT C
 - **Quick search (Ctrl+K / ⌘K)** on every page, including the Service 5 screens: pages, tabs and people (by name, A#, trade or group).
 - **Phones:** bottom bar with four pages plus More, and a slide-out menu. Desktop, tablet and phone layouts are all tested.
 - **PWA:** install to the home screen and work offline. Saves made offline are queued and sent when the signal returns; the queue is encrypted on HTTPS or localhost.
+- **Two interface designs (Settings → Appearance, everyone, per account):** SiteMonitor Classic, the default, or macOS Golden Gate (system colours and type, capsule controls, light, dark or auto, and an optional desktop-style window on wide screens). Switching only changes attributes on the page root, so it is instant: no reload, remount or data request, and nothing typed is lost. The stored look is painted before the app loads. All pages share one set of colour tokens and components; see `docs/design-system/DESIGN_SYSTEM.md`.
 
 ## 7. Data, privacy and backups
 
@@ -210,7 +217,7 @@ Switched on in **Access > Modules** (off by default; while off, everything above
 
 - **Permissions:** 16 more (43 in all): AccessConstruction, AccessMaintenance, and 14 maintenance permissions that are off by default for every role and can never be given to the owner. Site Monitors see only their zones.
 - **Automations:** while the module is on, an alert check every 5 minutes and maintenance snapshots at 06:00 and 18:00 (plus weekly on Mondays and monthly on the 1st). The jobs in section 8 are unchanged.
-- **Tests:** specs 24 to 34 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, the readiness audit fixes, and every Maintenance page and tab opened from the sidebar by the Office Admin, a Site Monitor and the owner); 71 Rust unit tests.
+- **Tests:** specs 24 to 34 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, the readiness audit fixes, and every Maintenance page and tab opened from the sidebar by the Office Admin, a Site Monitor and the owner); spec 35 for first-time setup, the administrator boundary, restore without sign-in and private-file caching; spec 36 for both interface designs on every route; 76 Rust unit tests.
 - **Operating it:** [maintenance/RUNBOOK.md](maintenance/RUNBOOK.md) (grants, upgrade, rollback, backups, pilot, open decisions). Progress and verification: [maintenance/PROGRESS.md](maintenance/PROGRESS.md).
 
 ---

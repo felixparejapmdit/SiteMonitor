@@ -321,7 +321,7 @@ pub fn Encoder() -> Element {
                                         input { class: "field h-9", list: "enc-projects", placeholder: "Common project", "data-testid": "enc-master-project", value: "{m_project}", oninput: move |e| m_project.set(e.value()) }
                                         input { class: "field h-9", placeholder: "Common task", "data-testid": "enc-master-task", value: "{m_task}", oninput: move |e| m_task.set(e.value()) }
                                         button { class: "btn-primary h-9", "data-testid": "enc-fill", onclick: { let mut fill = fill.clone(); move |_| fill() }, "Fill group" kbd { class: "ml-1 text-[10px] opacity-70", "Alt+A" } }
-                                        label { class: "flex items-center gap-1.5 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-[#064e3b]", "data-testid": "enc-overwrite", checked: overwrite(), onchange: move |e| overwrite.set(e.checked()) } "Overwrite existing" }
+                                        label { class: "flex items-center gap-1.5 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "enc-overwrite", checked: overwrite(), onchange: move |e| overwrite.set(e.checked()) } "Overwrite existing" }
                                     }
                                 }
                                 div { class: "overflow-x-auto",

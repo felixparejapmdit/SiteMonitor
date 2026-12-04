@@ -62,7 +62,6 @@ jobs:
           umask 077
           {
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
-            echo "SITEMONITOR_ADMIN_PASSWORD=$(openssl rand -hex 20)"
             echo "SITEMONITOR_DATA_KEY=$(openssl rand -hex 32)"
             echo 'SITEMONITOR_IMAGE=sitemonitor:ci'
             echo 'SITEMONITOR_BIND_IP=127.0.0.1'
@@ -74,7 +73,9 @@ jobs:
           docker compose -p sitemonitor-ci --project-directory dist/nas --env-file "$RUNNER_TEMP/sitemonitor.env" -f dist/nas/docker-compose.yml config --quiet
           docker compose -p sitemonitor-ci --project-directory dist/nas --env-file "$RUNNER_TEMP/sitemonitor.env" -f dist/nas/docker-compose.yml up -d
       - name: Smoke-test Rust, WebAssembly, production bootstrap, and readiness
-        run: python3 scripts/smoke-nas.py --url http://127.0.0.1:8737 --env-file "$RUNNER_TEMP/sitemonitor.env" --web-dir dist/nas/web
+        run: >-
+          python3 scripts/smoke-nas.py --url http://127.0.0.1:8737 --env-file "$RUNNER_TEMP/sitemonitor.env" --web-dir dist/nas/web
+          --setup-code-command "docker compose -p sitemonitor-ci --project-directory dist/nas --env-file $RUNNER_TEMP/sitemonitor.env -f dist/nas/docker-compose.yml exec -T app tail -n 1 /app/data/setup-code.txt"
       - name: Check timezone and unprivileged application process
         run: |
           docker compose -p sitemonitor-ci --project-directory dist/nas --env-file "$RUNNER_TEMP/sitemonitor.env" -f dist/nas/docker-compose.yml exec -T app sh -c 'test "$(date +%z)" = "+0800" && grep -q "^Uid:[[:space:]]*10001" /proc/1/status'

@@ -244,7 +244,9 @@ class ConfigurationTests(unittest.TestCase):
         args = argparse.Namespace(app_port=8737, bind_ip="0.0.0.0", secure_cookies=False)
         environments = [dict(line.split("=", 1) for line in nas.generated_environment(args, "sitemonitor:test").splitlines()
                              if line and not line.startswith("#")) for _ in range(2)]
-        for key, minimum in (("POSTGRES_PASSWORD", 32), ("SITEMONITOR_ADMIN_PASSWORD", 24)):
+        # No bootstrap admin password: the first administrator comes from first-time setup.
+        self.assertNotIn("SITEMONITOR_ADMIN_PASSWORD", environments[0])
+        for key, minimum in (("POSTGRES_PASSWORD", 32),):
             self.assertGreaterEqual(len(environments[0][key]), minimum)
             self.assertRegex(environments[0][key], r"^[A-Za-z0-9_-]+$")
             self.assertNotEqual(environments[0][key], environments[1][key])
