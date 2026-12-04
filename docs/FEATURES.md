@@ -210,7 +210,7 @@ Switched on in **Access > Modules** (off by default; while off, everything above
 
 - **Permissions:** 16 more (43 in all): AccessConstruction, AccessMaintenance, and 14 maintenance permissions that are off by default for every role and can never be given to the owner. Site Monitors see only their zones.
 - **Automations:** while the module is on, an alert check every 5 minutes and maintenance snapshots at 06:00 and 18:00 (plus weekly on Mondays and monthly on the 1st). The jobs in section 8 are unchanged.
-- **Tests:** specs 24 to 33 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, and the readiness audit fixes); 71 Rust unit tests.
+- **Tests:** specs 24 to 34 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, the readiness audit fixes, and every Maintenance page and tab opened from the sidebar by the Office Admin, a Site Monitor and the owner); 71 Rust unit tests.
 - **Operating it:** [maintenance/RUNBOOK.md](maintenance/RUNBOOK.md) (grants, upgrade, rollback, backups, pilot, open decisions). Progress and verification: [maintenance/PROGRESS.md](maintenance/PROGRESS.md).
 
 ---

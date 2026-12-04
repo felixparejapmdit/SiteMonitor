@@ -495,3 +495,4 @@ Still open:
 | After the second review's fixes: `14` (backup) and `24` to `33` | **53/53 passed**, including the new tests: a pre-upgrade package restores, an alert that comes back is live and unacknowledged again, text is refused for a limited parameter, and a duplicate concern isn't a recurrence |
 | Migration rehearsal including `000018` | Passed (see above) |
 | Full regression on the committed Phase 7 build (`6724715`) | **213/213 passed** (40.7 min, Chromium and WebKit) |
+| 2026-12-04: specs `24` to `34` on the sample estate, in a scratch database (`sitemonitor_e2e`, server on port 8738) so the live data was untouched | **52/52 passed** (1.5 min, Chromium). The new spec `34` opens all 8 Maintenance pages and their 12 tabs as the Office Admin, the 4 shared pages in the Maintenance workspace, the 7 pages a Site Monitor's grants allow, and checks the owner sees none: no script error, console error, failed request or error message on any of them |
