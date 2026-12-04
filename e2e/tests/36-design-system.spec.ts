@@ -319,8 +319,11 @@ test("Auto follows the device, and the desktop window appears only on wide scree
   await settle(page);
   expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).not.toBe("rgb(30, 30, 30)"); // the wallpaper
   expect(await page.evaluate(() => getComputedStyle(document.querySelector("main")!).color)).toBe("rgb(221, 221, 221)");
+  const sidebar = () => page.evaluate(() => getComputedStyle(document.querySelector("[data-testid=sidebar]")!).backgroundColor);
+  expect(await sidebar()).toBe("rgb(50, 50, 50)");
   await page.emulateMedia({ colorScheme: "light" });
   expect(await page.evaluate(() => getComputedStyle(document.querySelector("main")!).color)).toBe("rgb(38, 38, 38)");
+  expect(await sidebar()).toBe("rgb(251, 251, 251)"); // near-white, like the Golden Gate reference
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".app-shell")!).borderRadius)).toBe("12px");
   mkdirSync(join(OUT, "golden-gate-desktop-window"), { recursive: true });
   await page.screenshot({ path: join(OUT, "golden-gate-desktop-window", "home.png") });

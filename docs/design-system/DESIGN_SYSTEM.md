@@ -45,6 +45,7 @@ The values come from the Golden Gate design system's tokens, which are Apple's p
 ## Extensions and deviations (documented on purpose)
 
 - **Text colours use Apple's increased-contrast variants** (`--c-accent-ink` `#0040dd` / `#409cff`, tag text such as `#248a3d`, `#c93400`, `#d70015`). The plain system colours as small text on white fall below WCAG AA (system blue is about 4.0 : 1). Fills and accents keep the plain system colours.
+- **The sidebar is near-white `#fbfbfb` in light** (as in the Golden Gate reference), separated from the content by the hairline; in dark it keeps the window grey `#323232`. `--c-sidebar` stays `#ececec` because it also fills insets, table group rows and the sign-in background, which would vanish on white.
 - **Type sizes are SiteMonitor's.** Golden Gate's 13 pt body suits a desktop app, but SiteMonitor runs on phones in the field. The family changes to SF Pro (or the platform's system font), not the scale.
 - **Liquid Glass only on floating controls** (`.glass`, over maps). Sidebars, headers and lists use solid window and content colours, so scrolling, typing and the map stay smooth on integrated graphics. With `prefers-reduced-transparency` the glass becomes solid.
 - **Desktop-style window**: an original CSS gradient wallpaper; no photographs are bundled. The traffic lights are decoration (the browser keeps its own window controls). Only Golden Gate on screens at least 1,024 px wide; phones, tablets and Classic always use the full screen.

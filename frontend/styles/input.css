@@ -296,6 +296,7 @@ html[data-design="golden-gate"] {
   --gg-focus-ring: rgb(0 122 255 / .5);
   --gg-press: cubic-bezier(.3, 1.4, .5, 1);
   --gg-red: 255 59 48;
+  --gg-sidebar: 251 251 251;      /* sidebar #fbfbfb, as in the Golden Gate reference */
   --c-page: 255 255 255;          /* content background */
   --c-surface: 255 255 255;
   --c-sidebar: 236 236 236;       /* window background #ececec */
@@ -325,6 +326,7 @@ html[data-design="golden-gate"][data-appearance="dark"] {
   --gg-glass-shadow: 0 1px 2px rgb(0 0 0 / .3), 0 6px 20px rgb(0 0 0 / .3);
   --gg-focus-ring: rgb(10 132 255 / .5);
   --gg-red: 255 69 58;
+  --gg-sidebar: 50 50 50;         /* dark keeps the window grey */
   --c-page: 30 30 30;             /* content background #1e1e1e */
   --c-surface: 38 38 38;          /* raised content #262626 */
   --c-sidebar: 50 50 50;          /* window background #323232 */
@@ -356,6 +358,7 @@ html[data-design="golden-gate"][data-appearance="dark"] {
     --gg-glass-shadow: 0 1px 2px rgb(0 0 0 / .3), 0 6px 20px rgb(0 0 0 / .3);
     --gg-focus-ring: rgb(10 132 255 / .5);
     --gg-red: 255 69 58;
+    --gg-sidebar: 50 50 50;
     --c-page: 30 30 30;
     --c-surface: 38 38 38;
     --c-sidebar: 50 50 50;
@@ -411,7 +414,9 @@ html[data-design="golden-gate"] .glass {
   box-shadow: var(--gg-glass-highlight), 0 0 0 .5px var(--gg-glass-edge), var(--gg-glass-shadow);
 }
 
-/* Sidebar: flush rows, a quiet selection, symbols tinted with the accent. */
+/* Sidebar: near-white (not the grey --c-sidebar, which insets and table rows
+   still use), flush rows, a quiet selection, symbols tinted with the accent. */
+html[data-design="golden-gate"] :is([data-testid="sidebar"], #mobile-drawer aside) { background: rgb(var(--gg-sidebar)); }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link, .nav-parent) { border-radius: 8px; }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link, .nav-parent):hover { background: var(--gg-fill); }
 html[data-design="golden-gate"] :is(.nav-link, .nav-sub-link).active { background: var(--gg-fill-strong); color: rgb(var(--c-ink)); }

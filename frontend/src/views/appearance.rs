@@ -107,7 +107,7 @@ pub fn AppearanceSettings() -> Element {
 fn DesignPreview(design: InterfaceDesign) -> Element {
     let (frame, side, accent, radius) = match design {
         InterfaceDesign::Classic => ("#ffffff", "#f7f7f5", "#064e3b", "8px"),
-        InterfaceDesign::GoldenGate => ("#ffffff", "#ececec", "#007aff", "12px"),
+        InterfaceDesign::GoldenGate => ("#ffffff", "#fbfbfb", "#007aff", "12px"),
     };
     rsx! {
         div {
