@@ -58,7 +58,7 @@ def main():
 
     status, headers, body = request(args.url, "/")
     assert status == 200 and "text/html" in headers.get("Content-Type", "")
-    assert b"SiteMonitor" in body, "The compiled frontend must be served"
+    assert b"Service 5 Management" in body, "The compiled frontend must be served"
     wasm = next(args.web_dir.rglob("*.wasm"))
     status, headers, body = request(args.url, "/" + wasm.relative_to(args.web_dir).as_posix())
     assert status == 200 and body.startswith(b"\x00asm"), "The real WebAssembly bundle must be served"
