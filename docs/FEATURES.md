@@ -99,10 +99,11 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 
 ### Workforce records tabs
 - **Dashboard:**
-  - Present / absent counts.
-  - Frequent Absentees (with contacts and leaders).
-  - **Tonight's Duty Roster** in 2 columns, with previous / today / next night.
-  - Stale Task Alerts, deployment tiers, housing.
+  - Total active, present on site, absent and on pass.
+  - Birthday Celebrants of the next 7 days, in one row with photos.
+  - Frequent Absentees (with contacts and leaders) beside **Tonight's Duty Roster** (2 columns, previous / today / next night).
+  - Stale Task Alerts on their own row.
+  - Today's status, where people are, and absences over the last 14 days.
 - **Assignments:** today's assignments with photos, Generate Forms (job orders), Print Reports.
 - **Departments:** Service 5's own screen.
 - **ID Cards:** print selected cards, generate list.
@@ -202,7 +203,7 @@ The admin can run any job on demand through `POST /api/admin/jobs/{job}/run`.
 
 ## 11. Construction and Maintenance workspaces (added 2026-12-02, branch `feature/workspaces`)
 
-Switched on in **Access > Modules** (off by default; while off, everything above is unchanged). Each person sees the workspaces they're allowed and switches between them; Construction keeps every page, report and job listed above.
+Switched on in **Access > Modules** (off by default; while off, everything above is unchanged). Each person sees the workspaces they're allowed and switches between them; Construction keeps every page, report and job listed above. Workforce records and Operations belong to Construction: Maintenance's sidebar and quick search leave them out, a link to either opens Construction, and switching to Maintenance from either goes to the overview.
 
 | Maintenance page | What it does |
 |---|---|

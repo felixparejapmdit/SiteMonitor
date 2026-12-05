@@ -5,76 +5,84 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::Duration;
+use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 use shared::api::*;
 use shared::*;
 use uuid::Uuid;
 
-use crate::api;
 use crate::components::ui::{EmptyState, Icon, Modal};
 use crate::services::sync::{self, Outcome};
 use crate::state::use_app;
 use crate::util;
 use crate::views::personnel::REFRESH as WORKERS_CHANGED;
-use crate::views::workforce_ops::{by_a_number, choice, f, name_of, new_id, s, s5print, save_record, today, use_records, use_workers, Field, Kind, RecordModal, Table};
+use crate::views::workforce_ops::{by_a_number, choice, f, name_of, new_id, s, s5print, save_record, today, use_records, use_workers, Field, Kind, RecordModal, Table, WorkerPhoto};
 
 // ---------------------------------------------------------------- dashboard
 
+/// Days until a birthday and the age then, if it is within the next 7 days (Service 5's
+/// "Birthday Celebrants": today counts; 29 February falls on 1 March in other years).
+pub(crate) fn celebrant(birthday: &str, today: NaiveDate) -> Option<(i64, i32)> {
+    let b = NaiveDate::parse_from_str(birthday.trim().get(..10)?, "%Y-%m-%d").ok()?;
+    let on = |y: i32| NaiveDate::from_ymd_opt(y, b.month(), b.day()).or_else(|| NaiveDate::from_ymd_opt(y, 3, 1));
+    let mut next = on(today.year())?;
+    if next < today {
+        next = on(today.year() + 1)?;
+    }
+    let days = (next - today).num_days();
+    (days <= 7).then_some((days, next.year() - b.year()))
+}
+
+/// The dashboard's head: the four counts, then this week's birthday celebrants in one row.
 #[component]
 pub fn DashboardTab() -> Element {
     let workers = use_workers();
-    let summary = use_resource(|| async {
-        let _ = WORKERS_CHANGED();
-        api::get::<WorkforceSummary>("/workforce/summary").await.unwrap_or_default()
-    });
-    let visits = use_records("visitations");
     let people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     let count = |st: WorkerStatus| people.iter().filter(|w| w.status == st).count();
-    let sm = summary.read().clone().unwrap_or_default();
-    let max = sm.trend.iter().map(|t| t.1 + t.2).max().unwrap_or(1).max(1);
-    let upcoming = visits.read().clone().unwrap_or_default().into_iter().filter(|v| s(v, "status") == "scheduled" && s(v, "date") >= today()).count();
-    let bar = |items: Vec<(String, u32)>| {
-        let top = items.iter().map(|i| i.1).max().unwrap_or(1).max(1);
-        rsx! {
-            ul { class: "space-y-1.5",
-                for (name, n) in items.into_iter().take(8) {
-                    li { key: "{name}", class: "text-sm",
-                        div { class: "flex justify-between", span { class: "truncate", "{name}" } span { class: "tabular text-muted", "{n}" } }
-                        div { class: "h-1.5 rounded bg-hover", div { class: "h-1.5 rounded bg-accent", style: "width: {n * 100 / top}%" } }
+    let today = chrono::Local::now().date_naive();
+    let mut celebrants: Vec<(Worker, i64, i32)> = people.iter().filter_map(|w| celebrant(&w.birthday, today).map(|(d, age)| (w.clone(), d, age))).collect();
+    celebrants.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    // (label, count, dot, text colour, border)
+    let kpis = [
+        ("Total active", people.len(), "bg-tag-blue-text", "text-ink", "border-line"),
+        ("Present on site", count(WorkerStatus::Present), "bg-tag-green-text", "text-tag-green-text", "border-tag-green-text/30"),
+        ("Absent", count(WorkerStatus::Absent), "bg-tag-red-text", "text-tag-red-text", "border-tag-red-text/30"),
+        ("On pass", count(WorkerStatus::OnPass), "bg-tag-amber-text", "text-tag-amber-text", "border-tag-amber-text/30"),
+    ];
+    rsx! {
+        div { class: "grid grid-cols-2 lg:grid-cols-4 gap-3", "data-testid": "wf-dashboard",
+            for (label, n, dot, tone, border) in kpis {
+                div { key: "{label}", class: "card px-4 py-3 {border}", "data-testid": "wf-kpi",
+                    p { class: "flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide {tone}",
+                        span { class: "w-2 h-2 rounded-full shrink-0 {dot}" }
+                        "{label}"
                     }
+                    p { class: "mt-1 text-3xl font-bold tabular {tone}", "{n}" }
                 }
             }
         }
-    };
-    rsx! {
-        div { class: "grid grid-cols-2 sm:grid-cols-5 gap-3", "data-testid": "wf-dashboard",
-            for (label, n) in [("Total active", people.len()), ("Present", count(WorkerStatus::Present)), ("Absent", count(WorkerStatus::Absent)), ("On pass", count(WorkerStatus::OnPass)), ("Visits coming up", upcoming)] {
-                div { key: "{label}", class: "card p-3", p { class: "text-xs text-muted", "{label}" } p { class: "text-2xl font-semibold tabular", "{n}" } }
-            }
-        }
-        div { class: "grid lg:grid-cols-3 gap-4",
-            section { class: "card p-4 space-y-2 lg:col-span-2",
-                p { class: "font-semibold", "Absent and on pass, last 14 days" }
-                if sm.trend.is_empty() { p { class: "text-sm text-muted", "No attendance changes logged yet." } }
-                div { class: "flex items-end gap-1 h-32", "data-testid": "wf-trend",
-                    for (d, a, p) in sm.trend.clone() {
-                        div { key: "{d}", class: "flex-1 flex flex-col justify-end", title: "{d}: {a} absent, {p} on pass",
-                            div { class: "bg-tag-amber-text/70 rounded-t", style: "height: {p * 120 / max}px" }
-                            div { class: "bg-tag-red-text/80", style: "height: {a * 120 / max}px" }
-                            p { class: "text-[10px] text-muted text-center tabular", {d.get(8..).unwrap_or_default().to_string()} }
+        // Hidden when nobody has a birthday this week, as in Service 5.
+        if !celebrants.is_empty() {
+            section { class: "card px-4 py-3 space-y-2", "data-testid": "wf-birthdays",
+                p { class: "font-semibold", "🎂 Birthday Celebrants " span { class: "text-sm font-normal text-muted", "(Next 7 Days)" } }
+                div { class: "flex gap-3 overflow-x-auto pb-1",
+                    for (w, days, age) in celebrants {
+                        // The cards share the row down to 10.5rem each, so five fit beside each other on a laptop; more scroll.
+                        div { key: "{w.id}", "data-testid": "wf-birthday",
+                            class: if days == 0 { "flex-1 basis-0 min-w-[10.5rem] max-w-[15rem] flex items-center gap-2 rounded-lg border border-tag-amber-text/40 bg-tag-amber-bg px-2.5 py-2" } else { "flex-1 basis-0 min-w-[10.5rem] max-w-[15rem] flex items-center gap-2 rounded-lg border border-tag-blue-text/25 bg-tag-blue-bg px-2.5 py-2" },
+                            WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 36 }
+                            div { class: "min-w-0",
+                                p { class: "text-[13px] font-semibold truncate", title: "{w.name}", "{w.name}" }
+                                p { class: "text-xs text-muted truncate", {if w.trade.is_empty() { format!("Turns {age}") } else { format!("{} • Turns {age}", w.trade) }} }
+                                span { class: if days == 0 { "mt-1 inline-block pill bg-surface text-tag-amber-text text-[11px] font-semibold" } else { "mt-1 inline-block pill bg-surface text-tag-blue-text text-[11px] font-semibold" },
+                                    {match days { 0 => "🎉 Today!".to_string(), 1 => "Tomorrow".to_string(), d => format!("In {d} days") }}
+                                }
+                            }
                         }
                     }
                 }
             }
-            section { class: "card p-4 space-y-2",
-                p { class: "font-semibold", "Birthdays this month" }
-                if sm.birthdays.is_empty() { p { class: "text-sm text-muted", "None this month." } }
-                for (n, b) in sm.birthdays.clone() { p { key: "{n}{b}", class: "text-sm flex justify-between", span { "{n}" } span { class: "text-muted tabular", {b.get(5..).unwrap_or_default().to_string()} } } }
-            }
-            section { class: "card p-4 space-y-2", p { class: "font-semibold", "Trades" } {bar(sm.trades.clone())} }
-            section { class: "card p-4 space-y-2", p { class: "font-semibold", "Departments" } {bar(sm.departments.clone())} }
         }
     }
 }
@@ -478,5 +486,23 @@ pub fn VisitGroupsTab() -> Element {
         if let Some((list, id, v)) = editing() {
             RecordModal { title: if list == "ministers" { "Minister".to_string() } else { "Visitation group".to_string() }, list, id, fields: if list == "ministers" { mfields.clone() } else { gfields.clone() }, initial: v, on_close: move |_| editing.set(None) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn birthday_celebrants_are_the_next_seven_days_like_service5() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let today = d("2026-12-05");
+        assert_eq!(celebrant("1990-12-05", today), Some((0, 36)));
+        assert_eq!(celebrant("1990-12-12", today), Some((7, 36)));
+        assert_eq!(celebrant("1990-12-13", today), None);
+        assert_eq!(celebrant("1990-12-04", today), None); // yesterday's is a year away
+        assert_eq!(celebrant("2000-01-02", d("2026-12-30")), Some((3, 27))); // over the new year
+        assert_eq!(celebrant("2000-02-29", d("2027-02-25")), Some((4, 27))); // 1 March in a common year
+        assert_eq!(celebrant("", today), None);
     }
 }

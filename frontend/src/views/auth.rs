@@ -47,7 +47,7 @@ pub fn LoginPage() -> Element {
 
     rsx! {
         AuthShell {
-            title: "Sign in to SiteMonitor",
+            title: "Sign in to Service 5 Management",
             subtitle: "Welcome back.",
             footer: "Forgot your password? Ask the Office Admin to reset it.",
             testid: "login-box",
@@ -124,7 +124,7 @@ fn AuthShell(title: String, subtitle: String, footer: String, testid: String, ch
                         "{footer}"
                     }
                 }
-                p { class: "text-center text-xs text-muted mt-6", "SiteMonitor · Estate operations" }
+                p { class: "text-center text-xs text-muted mt-6", "Service 5 Management · Estate operations" }
             }
         }
     }
@@ -174,7 +174,7 @@ fn SetupPage() -> Element {
 
     rsx! {
         AuthShell {
-            title: "Set up SiteMonitor",
+            title: "Set up Service 5 Management",
             subtitle: "Create the first administrator for this installation.",
             footer: "This screen appears only once. Add everyone else afterwards on the People page.",
             testid: "setup-box",
@@ -189,7 +189,7 @@ fn SetupPage() -> Element {
                     label { class: "label", r#for: "setup-code", "Setup code" }
                     input { id: "setup-code", class: "field h-11 font-mono tracking-wider", r#type: "text", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", required: true, autofocus: true,
                         "data-testid": "setup-code", placeholder: "XXXX-XXXX-XXXX-XXXX", value: "{code}", oninput: move |e| code.set(e.value()) }
-                    p { class: "hint", "On the server, open setup-code.txt in SiteMonitor's data folder (the server window says where). It works once and lasts an hour." }
+                    p { class: "hint", "On the server, open setup-code.txt in the app's data folder (the server window says where). It works once and lasts an hour." }
                 }
                 div {
                     label { class: "label", r#for: "setup-name", "Your full name" }

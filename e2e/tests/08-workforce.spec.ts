@@ -170,6 +170,6 @@ test("the downloaded backup is encrypted and imports back with its passphrase", 
   const res = await importFile(request, "back.agwcz", file, { passphrase: "team passphrase" });
   expect(res.ok(), await res.text()).toBeTruthy();
   const report = await res.json();
-  expect(report.detected).toBe("Encrypted SiteMonitor workforce backup");
+  expect(report.detected).toBe("Encrypted Service 5 Management workforce backup");
   expect(report.workers).toBe((await workers(request)).length);
 });

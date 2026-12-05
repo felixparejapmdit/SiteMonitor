@@ -35,7 +35,7 @@ impl ApiFail {
         match self {
             // Online but no answer means the SiteMonitor server is down or restarting, not the person's signal.
             ApiFail::Network if crate::util::navigator_online() => {
-                "Can't reach the SiteMonitor server right now. Nothing was saved. Please try again in a minute.".into()
+                "Can't reach the Service 5 Management server right now. Nothing was saved. Please try again in a minute.".into()
             }
             ApiFail::Network => "No connection right now. Please try again when you have signal.".into(),
             ApiFail::Server(_, m) => m.clone(),

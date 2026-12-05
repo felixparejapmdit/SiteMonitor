@@ -1,5 +1,5 @@
 //! The rest of Service 5's screens, merged after the audit: dashboard panels
-//! (tonight's duty, deployability, housing, open health episodes), residences
+//! (this week's absentees, tonight's duty, stale tasks), residences
 //! and housing, signatory bulk assignment, project group management, project
 //! roster history and person dossiers, visitations (schedule / history /
 //! coverage), visitation group members and monthly sheets, the overtime
@@ -49,19 +49,6 @@ fn date_of(d: &str) -> Option<NaiveDate> {
 }
 
 // ---------------------------------------------------------------- dashboard
-
-/// Service 5's deployability tiers (`getWorkerDeployability`).
-pub fn tier(w: &Worker) -> &'static str {
-    if w.status != WorkerStatus::Present {
-        "Off-site (absent or on pass)"
-    } else if w.deployable_to_jobsites {
-        "Job-site deployable"
-    } else if w.department == "Residential Only" {
-        "Residential only"
-    } else {
-        "Shops, garden and offices"
-    }
-}
 
 /// Absences per A# in [from, to] from the attendance log, keeping only more than 2 (Service 5's rule).
 fn frequent_absentees(log: &[Value], from: &str, to: &str) -> BTreeMap<String, usize> {
@@ -183,10 +170,6 @@ pub fn DashboardMore() -> Element {
     let workers = use_workers();
     let schedules = use_records("duty_schedules");
     let areas = use_records("duty_areas");
-    let clinic = app.can(Permission::ManageClinic);
-    let episodes = use_resource(move || async move {
-        if clinic { api::get::<Vec<Value>>("/workforce/records/health_events").await.unwrap_or_default() } else { vec![] }
-    });
     let people = active(&workers);
     let map = by_a_number(&people);
     let area_info: HashMap<String, (String, String)> = areas.read().clone().unwrap_or_default().iter().map(|a| (s(a, "id"), (s(a, "name"), s(a, "color")))).collect();
@@ -226,23 +209,6 @@ pub fn DashboardMore() -> Element {
     tonight.sort_by(|a, b| area_order(&a.1, &b.1));
     let columns = roster_columns(&tonight, 10);
     let can_duty = app.can(Permission::ManageDuty);
-    let mut tiers: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut housing: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for w in &people {
-        *tiers.entry(tier(w)).or_default() += 1;
-        let h = if !w.housing.is_empty() { w.housing.clone() } else if !w.residence.is_empty() { w.residence.clone() } else { "Not set".into() };
-        let e = housing.entry(h).or_default();
-        e.1 += 1;
-        if w.status == WorkerStatus::Present {
-            e.0 += 1;
-        }
-    }
-    let active_eps: Vec<Value> = episodes.read().clone().unwrap_or_default().into_iter().filter(|e| s(e, "status") != "cleared").collect();
-    let open = active_eps.len();
-    let mut by_diagnosis: BTreeMap<String, usize> = BTreeMap::new();
-    for e in &active_eps {
-        *by_diagnosis.entry(if s(e, "diagnosis").is_empty() { "Not recorded".into() } else { s(e, "diagnosis") }).or_default() += 1;
-    }
     // Service 5 stale tasks: present, on the same task for 3 days or more, alerts not turned off.
     let now = Local::now().date_naive();
     let stale: Vec<(Worker, i64)> = people
@@ -259,10 +225,10 @@ pub fn DashboardMore() -> Element {
     };
     rsx! {
         div { class: "grid gap-4",
-            FrequentAbsentees {}
-            // The roster (about two thirds) beside the stale-task alerts on wide screens; stacked below 1280 px.
+            // This week's absentees beside tonight's roster (wide enough for its two columns), as in Service 5; stacked below 1280 px.
             div { class: "grid gap-4 items-start xl:grid-cols-12", "data-testid": "wf-duty-row",
-                section { class: "card p-4 space-y-3 min-w-0 xl:col-span-8", "data-testid": "wf-tonight",
+                div { class: "min-w-0 xl:col-span-5", FrequentAbsentees {} }
+                section { class: "card p-4 space-y-3 min-w-0 xl:col-span-7", "data-testid": "wf-tonight",
                     p { class: "font-semibold", "Tonight's Duty Roster" }
                     div { class: "flex items-center justify-between gap-2",
                         p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "data-testid": "wf-tonight-date", "{duty_label}" }
@@ -309,33 +275,37 @@ pub fn DashboardMore() -> Element {
                         }
                     }
                 }
-                // Service 5's "Stale Task Alerts": present people on the same task for 3+ days.
-                section { class: "card p-4 space-y-3 min-w-0 xl:col-span-4", "data-testid": "wf-stale",
-                    div { class: "flex flex-wrap items-center gap-2",
-                        button { class: "flex items-center gap-2 font-semibold", "aria-expanded": stale_open(), "data-testid": "stale-toggle", onclick: move |_| stale_open.toggle(),
-                            span { class: "text-tag-red-text", "⚠" } "Stale Task Alerts" span { class: "text-muted", {if stale_open() { "⌄" } else { "›" }} }
-                        }
-                        span { class: "pill bg-tag-red-text text-white text-[11px]", "{stale.len()} Flagged" }
+            }
+            // Below it, stale tasks on their own row (a long list in columns).
+            // Service 5's "Stale Task Alerts": present people on the same task for 3+ days.
+            section { class: "card p-4 space-y-3 min-w-0", "data-testid": "wf-stale",
+                div { class: "flex flex-wrap items-center gap-2",
+                    button { class: "flex items-center gap-2 font-semibold", "aria-expanded": stale_open(), "data-testid": "stale-toggle", onclick: move |_| stale_open.toggle(),
+                        span { class: "text-tag-red-text", "⚠" } "Stale Task Alerts" span { class: "text-muted", {if stale_open() { "⌄" } else { "›" }} }
                     }
-                    p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "3+ days on same task" }
-                    if stale_open() {
-                        if !stale.is_empty() {
-                            // Service 5: mark everyone flagged at once, or dismiss the whole list.
-                            div { class: "flex flex-wrap gap-1",
-                                for (st, label, tone) in [(WorkerStatus::Present, "All Present", ""), (WorkerStatus::Absent, "All Absent", "text-tag-red-text"), (WorkerStatus::OnPass, "All Passes", "text-tag-amber-text")] {
-                                    button { key: "{label}", class: "btn-secondary h-7 px-2 text-xs {tone}", "data-testid": "stale-all-{st:?}",
-                                        onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move {
-                                            for w in list {
-                                                if let Err(e) = api::put::<_, Worker>(&format!("/workers/{}/status", w.id), &shared::api::WorkerStatusRequest { status: st, reason: String::new() }).await { return app.error(e.message()); }
-                                            }
-                                            *WORKERS_CHANGED.write() += 1;
-                                        } } }, "{label}" }
-                                }
-                                button { class: "btn-secondary h-7 px-2 text-xs text-tag-blue-text", "data-testid": "stale-dismiss-all",
-                                    onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move { for w in list { dismiss(w).await; } } } }, "Dismiss Page" }
+                    span { class: "pill bg-tag-red-text text-white text-[11px]", "{stale.len()} Flagged" }
+                }
+                p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "3+ days on same task" }
+                if stale_open() {
+                    if !stale.is_empty() {
+                        // Service 5: mark everyone flagged at once, or dismiss the whole list.
+                        div { class: "flex flex-wrap gap-1",
+                            for (st, label, tone) in [(WorkerStatus::Present, "All Present", ""), (WorkerStatus::Absent, "All Absent", "text-tag-red-text"), (WorkerStatus::OnPass, "All Passes", "text-tag-amber-text")] {
+                                button { key: "{label}", class: "btn-secondary h-7 px-2 text-xs {tone}", "data-testid": "stale-all-{st:?}",
+                                    onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move {
+                                        for w in list {
+                                            if let Err(e) = api::put::<_, Worker>(&format!("/workers/{}/status", w.id), &shared::api::WorkerStatusRequest { status: st, reason: String::new() }).await { return app.error(e.message()); }
+                                        }
+                                        *WORKERS_CHANGED.write() += 1;
+                                    } } }, "{label}" }
                             }
+                            button { class: "btn-secondary h-7 px-2 text-xs text-tag-blue-text", "data-testid": "stale-dismiss-all",
+                                onclick: { let list: Vec<Worker> = stale.iter().map(|x| x.0.clone()).collect(); move |_| { let list = list.clone(); async move { for w in list { dismiss(w).await; } } } }, "Dismiss Page" }
                         }
-                        if stale.is_empty() { p { class: "text-sm text-muted", "Nobody is stuck on an old task." } }
+                    }
+                    if stale.is_empty() { p { class: "text-sm text-muted", "Nobody is stuck on an old task." } }
+                    // A long list scrolls inside the card instead of stretching the row.
+                    div { class: "grid gap-x-6 gap-y-2 md:grid-cols-2 xl:grid-cols-3 max-h-72 overflow-y-auto",
                         for (w, days) in stale.iter().cloned() {
                             div { key: "{w.id}", class: "text-sm flex items-center gap-2 min-w-0",
                                 crate::views::workforce_ops::WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 }
@@ -345,22 +315,6 @@ pub fn DashboardMore() -> Element {
                             }
                         }
                     }
-                }
-            }
-        }
-        div { class: "grid lg:grid-cols-2 gap-4",
-            section { class: "card p-4 space-y-2", "data-testid": "wf-deploy",
-                p { class: "font-semibold", "Deployability today" }
-                for (t, n) in tiers { p { key: "{t}", class: "text-sm flex justify-between", span { "{t}" } span { class: "tabular", "{n}" } } }
-                if clinic {
-                    p { class: "text-sm flex justify-between pt-2 border-t border-line", span { "Open health episodes" } span { class: "tabular", "data-testid": "wf-health", "{open}" } }
-                    for (d, n) in by_diagnosis { p { key: "{d}", class: "text-xs text-muted flex justify-between pl-3", span { "{d}" } span { class: "tabular", "{n}" } } }
-                }
-            }
-            section { class: "card p-4 space-y-2", "data-testid": "wf-housing",
-                p { class: "font-semibold", "Housing" }
-                for (h, (p, t)) in housing.into_iter().take(10) {
-                    p { key: "{h}", class: "text-sm flex justify-between gap-2", span { class: "truncate", "{h}" } span { class: "tabular text-muted", "{p} of {t} present" } }
                 }
             }
         }

@@ -254,7 +254,7 @@ pub fn WorkspacesModule() -> Element {
             div { class: "flex-1 min-w-[16rem]",
                 p { class: "font-medium", "Construction and Maintenance workspaces" }
                 p { class: "text-sm text-muted",
-                    if on { "On: staff switch between Construction and Maintenance under the SiteMonitor name. Each person sees the workspaces the matrix gives them." } else { "Off: every page shows all work, as before. Records are still classified, and the review list is in Settings → Workspaces." }
+                    if on { "On: staff switch between Construction and Maintenance under the Service 5 Management name. Each person sees the workspaces the matrix gives them." } else { "Off: every page shows all work, as before. Records are still classified, and the review list is in Settings → Workspaces." }
                 }
             }
             button {

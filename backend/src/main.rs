@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("SiteMonitor is running at http://localhost:{port}");
+    tracing::info!("Service 5 Management is running at http://localhost:{port}");
     axum::serve(listener, app).await?;
     Ok(())
 }

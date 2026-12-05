@@ -78,7 +78,6 @@ test("deployability totals follow the checkbox independently of department", asy
   const people = (await (await request.get("/api/workers")).json()).filter((w: any) => !w.archived);
   const deployable = people.filter((w: any) => w.status === "Present" && w.deployable_to_jobsites).length;
   await openAs(page, "OfficeAdmin", "/workforce");
-  await expect(page.getByTestId("wf-deploy")).toContainText("Job-site deployable");
   await page.getByTestId("tab-Departments").click();
   const departments = page.frameLocator('[data-testid="s5-page-departments"]');
   await expect(departments.locator("#dist-deployability-banner")).toContainText(`${deployable} of ${people.length}`);
@@ -140,16 +139,20 @@ test("tonight's roster: 10 people per column, Service 5's area order, photos, on
   expect(await left.getByTestId("wf-tonight-person").first().evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
   // The person's photo beside the name.
   await expect(grid.getByTestId("wf-tonight-person").filter({ hasText: "Roster Photo" }).getByTestId("worker-photo")).toBeVisible();
-  // Beside the stale-task alerts on wide screens: about two thirds and one third, tops aligned.
-  const stale = page.getByTestId("wf-stale");
-  const [t, s] = [(await roster.boundingBox())!, (await stale.boundingBox())!];
-  expect(Math.abs(t.y - s.y)).toBeLessThanOrEqual(1);
-  expect(s.x).toBeGreaterThan(t.x + t.width);
-  expect(t.width / (t.width + s.width)).toBeGreaterThan(0.6);
+  // On wide screens, to the right of this week's absentees and the wider of the two, tops aligned; the stale-task alerts below both.
+  const [absentees, stale] = [page.getByTestId("wf-absentees"), page.getByTestId("wf-stale")];
+  const [a, t, s] = [(await absentees.boundingBox())!, (await roster.boundingBox())!, (await stale.boundingBox())!];
+  expect(Math.abs(t.y - a.y)).toBeLessThanOrEqual(1);
+  expect(t.x).toBeGreaterThan(a.x + a.width);
+  expect(t.width / (t.width + a.width)).toBeGreaterThan(0.55);
+  expect(s.y).toBeGreaterThan(Math.max(a.y + a.height, t.y + t.height));
+  // The stale-task alerts fill their own row.
+  expect(s.width).toBeGreaterThan(a.width + t.width);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(columns).toBe(1);
-  const [tp, sp] = [(await roster.boundingBox())!, (await stale.boundingBox())!];
-  expect(sp.y).toBeGreaterThanOrEqual(tp.y + tp.height); // stacked on phones
+  const [ap, tp, sp] = [(await absentees.boundingBox())!, (await roster.boundingBox())!, (await stale.boundingBox())!];
+  expect(tp.y).toBeGreaterThanOrEqual(ap.y + ap.height); // stacked on phones
+  expect(sp.y).toBeGreaterThanOrEqual(tp.y + tp.height);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
   await page.getByTestId("wf-tonight-next").click();
   await expect(roster).toContainText("No duty roster for this night.");

@@ -398,7 +398,7 @@ mod tests {
 
     fn w(name: &str, a: &str, birthday: &str) -> Worker {
         serde_json::from_value(serde_json::json!({
-            "id": Uuid::new_v4(), "a_number": a, "name": name, "phone": "", "trade": "", "department": "", "area": "", "project_group": "",
+            "id": Uuid::nil(), "a_number": a, "name": name, "phone": "", "trade": "", "department": "", "area": "", "project_group": "",
             "group_role": "", "status": "Present", "archived": false, "updated_at": chrono::Utc::now(), "birthday": birthday,
         }))
         .unwrap()

@@ -50,11 +50,17 @@ pub fn RosterModal(title: String, people: Vec<Worker>, on_close: EventHandler<()
     }
 }
 
-/// Service 5's dashboard charts: status donut, people by area and by
-/// department, each opening the roster behind it.
+/// Service 5's dashboard charts: status donut, people by area and the 14-day
+/// trend; areas and the donut open the roster behind them.
 #[component]
 pub fn DashboardCharts() -> Element {
     let workers = use_workers();
+    let summary = use_resource(|| async {
+        let _ = WORKERS_CHANGED();
+        api::get::<WorkforceSummary>("/workforce/summary").await.unwrap_or_default()
+    });
+    let sm = summary.read().clone().unwrap_or_default();
+    let max = sm.trend.iter().map(|t| t.1 + t.2).max().unwrap_or(1).max(1);
     let mut roster = use_signal(|| None::<(String, Vec<Worker>)>);
     let people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     let total = people.len().max(1) as f64;
@@ -80,7 +86,6 @@ pub fn DashboardCharts() -> Element {
         v
     };
     let areas = by(|w| &w.area);
-    let depts = by(|w| &w.department);
     let max_area = areas.first().map(|a| a.1.len()).unwrap_or(1).max(1);
     rsx! {
         div { class: "grid lg:grid-cols-3 gap-4", "data-testid": "wf-charts",
@@ -119,13 +124,16 @@ pub fn DashboardCharts() -> Element {
                     }
                 }
             }
-            section { class: "card p-4 space-y-1",
-                p { class: "font-semibold", "Departments" }
-                for (d, list) in depts.iter().cloned() {
-                    button { key: "{d}", class: "w-full flex justify-between text-sm hover:bg-hover rounded px-1 py-1", "data-testid": "wf-dept",
-                        onclick: { let d = d.clone(); let l = list.clone(); move |_| roster.set(Some((d.clone(), l.clone()))) },
-                        span { class: "truncate", "{d}" }
-                        span { class: "tabular text-muted", "{list.iter().filter(|w| w.status == WorkerStatus::Present).count()} / {list.len()} present" }
+            section { class: "card p-4 space-y-2",
+                p { class: "font-semibold", "Absent and on pass, last 14 days" }
+                if sm.trend.is_empty() { p { class: "text-sm text-muted", "No attendance changes logged yet." } }
+                div { class: "flex items-end gap-1 h-32", "data-testid": "wf-trend",
+                    for (d, a, p) in sm.trend.clone() {
+                        div { key: "{d}", class: "flex-1 flex flex-col justify-end", title: "{d}: {a} absent, {p} on pass",
+                            div { class: "bg-tag-amber-text/70 rounded-t", style: "height: {p * 120 / max}px" }
+                            div { class: "bg-tag-red-text/80", style: "height: {a * 120 / max}px" }
+                            p { class: "text-[10px] text-muted text-center tabular", {d.get(8..).unwrap_or_default().to_string()} }
+                        }
                     }
                 }
             }

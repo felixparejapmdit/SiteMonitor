@@ -3,7 +3,7 @@ name = "frontend"
 default_platform = "web"
 
 [web.app]
-title = "SiteMonitor — Estate Operations"
+title = "Service 5 Management — Estate Operations"
 
 [web.watcher]
 reload_html = true

@@ -12,10 +12,12 @@ test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
 
 const soon = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+// The local date n days from now (YYYY-MM-DD), as the app counts days.
+const localDay = (n: number) => { const d = new Date(Date.now() + n * 86_400_000); return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 10); };
 const BACKUP = {
   version: 11,
   workers: [
-    { aNumber: "201", name: "Hall Worker One", area: "Hall Area", projectGroup: "Team H", groupRole: "Katiwala", trade: "Mason", dailyStatus: "Present", workResidence: "Bunk House 1", birthday: `1990${new Date().toISOString().slice(4, 8)}15` },
+    { aNumber: "201", name: "Hall Worker One", area: "Hall Area", projectGroup: "Team H", groupRole: "Katiwala", trade: "Mason", dailyStatus: "Present", workResidence: "Bunk House 1", birthday: `1990${localDay(3).slice(4)}` },
     { aNumber: "202", name: "Hall Worker Two", area: "Hall Area", projectGroup: "Team H", trade: "Mason", dailyStatus: "Present", workResidence: "Bunk House 1" },
     { aNumber: "203", name: "Garden Worker", area: "Garden Area", projectGroup: "Team G", trade: "Gardener", dailyStatus: "Present", workResidence: "Bunk House 2" },
   ],
@@ -100,7 +102,12 @@ test("profile editor: personal details, health fields and a photo", async ({ pag
 test("dashboard, tomorrow's assignments, and bulk update by pasted names", async ({ page, request }) => {
   await openAs(page, "OfficeAdmin", "/workforce");
   await expect(page.getByTestId("wf-dashboard")).toContainText("Total active");
-  await expect(page.getByText("Hall Worker One").first()).toBeVisible(); // this month's birthday
+  await expect(page.getByTestId("wf-kpi")).toHaveText([/Total active\s*\d+/, /Present on site\s*\d+/, /Absent\s*\d+/, /On pass\s*\d+/]);
+  // Birthday celebrants of the next 7 days: photo, trade, the age they turn, and when.
+  const birthday = page.getByTestId("wf-birthday").filter({ hasText: "Hall Worker One" });
+  await expect(birthday).toContainText(`Mason • Turns ${Number(localDay(3).slice(0, 4)) - 1990}`);
+  await expect(birthday).toContainText("In 3 days");
+  await expect(birthday.getByTestId("worker-photo")).toBeVisible(); // added in the profile test
 
   await page.goto("/operations");
   await page.getByTestId("tab-Encoder").click();

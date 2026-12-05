@@ -57,7 +57,7 @@ pub fn read(bytes: &[u8], passphrase: Option<&str>) -> AppResult<Normalized> {
         n.legacy_snapshots = snapshots;
         return Ok(n);
     }
-    let raw: Value = serde_json::from_slice(bytes).map_err(|_| AppError::bad("This file isn't a Service 5 backup, a service5.db, or a SiteMonitor workforce backup."))?;
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| AppError::bad("This file isn't a Service 5 backup, a service5.db, or a Service 5 Management workforce backup."))?;
     if raw.get("_isAgwcEncrypted").and_then(Value::as_bool) == Some(true) || raw.get("format").and_then(Value::as_str) == Some("agwcz") {
         let pass = passphrase.filter(|p| !p.is_empty()).ok_or_else(|| AppError::bad("This backup is encrypted. Enter its passphrase to import it."))?;
         let mut n = normalize(decrypt_agwcz(&raw, pass)?)?;
@@ -284,7 +284,7 @@ pub fn normalize(raw: Value) -> AppResult<Normalized> {
     }
     let mut workers: Vec<Value> = workers.into_values().collect();
     workers.sort_by_key(|w| str_of(w, "name").to_lowercase());
-    let label = if ours { "SiteMonitor workforce backup".into() } else { format!("Service 5 backup (v{version})") };
+    let label = if ours { "Service 5 Management workforce backup".into() } else { format!("Service 5 backup (v{version})") };
     Ok(Normalized { label, workers, collections, legacy_snapshots: vec![], source_device, exported_at })
 }
 

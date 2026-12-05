@@ -102,7 +102,7 @@ impl InterfaceDesign {
     }
     pub fn label(self) -> &'static str {
         match self {
-            InterfaceDesign::Classic => "SiteMonitor Classic",
+            InterfaceDesign::Classic => "Classic",
             InterfaceDesign::GoldenGate => "macOS Golden Gate",
         }
     }

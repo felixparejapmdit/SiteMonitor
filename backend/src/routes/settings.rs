@@ -168,7 +168,7 @@ pub async fn backup_export(State(state): State<AppState>, me: CurrentUser, heade
 pub async fn backup_import(State(state): State<AppState>, me: CurrentUser, headers: HeaderMap, body: axum::body::Bytes) -> AppResult<Json<crate::services::package::Restored>> {
     require_package(&me)?;
     let pass = crate::routes::workforce::passphrase(&headers).ok_or_else(|| AppError::bad("Enter the passphrase the package was made with."))?;
-    let env: serde_json::Value = serde_json::from_slice(&body).map_err(|_| AppError::bad("This file isn't a SiteMonitor database package."))?;
+    let env: serde_json::Value = serde_json::from_slice(&body).map_err(|_| AppError::bad("This file isn't a Service 5 Management database package."))?;
     if env.get("_isAgwcEncrypted").and_then(|v| v.as_bool()) != Some(true) {
         return Err(AppError::bad("Only encrypted packages can be restored."));
     }

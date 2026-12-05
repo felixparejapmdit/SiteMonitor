@@ -142,7 +142,7 @@ pub fn CriticalAlertsBanner() -> Element {
 /// The common head of a printed maintenance sheet: code, revision, title and serial.
 pub fn print_head(code: &str, rev: &str, title: &str, serial: &str) -> String {
     format!(
-        "<div class=head><div><div class=code>{} \u{b7} Rev. {} \u{b7} SiteMonitor Maintenance</div><h1>{}</h1></div><div class=serial>{}</div></div>",
+        "<div class=head><div><div class=code>{} \u{b7} Rev. {} \u{b7} Service 5 Management · Maintenance</div><h1>{}</h1></div><div class=serial>{}</div></div>",
         esc(code),
         esc(rev),
         title,
@@ -231,7 +231,7 @@ pub fn sm_f01_html(prints: &[FormPrint], workers: &[Worker]) -> String {
         };
         body.push_str(&format!(
             "<div class=page>\
-             <div class=head><div><div class=code>{code} \u{b7} Rev. {ver} \u{b7} SiteMonitor Maintenance</div><h1>Pang-araw-araw na Inspeksyon ng Sub-Zone <span style='font-weight:normal;font-size:10pt'>(Daily Sub-Zone Inspection)</span></h1></div><div class=serial>{serial}</div></div>\
+             <div class=head><div><div class=code>{code} \u{b7} Rev. {ver} \u{b7} Service 5 Management · Maintenance</div><h1>Pang-araw-araw na Inspeksyon ng Sub-Zone <span style='font-weight:normal;font-size:10pt'>(Daily Sub-Zone Inspection)</span></h1></div><div class=serial>{serial}</div></div>\
              <table class=meta><tr><td class=k>Zone / Sub-zone</td><td>{area}</td><td class=k>Takdang oras (Due)</td><td>{due}</td></tr>\
              <tr><td class=k>Inspector (assigned)</td><td>{who}</td><td class=k>Inilabas (Issued)</td><td>{issued}</td></tr>\
              <tr><td class=k>Aktuwal na simula (Start)</td><td></td><td class=k>Aktuwal na tapos (End)</td><td></td></tr></table>\

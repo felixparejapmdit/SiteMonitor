@@ -32,7 +32,7 @@ pub fn PeopleView() -> Element {
             header { class: "flex flex-wrap items-end justify-between gap-4",
                 div { class: "space-y-1",
                     h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "People" }
-                    p { class: "text-[15px] text-muted", "Everyone who uses SiteMonitor — add new staff, change roles, assign zones or switch someone off." }
+                    p { class: "text-[15px] text-muted", "Everyone who uses Service 5 Management — add new staff, change roles, assign zones or switch someone off." }
                 }
                 button { class: "btn-primary h-10 px-4", "data-testid": "add-person", onclick: move |_| editing.set(Some(Editing::New)),
                     Icon { name: "plus" }

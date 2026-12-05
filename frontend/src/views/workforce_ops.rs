@@ -431,7 +431,14 @@ pub fn WorkforceView() -> Element {
             }
             PageTabs { page: "workforce", tabs: tabs.clone() }
             match tab {
-                "Dashboard" => rsx! { crate::views::workforce_more::DashboardTab {} crate::views::workforce_pages::DashboardCharts {} crate::views::workforce_extra::DashboardMore {} },
+                // Counts and birthdays, the paired panels and stale tasks, then the charts.
+                "Dashboard" => rsx! {
+                    div { class: "space-y-4",
+                        crate::views::workforce_more::DashboardTab {}
+                        crate::views::workforce_extra::DashboardMore {}
+                        crate::views::workforce_pages::DashboardCharts {}
+                    }
+                },
                 "Assignments" => rsx! { crate::views::assignments::AssignmentsView {} },
                 "Departments" => rsx! { S5Page { page: "departments" } },
                 "ID Cards" => rsx! { crate::views::workforce_print::PrintTab { initial: "id" } },

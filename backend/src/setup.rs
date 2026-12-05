@@ -107,7 +107,7 @@ fn write_private(path: &Path, code: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let text = format!(
-        "SiteMonitor first-time setup code. It works once and expires 60 minutes after it was written;\n\
+        "Service 5 Management first-time setup code. It works once and expires 60 minutes after it was written;\n\
          reopening the setup screen after that writes a new one here. Keep it private.\n\n{code}\n"
     );
     options.open(path)?.write_all(text.as_bytes())
@@ -131,7 +131,7 @@ fn over_https(headers: &HeaderMap) -> bool {
 }
 
 fn already_done() -> AppError {
-    AppError::forbidden("SiteMonitor is already set up. Sign in instead.")
+    AppError::forbidden("Service 5 Management is already set up. Sign in instead.")
 }
 
 /// `POST /api/setup` — public, once per installation: creates the first Office

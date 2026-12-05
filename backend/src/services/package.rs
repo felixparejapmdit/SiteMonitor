@@ -180,12 +180,12 @@ pub struct Restored {
 /// Local login accounts are kept; a workforce snapshot is taken first.
 pub async fn restore(db: &DatabaseConnection, upload_dir: &Path, pkg: Value) -> AppResult<Restored> {
     if pkg["format"] != FORMAT {
-        return Err(AppError::bad("This file isn't a SiteMonitor database package."));
+        return Err(AppError::bad("This file isn't a Service 5 Management database package."));
     }
     let here = schema(db).await?;
     let theirs = pkg["schema"].as_str().unwrap_or_default();
     if theirs != here && !RESTORABLE_OLDER.contains(&theirs) {
-        return Err(AppError::bad("This package was made by a different version of SiteMonitor. Update both machines to the same version first."));
+        return Err(AppError::bad("This package was made by a different version of Service 5 Management. Update both machines to the same version first."));
     }
     let txn = db.begin().await?;
     // Accounts never bring sign-in access. One with a local account's id stays

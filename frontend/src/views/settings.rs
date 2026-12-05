@@ -41,7 +41,7 @@ pub fn SettingsView() -> Element {
             header { class: "space-y-1",
                 h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Settings" }
                 p { class: "text-[15px] text-muted",
-                    if app.can(Permission::ManageSettings) { "When the automatic jobs run, the choices people pick from, and how SiteMonitor looks for you." } else { "How SiteMonitor looks for you." }
+                    if app.can(Permission::ManageSettings) { "When the automatic jobs run, the choices people pick from, and how Service 5 Management looks for you." } else { "How Service 5 Management looks for you." }
                 }
             }
             PageTabs { page: "settings", tabs: tabs.clone() }
@@ -149,7 +149,7 @@ pub fn SettingsView() -> Element {
             }
 
             if tab == "Estate data" {
-            Section { title: "Estate data", hint: "Try SiteMonitor with a ready-made estate, or wipe it and set up your own. People, their sign-ins and these settings are always kept.",
+            Section { title: "Estate data", hint: "Try Service 5 Management with a ready-made estate, or wipe it and set up your own. People, their sign-ins and these settings are always kept.",
                 div { class: "divide-y divide-line border-y border-line", "data-testid": "estate-data",
                     div { class: "flex flex-wrap items-center gap-x-6 gap-y-3 py-3",
                         div { class: "flex-1 min-w-[16rem]",

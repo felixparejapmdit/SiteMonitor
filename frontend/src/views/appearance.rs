@@ -52,7 +52,7 @@ pub fn AppearanceSettings() -> Element {
                             p { class: "font-medium mt-3", "{d.label()}" }
                             p { class: "text-sm text-muted",
                                 match d {
-                                    InterfaceDesign::Classic => "The original SiteMonitor look: calm, light and emerald.",
+                                    InterfaceDesign::Classic => "The original look: calm, light and emerald.",
                                     InterfaceDesign::GoldenGate => "Mac-style: system colours and type, a flush sidebar, light or dark.",
                                 }
                             }
@@ -76,7 +76,7 @@ pub fn AppearanceSettings() -> Element {
                     }
                 }
                 p { class: "hint", "data-testid": "color-hint",
-                    if classic { "Golden Gate only: SiteMonitor Classic always keeps its original light look. Your choice is kept for when you switch." } else { "Auto follows your device's light or dark setting." }
+                    if classic { "Golden Gate only: Classic always keeps its original light look. Your choice is kept for when you switch." } else { "Auto follows your device's light or dark setting." }
                 }
             }
             section { class: "space-y-3",
@@ -94,7 +94,7 @@ pub fn AppearanceSettings() -> Element {
                         }
                     }
                 }
-                p { class: "hint", "The desktop-style window is a Golden Gate option for screens at least 1,024 pixels wide. Phones, tablets and SiteMonitor Classic always use the full screen." }
+                p { class: "hint", "The desktop-style window is a Golden Gate option for screens at least 1,024 pixels wide. Phones, tablets and Classic always use the full screen." }
             }
             p { class: "text-sm text-muted", "Your appearance follows your account to every device and never changes anyone else's." }
         }

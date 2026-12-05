@@ -433,10 +433,12 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
                 v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
             }
-            if !views::page_tabs(app, "workforce").is_empty() {
+            // Workforce records and Operations are Construction's (see `use_construction_page`).
+            let construction = app.current_workspace() != Some(Domain::Maintenance);
+            if construction && !views::page_tabs(app, "workforce").is_empty() {
                 v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
             }
-            if !views::page_tabs(app, "operations").is_empty() {
+            if construction && !views::page_tabs(app, "operations").is_empty() {
                 v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
             }
             if app.can(Permission::ManageClinic) {
@@ -555,9 +557,9 @@ fn Shell() -> Element {
             if let Some(d) = app.current_workspace() {
                 // The page and its workspace, e.g. "Work orders · Maintenance · SiteMonitor".
                 if let Some(page) = nav.iter().find(|i| i.route == route).map(|i| i.label) {
-                    document::Title { "{page} \u{b7} {d.label()} \u{b7} SiteMonitor" }
+                    document::Title { "{page} \u{b7} {d.label()} \u{b7} Service 5 Management" }
                 } else {
-                    document::Title { "{d.label()} \u{b7} SiteMonitor" }
+                    document::Title { "{d.label()} \u{b7} Service 5 Management" }
                 }
             }
             MobileTopBar { menu_open: drawer(), on_menu: move |_| drawer.set(true) }
@@ -578,7 +580,7 @@ fn Shell() -> Element {
                     div { class: if fold { "pt-4 pb-1 flex flex-col items-center gap-2" } else { "pl-4 pr-2 pt-4 pb-1 flex items-center gap-2.5" },
                         div { class: "w-8 h-8 rounded-lg chip-on flex items-center justify-center font-serif text-sm shrink-0", "S" }
                         if !fold {
-                            p { class: "text-sm font-semibold flex-1", "SiteMonitor" }
+                            p { class: "text-sm font-semibold truncate flex-1", "Service 5 Management" }
                         }
                         button {
                             class: "btn-icon btn-ghost h-8 w-8",
@@ -765,7 +767,7 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
             aside { class: "absolute inset-y-0 left-0 w-[290px] max-w-[85vw] bg-sidebar border-r border-line shadow-pop flex flex-col drawer-in",
                 div { class: "pl-4 pr-2 pt-4 pb-1 flex items-center gap-2.5",
                     div { class: "w-8 h-8 rounded-lg chip-on flex items-center justify-center font-serif text-sm shrink-0", "S" }
-                    p { class: "text-sm font-semibold flex-1", "SiteMonitor" }
+                    p { class: "text-sm font-semibold truncate flex-1", "Service 5 Management" }
                     button { class: "btn-icon btn-ghost h-9 w-9", "aria-label": "Close the menu", "data-testid": "menu-close", onclick: move |_| on_close.call(()), Icon { name: "x" } }
                 }
                 crate::views::workspaces::WorkspaceSwitcher { fold: false }
@@ -890,7 +892,7 @@ fn MobileTopBar(menu_open: bool, on_menu: EventHandler<()>) -> Element {
                     }
                 }
                 div { class: "w-7 h-7 rounded-md chip-on flex items-center justify-center font-serif text-sm shrink-0", "S" }
-                p { class: "text-sm font-semibold truncate flex-1", "SiteMonitor" }
+                p { class: "text-sm font-semibold truncate flex-1", "Service 5 Management" }
                 crate::views::workspaces::WorkspaceChip {}
                 LiveStatus { class: "text-xs text-muted" }
                 button { class: "btn-icon btn-ghost", "aria-label": "Account", "data-testid": "account-menu", onclick: move |_| open.toggle(),
@@ -1129,8 +1131,36 @@ fn no_access(icon: &'static str, page: &str, permission: &str) -> Element {
     rsx! { components::ui::EmptyState { icon, title: format!("You don't have access to {page}"), body: format!("Ask the Office Admin to give you \u{201c}{permission}\u{201d}.") } }
 }
 
+/// Workforce records and Operations live in the Construction workspace (the
+/// mirror of `MaintGate`): opening one from a link or a bookmark switches to
+/// Construction once; switching to Maintenance from here leaves for the overview.
+/// Someone without Construction goes to the overview.
+fn use_construction_page() {
+    let app = use_app();
+    let nav = use_navigator();
+    let mut arrived = use_signal(|| false);
+    use_effect(move || {
+        let ws = app.current_workspace();
+        if !app.workspaces_on() {
+            return;
+        }
+        if !app.can(Permission::AccessConstruction) {
+            nav.replace(Route::Home {});
+        } else if !*arrived.peek() {
+            arrived.set(true);
+            // Pin this tab: the remembered workspace can change from another tab or device.
+            if *app.workspace.peek() != Some(Domain::Construction) {
+                views::workspaces::switch_workspace(app, Domain::Construction);
+            }
+        } else if ws == Some(Domain::Maintenance) {
+            nav.push(Route::Home {});
+        }
+    });
+}
+
 #[component]
 fn Workforce() -> Element {
+    use_construction_page();
     if views::page_tabs(use_app(), "workforce").is_empty() {
         return no_access("layers", "workforce records", "Assignments, personnel & project groups");
     }
@@ -1139,6 +1169,7 @@ fn Workforce() -> Element {
 
 #[component]
 fn Operations() -> Element {
+    use_construction_page();
     if views::page_tabs(use_app(), "operations").is_empty() {
         return no_access("clock", "operations", "Overnight duty");
     }
