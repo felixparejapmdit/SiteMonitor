@@ -405,10 +405,10 @@ cargo check --workspace                      # compiles shared, backend and fron
 cd e2e
 npm install
 npx playwright install chromium webkit       # once
-npx playwright test                          # 107 end-to-end tests in 16 files
+npx playwright test                          # 241 end-to-end tests in 37 files
 ```
 
-The end-to-end tests need the app running in demo mode: on Windows `$env:SITEMONITOR_DEMO="1"` before the start script, elsewhere `SITEMONITOR_DEMO=1 cargo run -p backend --release`. **They reset the database to the sample estate with its four demo accounts**, so point them at a separate database: set `DATABASE_URL`, `PORT`, `SITEMONITOR_PORT`, `UPLOAD_DIR` and `DATA_KEY_FILE` to test values before running them (the helpers and the test server both read these). Specs 07 and 35 also reset to a fresh install and complete first-time setup with the code file. A full run takes about 30 minutes; run one file with `npx playwright test tests/07-estate-data.spec.ts`.
+The end-to-end tests need the app running in demo mode: on Windows `$env:SITEMONITOR_DEMO="1"` before the start script, elsewhere `SITEMONITOR_DEMO=1 cargo run -p backend --release`. **They reset the database to the sample estate with its four demo accounts**, so point them at a separate database: set `DATABASE_URL`, `PORT`, `SITEMONITOR_PORT`, `UPLOAD_DIR` and `DATA_KEY_FILE` to test values before running them (the helpers and the test server both read these). The suite refuses to start on port 8737 or against a database whose name doesn't end in `_e2e` (for example `sitemonitor_e2e` on port 8738). Specs 07 and 35 also reset to a fresh install and complete first-time setup with the code file. A full run takes about 45 minutes; run one file with `npx playwright test tests/07-estate-data.spec.ts`.
 
 They cover the API rules and permissions, the owner portal, the staff portal, sign-in and the access matrix, real-time updates, the offline queue and PWA, every Service 5 page and module (import of real Service 5 backups, assignments, signatories, duty, overtime, visitations, print centre, clinic), desktop / tablet / phone layouts, sample and clear data, encryption and backups, and a sweep that clicks every control on every page for each role with zero console errors allowed. Print checks also run in WebKit (Safari's engine).
 

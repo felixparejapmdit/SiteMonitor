@@ -1,6 +1,15 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const PORT = Number(process.env.SITEMONITOR_PORT ?? 8737);
+// The suite wipes whatever database DATABASE_URL names (helpers.ts resetDatabase), so refuse
+// anything that could be a real installation: the live port, or a database not named *_e2e.
+const DB = (process.env.DATABASE_URL ?? "").replace(/[?#].*$/, "").split("/").pop() ?? "";
+if (PORT === 8737 || !DB.endsWith("_e2e")) {
+  throw new Error(
+    `Refused: the end-to-end tests wipe their database. Set SITEMONITOR_PORT and PORT to a test port (not 8737) ` +
+      `and DATABASE_URL to a database whose name ends in _e2e (now: port ${PORT}, database "${DB || "not set"}").`,
+  );
+}
 
 export default defineConfig({
   testDir: "./tests",
