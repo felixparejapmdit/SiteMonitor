@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod archive;
 pub mod assignments;
 pub mod home;
+pub mod job_orders;
 pub mod people;
 pub mod clinic;
 pub mod encoder;

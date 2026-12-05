@@ -78,13 +78,14 @@ const TABLES: &[&str] = &[
     "maint_alerts",
     "maint_report_snapshots",
     "maint_consolidations",
+    "job_order_requests",
 ];
 
 /// Older package schemas that restore safely into this one: the newer columns
 /// are additive and nullable or have a default (a restore names only the columns
 /// a package carries, so the others take their defaults), and workspaces are
 /// reclassified after restoring.
-const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots", "m20261209_000018_maintenance_fixes", "m20261210_000019_first_time_setup"];
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots", "m20261209_000018_maintenance_fixes", "m20261210_000019_first_time_setup", "m20261211_000020_appearance"];
 
 fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)

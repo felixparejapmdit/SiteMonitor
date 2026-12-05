@@ -34,6 +34,7 @@ fn WorkOrdersView() -> Element {
     let mut open = use_signal(|| super::take_open("work-orders"));
     let mut creating = use_signal(|| false);
     let mut status = use_signal(|| "open".to_string());
+    let mut zone = use_signal(super::take_zone);
     let mut asset = use_signal(String::new);
     let mut project = use_signal(String::new);
     let mut from = use_signal(String::new);
@@ -79,6 +80,12 @@ fn WorkOrdersView() -> Element {
                     }
                     input { class: "field", r#type: "date", "aria-label": "Raised from", value: "{from}", oninput: move |e| from.set(e.value()) }
                     input { class: "field", r#type: "date", "aria-label": "Raised to", value: "{to}", oninput: move |e| to.set(e.value()) }
+                    if let Some(z) = zone() {
+                        span { class: "pill text-xs flex items-center gap-1 self-center", "data-testid": "zone-filter",
+                            "Zone: {z.label}"
+                            button { class: "btn-ghost btn-icon h-5 w-5", "aria-label": "Show every zone", "data-testid": "zone-filter-clear", onclick: move |_| zone.set(None), Icon { name: "x", size: 12 } }
+                        }
+                    }
                     div { class: "flex-1" }
                     if app.can(Permission::AssignWork) {
                         button { class: "btn-primary", "data-testid": "wo-new", onclick: move |_| creating.set(true), Icon { name: "plus" } "New work order" }
@@ -87,7 +94,10 @@ fn WorkOrdersView() -> Element {
                 match list().flatten() {
                     None => rsx! { Spinner {} },
                     Some(rows) => {
-                        let rows: Vec<WorkOrderRow> = rows.into_iter().filter(|r| status() != "open" || r.order.status.is_open()).collect();
+                        let rows: Vec<WorkOrderRow> = rows
+                            .into_iter()
+                            .filter(|r| (status() != "open" || r.order.status.is_open()) && zone.read().as_ref().is_none_or(|z| z.areas.contains(&r.order.area_id)))
+                            .collect();
                         if rows.is_empty() {
                             rsx! { EmptyState { icon: "wrench", title: "No work orders", body: "Create one from open concerns." } }
                         } else {

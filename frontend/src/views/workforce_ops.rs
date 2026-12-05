@@ -385,9 +385,9 @@ fn call_args(args: &Value) -> String {
 }
 
 /// Service 5's on-screen print view (job orders, visit sheets): its own page
-/// layout in a frame, and "Print now" prints exactly that.
+/// layout in a frame, and "Print now" prints exactly that (job orders: once allowed).
 #[component]
-pub fn S5Preview(report: &'static str, args: Value) -> Element {
+pub fn S5Preview(report: &'static str, args: Value, #[props(default = true)] can_print: bool) -> Element {
     let call = format!("{report}({})", call_args(&args));
     let shown = call.clone();
     use_effect(use_reactive!(|shown| {
@@ -399,10 +399,12 @@ pub fn S5Preview(report: &'static str, args: Value) -> Element {
         ));
     }));
     rsx! {
-        div { class: "flex justify-end no-print",
-            button { class: "btn-primary", "data-testid": "s5-print-now",
-                onclick: move |_| { let _ = document::eval("S5Print.printFrame(document.getElementById('s5-preview'))"); },
-                Icon { name: "archive" } "Print now"
+        if can_print {
+            div { class: "flex justify-end no-print",
+                button { class: "btn-primary", "data-testid": "s5-print-now",
+                    onclick: move |_| { let _ = document::eval("S5Print.printFrame(document.getElementById('s5-preview'))"); },
+                    Icon { name: "archive" } "Print now"
+                }
             }
         }
         iframe { id: "s5-preview", title: "Print preview", "data-testid": "s5-preview", class: "w-full rounded-md border border-line bg-white", style: "height: 78vh;" }

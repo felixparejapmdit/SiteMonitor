@@ -33,6 +33,7 @@ const ROUTES: [string, string][] = [
   ["GET", "/maintenance/snapshots"], ["POST", "/maintenance/snapshots"], ["GET", `/maintenance/snapshots/${X}`],
   ["POST", `/maintenance/snapshots/${X}/approve`], ["GET", `/maintenance/snapshots/${X}/csv`],
   ["GET", "/maintenance/templates"], ["POST", "/maintenance/templates"], ["POST", `/maintenance/templates/${X}/publish`],
+  ["GET", "/maintenance/zones"],
   ["GET", "/maintenance/turnovers"], ["POST", "/maintenance/turnovers"], ["POST", `/maintenance/turnovers/${X}/acknowledge`],
   ["GET", `/maintenance/work-logs?worker=${X}`], ["GET", "/maintenance/work-orders"], ["POST", "/maintenance/work-orders"], ["GET", `/maintenance/work-orders/${X}`],
   ["POST", `/maintenance/work-orders/${X}/cancel`], ["POST", `/maintenance/work-orders/${X}/complete`], ["POST", `/maintenance/work-orders/${X}/logs`],

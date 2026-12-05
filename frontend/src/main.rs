@@ -70,6 +70,8 @@ pub enum Route {
         Settings {},
         #[route("/archive")]
         Archive {},
+        #[route("/maintenance/dashboard")]
+        MaintDashboard {},
         #[route("/maintenance/monitors")]
         MaintMonitors {},
         #[route("/maintenance/forms")]
@@ -402,6 +404,10 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             let admin = r == UserRole::OfficeAdmin;
             let here: &'static str = app.current_workspace().map(|d| d.label()).unwrap_or("Construction");
             v.push(item(Route::Home {}, if admin { "Overview" } else { "Today" }, "home", "", Hue::Emerald));
+            // Maintenance's dashboard, its own page right below the overview.
+            if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
+                v.push(item(Route::MaintDashboard {}, "Dashboard", "dashboard", "", Hue::Emerald));
+            }
             v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", here, Hue::Rose));
             v.push(item(Route::Agenda {}, "Schedule", "calendar", here, Hue::Violet));
             v.push(item(Route::Archive {}, "History", "archive", here, Hue::Stone));
@@ -525,18 +531,27 @@ fn Shell() -> Element {
     let more_active = !bar.iter().any(|i| is_active(&route, &i.route));
 
     // Ctrl+K (⌘K) on every page opens quick search; the Service 5 page frames pass it up.
+    // J opens job orders, except while typing, with a modifier, or in a dialog.
     let mut quick = use_signal(|| false);
+    let jo_nav = navigator();
     use_future(move || async move {
         let mut keys = document::eval(
             "document.addEventListener('keydown', e => {
                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); dioxus.send('open'); }
+               else if (e.key.toLowerCase() === 'j' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.repeat
+                        && !e.target.isContentEditable && !(e.target.closest && e.target.closest('input, textarea, select'))
+                        && !document.querySelector('[aria-modal=true]')) { e.preventDefault(); dioxus.send('jo'); }
              });
              window.addEventListener('message', e => {
                if (e.origin === location.origin && e.data === 's5-quick-search') dioxus.send('open');
              });",
         );
-        while keys.recv::<String>().await.is_ok() {
-            quick.set(true);
+        while let Ok(key) = keys.recv::<String>().await {
+            if key != "jo" {
+                quick.set(true);
+            } else if views::job_orders::prints(app) {
+                jo_nav.push(views::job_orders::page(app));
+            }
         }
     });
 
@@ -596,6 +611,7 @@ fn Shell() -> Element {
                             Icon { name: toggle_icon }
                         }
                     }
+                    views::job_orders::QuickButton { fold }
                     crate::views::workspaces::WorkspaceSwitcher { fold }
                     NavTree { fold, prefix: "nav" }
                     LiveStatus { class: live_class, compact: fold }
@@ -626,6 +642,7 @@ fn Shell() -> Element {
                     }
                     if app.is_staff() && user.is_some() {
                         views::maint::CriticalAlertsBanner {}
+                        views::job_orders::ApprovalsBanner {}
                     }
                     div { class: "w-full px-4 sm:px-6 lg:px-10 pt-6 pb-28 md:pb-16",
                         if user.is_some() {
@@ -770,6 +787,7 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
                     p { class: "text-sm font-semibold truncate flex-1", "Service 5 Management" }
                     button { class: "btn-icon btn-ghost h-9 w-9", "aria-label": "Close the menu", "data-testid": "menu-close", onclick: move |_| on_close.call(()), Icon { name: "x" } }
                 }
+                views::job_orders::QuickButton { fold: false }
                 crate::views::workspaces::WorkspaceSwitcher { fold: false }
                 NavTree { fold: false, prefix: "drawer", on_navigate: move |_| on_close.call(()) }
                 LiveStatus { class: "px-4 pb-2 text-xs text-muted" }
@@ -1182,6 +1200,11 @@ fn Clinic() -> Element {
         return no_access("info", "the clinic ledger", "Clinic ledger (medical records)");
     }
     rsx! { views::clinic::ClinicView {} }
+}
+
+#[component]
+fn MaintDashboard() -> Element {
+    rsx! { views::maint::dashboard::DashboardPage {} }
 }
 
 #[component]

@@ -2,8 +2,8 @@
  * Every Maintenance page, opened from the sidebar on the sample estate with a
  * little maintenance work in it: each page and each of its tabs shows its
  * heading without a script error, a console error, a failed request or an
- * error message. The Office Admin sees all eight pages, a Site Monitor the
- * seven without incident access (her own zones only), and the owner none.
+ * error message. The Office Admin sees all nine pages, a Site Monitor the
+ * eight without incident access (her own zones only), and the owner none.
  */
 import { APIRequestContext, Page, request as pwRequest } from "@playwright/test";
 import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
@@ -20,6 +20,7 @@ const NIL = "00000000-0000-0000-0000-000000000000";
 
 /** Sidebar label (also the page heading) and address. */
 const PAGES = [
+  { label: "Dashboard", path: "/maintenance/dashboard" },
   { label: "Alerts & reports", path: "/maintenance/alerts-reports" },
   { label: "Monitor assignments", path: "/maintenance/monitors" },
   { label: "Paper forms", path: "/maintenance/forms" },
@@ -146,7 +147,7 @@ async function visit(page: Page, label: string, path: string) {
   return tabs.count();
 }
 
-test("the Office Admin opens all eight Maintenance pages and every tab on them", async ({ page }) => {
+test("the Office Admin opens all nine Maintenance pages and every tab on them", async ({ page }) => {
   const problems = watch(page);
   await openAs(page, "OfficeAdmin");
   await toMaintenance(page);
@@ -169,6 +170,71 @@ test("the Office Admin opens all eight Maintenance pages and every tab on them",
   expect(problems, problems.join("\n")).toEqual([]);
 });
 
+type Zone = { area_id: string; parent_id: string | null; name: string; monitor: string | null; concerns: number[]; repairs: number[]; due_today: number };
+type Board = { zones: Zone[]; incidents_open: number | null };
+
+test("the Maintenance dashboard sits below Overview and shows each zone's work, worst first", async ({ page }) => {
+  const ctx = await admin();
+  const users: { username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
+  const area = users.find((u) => u.username === "ana")!.assigned_area_ids[0];
+  const board: Board = await (await ctx.get("/api/maintenance/zones")).json();
+  await ctx.dispose();
+  const mine = board.zones.find((z) => z.area_id === area)!;
+  expect(mine.concerns[1], "the P2 concern counts in its zone").toBe(1);
+  expect(mine.repairs.reduce((a, b) => a + b, 0), "its work order is in the pipeline").toBe(1);
+  expect(mine.due_today, "today's issued form is due").toBe(1);
+  expect(board.zones.find((z) => z.name === "Grand Garden")!.monitor, "the garden has its monitor").not.toBeNull();
+  expect(board.incidents_open).toBe(1);
+  // The row on screen is the zone's top-level ancestor, which carries its sub-zones' work.
+  let top = mine;
+  while (top.parent_id && board.zones.some((z) => z.area_id === top.parent_id)) top = board.zones.find((z) => z.area_id === top.parent_id)!;
+
+  const problems = watch(page);
+  await openAs(page, "OfficeAdmin");
+  await toMaintenance(page);
+  const labels = (await page.getByTestId("sidebar").getByRole("link").allInnerTexts()).map((t) => t.trim());
+  expect(labels[labels.indexOf("Overview") + 1], `sidebar: ${labels.join(" | ")}`).toBe("Dashboard");
+  await visit(page, "Dashboard", "/maintenance/dashboard");
+  await expect(page.getByTestId("mx-kpi")).toHaveCount(5);
+  await expect(page.getByTestId("mx-kpis")).toContainText("Open incidents");
+  await expect(page.locator('[data-testid="mx-stage"]')).toHaveCount(9);
+  const row = page.locator(`[data-testid="mx-zone"][data-zone="${top.name}"]`).first();
+  await expect(row).toHaveAttribute("data-health", "Attention");
+  await expect(page.getByTestId("mx-zone").first(), "red zones come first").toHaveAttribute("data-health", "Attention");
+  await row.getByTestId("mx-zone-concerns").first().click();
+  await expect(page).toHaveURL(/\/maintenance\/concerns$/);
+  await expect(page.getByTestId("zone-filter")).toContainText(top.name);
+  await expect(page.locator("main")).toContainText("Leaking tap in the pantry");
+  await page.getByTestId("zone-filter-clear").click();
+  await expect(page.getByTestId("zone-filter")).toHaveCount(0);
+  await settle(page);
+  expect(problems, problems.join("\n")).toEqual([]);
+});
+
+test("a Site Monitor's dashboard counts only her zones and leaves incidents out", async ({ page }) => {
+  const ana = await userFor(undefined as unknown as APIRequestContext, "SiteMonitor", "Ana");
+  const ctx = await pwRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${ana.token}` } });
+  const hers: Board = await (await ctx.get("/api/maintenance/zones")).json();
+  await ctx.dispose();
+  const all: Board = await (async () => {
+    const a = await admin();
+    const b = await (await a.get("/api/maintenance/zones")).json();
+    await a.dispose();
+    return b;
+  })();
+  expect(hers.zones.length).toBeGreaterThan(0);
+  expect(hers.zones.length, "only the zones she covers").toBeLessThan(all.zones.length);
+  expect(hers.incidents_open, "incidents need their own permission").toBeNull();
+
+  const problems = watch(page);
+  await openAs(page, "SiteMonitor", "/", "Ana");
+  await toMaintenance(page);
+  await visit(page, "Dashboard", "/maintenance/dashboard");
+  await expect(page.getByTestId("mx-kpi")).toHaveCount(4);
+  await expect(page.getByTestId("mx-kpis")).not.toContainText("Open incidents");
+  expect(problems, problems.join("\n")).toEqual([]);
+});
+
 test("the shared pages open in the Maintenance workspace too", async ({ page }) => {
   const problems = watch(page);
   await openAs(page, "OfficeAdmin");
@@ -182,7 +248,7 @@ test("the shared pages open in the Maintenance workspace too", async ({ page }) 
   expect(problems, problems.join("\n")).toEqual([]);
 });
 
-test("a Site Monitor opens the seven pages her grants allow, her zone's records included", async ({ page }) => {
+test("a Site Monitor opens the eight pages her grants allow, her zone's records included", async ({ page }) => {
   const problems = watch(page);
   await openAs(page, "SiteMonitor", "/", "Ana");
   await toMaintenance(page);

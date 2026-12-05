@@ -7,6 +7,7 @@ pub mod access;
 pub mod api;
 pub mod geometry;
 pub mod incidents;
+pub mod job_orders;
 pub mod labels;
 pub mod maint_alerts;
 pub mod maintenance;

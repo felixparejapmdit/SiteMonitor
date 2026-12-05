@@ -232,7 +232,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
                 div { class: "flex flex-wrap items-center gap-2 no-print", "data-testid": "assign-toolbar",
                     button { class: "btn-secondary", "data-testid": "assign-start-day", onclick: move |_| new_day.set(true), Icon { name: "calendar" } "Start new day" }
                     button { class: "btn-primary", "data-testid": "assign-encoder",
-                        onclick: move |_| { PAGE_TABS.write().insert("operations", "Tomorrow"); nav.push(Route::Operations {}); },
+                        onclick: move |_| { PAGE_TABS.write().insert("operations", "Encoder"); nav.push(Route::Operations {}); },
                         Icon { name: "edit" } "Encoder mode"
                     }
                     PrintReportsMenu { ids: picked_ids.clone(), testid: "assign" }

@@ -27,6 +27,7 @@ fn ConcernsView() -> Element {
     let mut adding = use_signal(|| false);
     let mut open = use_signal(|| super::take_open("concerns"));
     let mut active_only = use_signal(|| true);
+    let mut zone = use_signal(super::take_zone);
     let list = use_resource(move || async move {
         let _ = (EPOCH(), reload());
         api::get::<Vec<Concern>>("/maintenance/concerns").await.ok()
@@ -43,6 +44,12 @@ fn ConcernsView() -> Element {
                         input { r#type: "checkbox", checked: active_only(), onchange: move |e| active_only.set(e.checked()) }
                         "Active only"
                     }
+                    if let Some(z) = zone() {
+                        span { class: "pill text-xs flex items-center gap-1", "data-testid": "zone-filter",
+                            "Zone: {z.label}"
+                            button { class: "btn-ghost btn-icon h-5 w-5", "aria-label": "Show every zone", "data-testid": "zone-filter-clear", onclick: move |_| zone.set(None), Icon { name: "x", size: 12 } }
+                        }
+                    }
                     div { class: "flex-1" }
                     if app.can(Permission::EncodeInspections) {
                         button { class: "btn-primary", "data-testid": "concern-add", onclick: move |_| adding.set(true), Icon { name: "plus" } "Encode SM-F02" }
@@ -51,7 +58,10 @@ fn ConcernsView() -> Element {
                 match list().flatten() {
                     None => rsx! { Spinner {} },
                     Some(rows) => {
-                        let rows: Vec<Concern> = rows.into_iter().filter(|c| !active_only() || c.detail.status.is_active()).collect();
+                        let rows: Vec<Concern> = rows
+                            .into_iter()
+                            .filter(|c| (!active_only() || c.detail.status.is_active()) && zone.read().as_ref().is_none_or(|z| z.areas.contains(&c.area_id)))
+                            .collect();
                         if rows.is_empty() {
                             rsx! { EmptyState { icon: "check", title: "No concerns", body: "Defects from inspections and SM-F02 slips appear here." } }
                         } else {

@@ -11,6 +11,7 @@ use crate::state::{use_app, AppState};
 
 pub mod assets;
 pub mod concerns;
+pub mod dashboard;
 pub mod forms;
 pub mod incidents;
 pub mod inspections;
@@ -33,6 +34,25 @@ pub fn take_open(page: &'static str) -> Option<Uuid> {
             Some(id)
         }
         _ => None,
+    }
+}
+
+/// A zone and the zones inside it, for the next Concerns or Work orders list
+/// (the dashboard's zone links).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneFilter {
+    pub label: String,
+    pub areas: Vec<Uuid>,
+}
+
+pub static ZONE_FILTER: GlobalSignal<Option<ZoneFilter>> = Signal::global(|| None);
+
+/// The zone waiting for the next list, if any (taken once).
+pub fn take_zone() -> Option<ZoneFilter> {
+    if ZONE_FILTER.peek().is_some() {
+        ZONE_FILTER.write().take()
+    } else {
+        None
     }
 }
 

@@ -158,7 +158,7 @@ async fn end_monitor(State(state): State<AppState>, user: CurrentUser, Path(id):
 }
 
 /// The primary monitor for an area on a day: its own sub-zone or zone monitor.
-fn primary_on(all: &[MonitorAssignment], area: Uuid, day: NaiveDate) -> Vec<&MonitorAssignment> {
+pub(super) fn primary_on(all: &[MonitorAssignment], area: Uuid, day: NaiveDate) -> Vec<&MonitorAssignment> {
     all.iter().filter(|m| m.area_id == area && m.role.is_primary() && m.active_on(day)).collect()
 }
 

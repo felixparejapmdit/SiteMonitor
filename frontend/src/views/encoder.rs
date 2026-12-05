@@ -1,7 +1,8 @@
-//! Service 5's Daily Assignment Encoder: choose today's assignments or
-//! tomorrow's schedule, then encode by Group Slip (one project group's paper
-//! slip at a time, with quick-fill, progress and job-order printing), Grid
-//! (everyone, grouped, 50 per page) or Card (one person at a time).
+//! Service 5's Daily Assignment Encoder: Today (update and re-issue today's job
+//! orders mid-day) or Tomorrow (encode the schedule ahead), then encode by Group
+//! Slip (one project group's paper slip at a time, with zone quick-fill, progress
+//! and job-order printing), Grid (everyone, grouped, 50 per page) or Card (one
+//! person at a time).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -14,13 +15,16 @@ use uuid::Uuid;
 use crate::api;
 use crate::components::ui::{EmptyState, Icon};
 use crate::services::sync::{self, Outcome};
-use crate::state::{use_app, AppState};
+use crate::state::{use_app, AppState, ToastTone};
+use crate::util;
+use crate::views::job_orders;
 use crate::views::personnel::REFRESH as WORKERS_CHANGED;
 use crate::views::workforce_ops::{s, use_records, use_workers};
 use crate::views::workforce_print::PrintTab;
 
 const PAGE: usize = 50;
 const FIELDS: [&str; 3] = ["area", "project", "specificTask"];
+const KBD: &str = "ml-1 text-[10px] opacity-70";
 
 /// Service 5's names for the three statuses.
 pub fn legacy(s: WorkerStatus) -> &'static str {
@@ -112,12 +116,38 @@ async fn save_fields(app: AppState, w: Worker, tomorrow: bool, changes: Vec<(&'s
     api::put::<_, Worker>(&format!("/workers/{}/assignment", w.id), &Value::Object(body)).await.map(|_| ()).map_err(|e| e.message())
 }
 
+/// Quick-fill's zones as (id, full label, name): the map's top-level areas, or
+/// the areas inside the estate when the map is drawn as one estate outline.
+fn zones_of(flat: &[util::FlatArea]) -> Vec<(Uuid, String, String)> {
+    let roots = flat.iter().filter(|a| a.depth == 0 && !a.area.is_archived).count();
+    let depth = usize::from(roots == 1);
+    flat.iter()
+        .filter(|a| a.depth == depth && util::path_to(flat, a.area.id).iter().all(|p| !p.area.is_archived))
+        .map(|a| (a.area.id, util::area_path_label(flat, a.area.id), a.area.name.clone()))
+        .collect()
+}
+
+/// A zone's live sub-zones as (full label, label inside the zone), in map order.
+fn sub_zones(flat: &[util::FlatArea], zone: Uuid) -> Vec<(String, String)> {
+    flat.iter()
+        .filter_map(|a| {
+            let path = util::path_to(flat, a.area.id);
+            let at = path.iter().position(|p| p.area.id == zone)?;
+            (at + 1 < path.len() && path.iter().all(|p| !p.area.is_archived)).then(|| {
+                let names: Vec<&str> = path.iter().map(|p| p.area.name.as_str()).collect();
+                (names.join(" › "), names[at + 1..].join(" › "))
+            })
+        })
+        .collect()
+}
+
 #[component]
 pub fn Encoder() -> Element {
     let app = use_app();
     let workers = use_workers();
     let signatories = use_records("signatories");
-    let mut mode = use_signal(|| None::<&'static str>);
+    // Today: update and re-issue today's job orders mid-day. Tomorrow: encode ahead.
+    let mut day = use_signal(|| "today");
     let mut view = use_signal(|| "slip");
     let mut group_filter = use_signal(String::new);
     let mut slip = use_signal(String::new);
@@ -127,24 +157,19 @@ pub fn Encoder() -> Element {
     let mut modified = use_signal(HashSet::<Uuid>::new);
     // Edits shown at once, before the list reloads: (person, field) → value.
     let mut local = use_signal(HashMap::<(Uuid, &'static str), String>::new);
+    // Typed but not saved yet (the field still has focus); never read while
+    // rendering, so typing doesn't redraw the encoder.
+    let mut drafts = use_signal(HashMap::<(Uuid, &'static str), (Worker, String)>::new);
+    let mut m_zone = use_signal(|| None::<Uuid>);
     let mut m_area = use_signal(String::new);
     let mut m_project = use_signal(String::new);
     let mut m_task = use_signal(String::new);
     let mut overwrite = use_signal(|| false);
     let mut printing = use_signal(|| None::<(&'static str, String, &'static str)>);
 
-    let Some(md) = mode() else {
-        return rsx! {
-            div { class: "card p-8 flex flex-col items-center gap-5 text-center", "data-testid": "encoder-choice",
-                p { class: "text-lg font-semibold", "What are you encoding today?" }
-                div { class: "flex flex-wrap justify-center gap-3",
-                    button { class: "btn-primary btn-lg", "data-testid": "encoder-today", onclick: move |_| mode.set(Some("today")), Icon { name: "edit" } "Update today's assignments" }
-                    button { class: "btn-secondary btn-lg", "data-testid": "encoder-tomorrow", onclick: move |_| mode.set(Some("tomorrow")), Icon { name: "calendar" } "Encode tomorrow's schedule" }
-                }
-            }
-        };
-    };
-    let tomorrow = md == "tomorrow";
+    let tomorrow = day() == "tomorrow";
+    let today = chrono::Local::now().date_naive();
+    let days = [("today", "Today", today), ("tomorrow", "Tomorrow", today + chrono::Duration::days(1))].map(|(k, l, d)| (k, l, d.format("%a, %b %-d").to_string()));
     let mut people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     people.sort_by_key(|w| (w.project_group.to_lowercase(), w.name.to_lowercase()));
     let state = move |w: &Worker| {
@@ -180,6 +205,20 @@ pub fn Encoder() -> Element {
         });
     };
     let mut save = move |w: Worker, field: &'static str, val: String| save_many(w, vec![(field, val)]);
+    // Saves whatever is typed but not saved yet, before moving on.
+    let mut flush = move || {
+        let pending: Vec<((Uuid, &'static str), (Worker, String))> = drafts.write().drain().collect();
+        let mut by: Vec<(Worker, Vec<(&'static str, String)>)> = Vec::new();
+        for ((id, f), (w, v)) in pending {
+            match by.iter_mut().find(|(x, _)| x.id == id) {
+                Some((_, c)) => c.push((f, v)),
+                None => by.push((w, vec![(f, v)])),
+            }
+        }
+        for (w, changes) in by {
+            save_many(w, changes);
+        }
+    };
     let mut groups: Vec<String> = people.iter().map(|w| w.project_group.clone()).filter(|g| !g.trim().is_empty()).collect();
     groups.sort_by_key(|g| g.to_lowercase());
     groups.dedup();
@@ -189,6 +228,12 @@ pub fn Encoder() -> Element {
     projects.sort();
     projects.dedup();
     let job_kind: &'static str = if tomorrow { "tomorrow" } else { "jo" };
+    let approver = job_orders::approves(app);
+    // Quick-fill's zones: the map's top-level zones and, once one is chosen, its sub-zones.
+    let flat = app.flat_areas();
+    let zones = zones_of(&flat);
+    let zone_label = m_zone().and_then(|z| zones.iter().find(|(id, ..)| *id == z)).map(|(_, l, _)| l.clone()).unwrap_or_default();
+    let subs = m_zone().map(|z| sub_zones(&flat, z)).unwrap_or_default();
 
     // ----- Group slip
     let active = if slip().is_empty() || !groups.contains(&slip()) { groups.first().cloned().unwrap_or_default() } else { slip() };
@@ -229,23 +274,41 @@ pub fn Encoder() -> Element {
     let next_slip = {
         let groups = groups.clone();
         move |step: i32| {
+            flush();
             if groups.is_empty() {
                 return;
             }
             let i = (slip_idx as i32 + step).clamp(0, groups.len() as i32 - 1) as usize;
             slip.set(groups[i].clone());
+            m_zone.set(None);
             m_area.set(String::new());
             m_project.set(String::new());
             m_task.set(String::new());
         }
     };
+    let mut open_print = move |g: String, by: &'static str| {
+        flush();
+        printing.set(Some((job_kind, g, by)));
+        document::eval("setTimeout(() => document.querySelector('[data-testid=enc-print]')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)");
+    };
 
     let field_input = move |w: Worker, f: &'static str, st: &EncState, list: &'static str| {
         let v = get(st, f);
         let disabled = st.status == "Absent";
+        let typed = w.clone();
         rsx! {
             input { class: "field h-8 text-sm", list: "{list}", value: "{v}", disabled, "aria-label": "{f} for {w.name}", "data-testid": "enc-{f}",
-                onchange: move |e: FormEvent| save(w.clone(), f, e.value()) }
+                oninput: move |e: FormEvent| { drafts.write().insert((typed.id, f), (typed.clone(), e.value())); },
+                onchange: move |e: FormEvent| { drafts.write().remove(&(w.id, f)); save(w.clone(), f, e.value()) },
+                // ↑/↓ in a task: the previous or next person's task.
+                onkeydown: move |e: KeyboardEvent| {
+                    let step = match e.key() { Key::ArrowDown => 1, Key::ArrowUp => -1, _ => 0 };
+                    if f == "specificTask" && step != 0 && e.modifiers().is_empty() {
+                        e.prevent_default();
+                        document::eval(&format!("(() => {{ const all = [...document.querySelectorAll('[data-testid=encoder] [data-testid=enc-specificTask]:not(:disabled)')]; const n = all[all.indexOf(document.activeElement) + ({step})]; if (n) {{ n.focus(); n.select(); }} }})()"));
+                    }
+                },
+            }
         }
     };
 
@@ -256,18 +319,43 @@ pub fn Encoder() -> Element {
                 let mut next_slip = next_slip.clone();
                 move |e: KeyboardEvent| {
                     let m = e.modifiers();
-                    if m.alt() && e.key() == Key::Character("a".into()) { e.prevent_default(); fill(); }
-                    if m.alt() && e.key() == Key::ArrowRight { next_slip(1); }
-                    if m.alt() && e.key() == Key::ArrowLeft { next_slip(-1); }
-                    if m.ctrl() && e.key() == Key::Enter { next_slip(1); }
+                    let key = e.key();
+                    let letter = |c: &str| matches!(&key, Key::Character(k) if k.eq_ignore_ascii_case(c));
+                    if m.alt() && letter("a") { e.prevent_default(); fill(); }
+                    // Alt+← is also the browser's Back.
+                    else if m.alt() && key == Key::ArrowRight { e.prevent_default(); next_slip(1); }
+                    else if m.alt() && key == Key::ArrowLeft { e.prevent_default(); next_slip(-1); }
+                    else if m.ctrl() && key == Key::Enter { e.prevent_default(); next_slip(1); }
+                    else if m.ctrl() && m.shift() && letter("s") {
+                        e.prevent_default();
+                        flush();
+                        app.toast(ToastTone::Success, "Changes saved", Some("Every change also saves as you leave a field.".into()));
+                    }
                 }
             },
             datalist { id: "enc-areas", for a in areas.iter() { option { key: "{a}", value: "{a}" } } }
             datalist { id: "enc-projects", for p in projects.iter() { option { key: "{p}", value: "{p}" } } }
             div { class: "flex flex-wrap items-center gap-2",
-                p { class: "font-semibold", if tomorrow { "Encoding tomorrow's schedule" } else { "Updating today's assignments" } }
+                div { class: "inline-flex rounded-md border border-line p-0.5 bg-surface", role: "group", "aria-label": "Encode for",
+                    for (key, label, date) in days {
+                        button { key: "{key}",
+                            class: if day() == key { "px-3 h-9 rounded text-sm bg-accent-soft text-accent-ink" } else { "px-3 h-9 rounded text-sm text-muted hover:text-ink" },
+                            "aria-pressed": day() == key, "data-testid": "encoder-{key}",
+                            onclick: move |_| {
+                                if day() != key {
+                                    drafts.write().clear();
+                                    local.write().clear();
+                                    modified.write().clear();
+                                    printing.set(None);
+                                    day.set(key);
+                                }
+                            },
+                            span { class: "font-semibold", "{label}" }
+                            span { class: "ml-1.5", "{date}" }
+                        }
+                    }
+                }
                 span { class: "pill bg-tag-green-bg text-tag-green-text", "data-testid": "enc-updated", "Updated: {modified().len()}" }
-                button { class: "btn-ghost h-8", onclick: move |_| { mode.set(None); local.write().clear(); modified.write().clear(); }, "Change" }
                 span { class: "flex-1" }
                 select { class: "field w-auto h-9", "aria-label": "Group", "data-testid": "enc-group-filter", onchange: move |e| { group_filter.set(e.value()); page.set(0); card.set(0); },
                     option { value: "", "All groups" }
@@ -310,17 +398,41 @@ pub fn Encoder() -> Element {
                                     p { class: "font-semibold", "{active}" span { class: "text-muted font-normal", " ({members.len()} members)" } }
                                     span { class: "pill bg-tag-gray-bg text-tag-gray-text", "Signatory: {sig_name}" }
                                     span { class: "flex-1" }
-                                    button { class: "btn-secondary h-8", "data-testid": "enc-print-this", onclick: { let a = active.clone(); move |_| printing.set(Some((job_kind, a.clone(), "group"))) }, Icon { name: "archive" } "This group" }
-                                    button { class: "btn-secondary h-8", "data-testid": "enc-print-groups", onclick: move |_| printing.set(Some((job_kind, String::new(), "group"))), Icon { name: "archive" } "Print group JOs" }
-                                    button { class: "btn-primary h-8", "data-testid": "enc-print-signatory", onclick: move |_| printing.set(Some((job_kind, String::new(), "signatory"))), Icon { name: "archive" } "Print all (by signatory)" }
+                                    if !approver {
+                                        span { class: "text-xs text-muted", "data-testid": "enc-needs-approval", "Printing needs an approver's OK" }
+                                    }
+                                    button { class: "btn-secondary h-8", "data-testid": "enc-print-this", onclick: { let a = active.clone(); move |_| open_print(a.clone(), "group") }, Icon { name: "archive" } "This group" }
+                                    button { class: "btn-secondary h-8", "data-testid": "enc-print-groups", onclick: move |_| open_print(String::new(), "group"), Icon { name: "archive" } "Print group JOs" }
+                                    button { class: "btn-primary h-8", "data-testid": "enc-print-signatory", onclick: move |_| open_print(String::new(), "signatory"), Icon { name: "archive" } "Print all (by signatory)" }
                                 }
                                 div { class: "rounded-lg bg-accent-soft/50 p-3 space-y-2",
-                                    p { class: "text-sm font-medium", "Group quick-fill " span { class: "text-muted font-normal", "(set the common area, project and task once; adjust people below)" } }
-                                    div { class: "grid sm:grid-cols-[1fr_1fr_1fr_auto_auto] gap-2 items-center",
-                                        input { class: "field h-9", list: "enc-areas", placeholder: "Common area", "data-testid": "enc-master-area", value: "{m_area}", oninput: move |e| m_area.set(e.value()) }
-                                        input { class: "field h-9", list: "enc-projects", placeholder: "Common project", "data-testid": "enc-master-project", value: "{m_project}", oninput: move |e| m_project.set(e.value()) }
-                                        input { class: "field h-9", placeholder: "Common task", "data-testid": "enc-master-task", value: "{m_task}", oninput: move |e| m_task.set(e.value()) }
-                                        button { class: "btn-primary h-9", "data-testid": "enc-fill", onclick: { let mut fill = fill.clone(); move |_| fill() }, "Fill group" kbd { class: "ml-1 text-[10px] opacity-70", "Alt+A" } }
+                                    p { class: "text-sm font-medium", "Group quick-fill " span { class: "text-muted font-normal", "(choose the zone and sub-zone or type an area, then the project and task, once; adjust people below)" } }
+                                    div { class: "grid gap-2 sm:grid-cols-2 xl:grid-cols-5",
+                                        if !zones.is_empty() {
+                                            select { class: "field h-9", "aria-label": "Zone", "data-testid": "enc-master-zone",
+                                                onchange: {
+                                                    let zones = zones.clone();
+                                                    move |e: FormEvent| {
+                                                        let z = e.value().parse::<Uuid>().ok();
+                                                        m_zone.set(z);
+                                                        m_area.set(z.and_then(|z| zones.iter().find(|(id, ..)| *id == z)).map(|(_, l, _)| l.clone()).unwrap_or_default());
+                                                    }
+                                                },
+                                                option { value: "", selected: m_zone().is_none(), "Zone…" }
+                                                for (id, _, name) in zones.iter() { option { key: "{id}", value: "{id}", selected: m_zone() == Some(*id), "{name}" } }
+                                            }
+                                            select { class: "field h-9", "aria-label": "Sub-zone", "data-testid": "enc-master-subzone", disabled: subs.is_empty(),
+                                                onchange: { let whole = zone_label.clone(); move |e: FormEvent| m_area.set(if e.value().is_empty() { whole.clone() } else { e.value() }) },
+                                                option { value: "", selected: m_area() == zone_label, if m_zone().is_some() { "Whole zone" } else { "Sub-zone…" } }
+                                                for (full, inside) in subs.iter() { option { key: "{full}", value: "{full}", selected: m_area() == *full, "{inside}" } }
+                                            }
+                                        }
+                                        input { class: "field h-9", list: "enc-areas", placeholder: "Common area", "aria-label": "Common area", "data-testid": "enc-master-area", value: "{m_area}", oninput: move |e| m_area.set(e.value()) }
+                                        input { class: "field h-9", list: "enc-projects", placeholder: "Common project", "aria-label": "Common project", "data-testid": "enc-master-project", value: "{m_project}", oninput: move |e| m_project.set(e.value()) }
+                                        input { class: "field h-9", placeholder: "Common task", "aria-label": "Common task", "data-testid": "enc-master-task", value: "{m_task}", oninput: move |e| m_task.set(e.value()) }
+                                    }
+                                    div { class: "flex flex-wrap items-center gap-3",
+                                        button { class: "btn-primary h-9", "data-testid": "enc-fill", onclick: { let mut fill = fill.clone(); move |_| fill() }, "Fill group" kbd { class: KBD, "Alt+A" } }
                                         label { class: "flex items-center gap-1.5 text-sm", input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "enc-overwrite", checked: overwrite(), onchange: move |e| overwrite.set(e.checked()) } "Overwrite existing" }
                                     }
                                 }
@@ -352,11 +464,14 @@ pub fn Encoder() -> Element {
                                         }
                                     }
                                 }
-                                div { class: "flex items-center justify-between gap-2 pt-2 border-t border-line",
-                                    button { class: "btn-secondary h-9", "data-testid": "enc-slip-prev", disabled: slip_idx == 0, onclick: { let mut n = next_slip.clone(); move |_| n(-1) }, "← Previous slip" }
-                                    span { class: "text-xs text-muted", "Slip {slip_idx + 1} of {groups.len()} · {active}" }
+                                div { class: "flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line",
+                                    button { class: "btn-secondary h-9", "data-testid": "enc-slip-prev", disabled: slip_idx == 0, onclick: { let mut n = next_slip.clone(); move |_| n(-1) },
+                                        "← Previous slip" kbd { class: KBD, "Alt+←" } }
+                                    span { class: "text-xs text-muted", "data-testid": "enc-slip-pos", "Slip {slip_idx + 1} of {groups.len()} · {active}" }
                                     button { class: "btn-primary h-9", "data-testid": "enc-slip-next", onclick: { let mut n = next_slip.clone(); move |_| n(1) },
-                                        if slip_idx + 1 >= groups.len() { "Save & finish" } else { "Save & next slip →" } }
+                                        if slip_idx + 1 >= groups.len() { "Save & finish" } else { "Save & next slip →" }
+                                        kbd { class: KBD, "Ctrl+Enter" }
+                                    }
                                 }
                             }
                         }
@@ -432,7 +547,9 @@ pub fn Encoder() -> Element {
                     }
                 }
             }
-            p { class: "text-xs text-muted no-print", "Alt+A fill group · Ctrl+Enter save & next slip · Alt+← / Alt+→ switch slip · Tab moves between fields. Every change saves as you leave the field." }
+            p { class: "text-xs text-muted no-print", "data-testid": "enc-keys",
+                "Alt+A fill group · Ctrl+Enter save & next slip · Alt+← / Alt+→ switch slip · ↑ / ↓ previous or next person's task · Tab next field · Ctrl+Shift+S save all. Every change also saves as you leave the field."
+            }
             if let Some((kind, g, by)) = printing() {
                 section { class: "space-y-2 pt-4 border-t border-line", "data-testid": "enc-print",
                     div { class: "flex justify-between no-print", p { class: "font-semibold", "Job orders" } button { class: "btn-ghost h-8", onclick: move |_| printing.set(None), "Close" } }
@@ -453,5 +570,46 @@ mod tests {
         assert_eq!(next_status("Present"), "Absent");
         assert_eq!(next_status("Absent"), "Passes");
         assert_eq!(next_status("Passes"), "Present");
+    }
+
+    fn area(id: u128, parent: Option<u128>, depth: usize, name: &str, archived: bool) -> util::FlatArea {
+        util::FlatArea {
+            area: SpatialArea {
+                id: Uuid::from_u128(id),
+                base_map_id: Uuid::nil(),
+                parent_id: parent.map(Uuid::from_u128),
+                name: name.into(),
+                zone_class: ZoneClass::Recreational,
+                polygon_points: vec![],
+                is_archived: archived,
+            },
+            status: AreaStatus::Optimal,
+            status_reason: String::new(),
+            executive_summary: None,
+            depth,
+            child_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn quick_fill_offers_zones_then_their_live_sub_zones() {
+        let flat = vec![
+            area(1, None, 0, "Main", false),
+            area(2, Some(1), 1, "South Wing", false),
+            area(3, Some(2), 2, "Library", false),
+            area(4, Some(1), 1, "Old Shed", true),
+            area(5, None, 0, "Garden", false),
+        ];
+        let names: Vec<String> = zones_of(&flat).into_iter().map(|z| z.2).collect();
+        assert_eq!(names, ["Main", "Garden"]);
+        assert_eq!(
+            sub_zones(&flat, Uuid::from_u128(1)),
+            vec![("Main › South Wing".to_string(), "South Wing".to_string()), ("Main › South Wing › Library".to_string(), "South Wing › Library".to_string())]
+        );
+        assert!(sub_zones(&flat, Uuid::from_u128(5)).is_empty());
+        // A map drawn as one estate outline: the zones are inside it.
+        let estate = vec![area(9, None, 0, "Estate", false), area(1, Some(9), 1, "Zone 1-A", false), area(2, Some(1), 2, "H1", false)];
+        assert_eq!(zones_of(&estate), vec![(Uuid::from_u128(1), "Estate › Zone 1-A".to_string(), "Zone 1-A".to_string())]);
+        assert_eq!(sub_zones(&estate, Uuid::from_u128(1)), vec![("Estate › Zone 1-A › H1".to_string(), "H1".to_string())]);
     }
 }

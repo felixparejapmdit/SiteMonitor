@@ -42,6 +42,7 @@ fn sees_incidents(user: &CurrentUser) -> bool {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/maintenance/dashboard", get(dashboard))
+        .route("/maintenance/zones", get(zone_board))
         .route("/maintenance/alerts", get(list))
         .route("/maintenance/alerts/critical", get(critical))
         .route("/maintenance/alerts/sweep", post(sweep_now))
@@ -626,6 +627,99 @@ async fn dashboard(State(state): State<AppState>, user: CurrentUser) -> AppResul
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
     Ok(Json(stats(&state.db, &scope, today() - Duration::days(6), today(), sees_incidents(&user)).await?))
+}
+
+/// The zone a record counts in, if this person may see it.
+fn zone_at<'a>(by: &'a mut HashMap<Uuid, ZoneLoad>, scope: &Scope, area: &Value) -> Option<&'a mut ZoneLoad> {
+    let a = uuid(area).filter(|a| scope.sees(*a))?;
+    Some(by.entry(a).or_insert_with(|| ZoneLoad { area_id: a, ..Default::default() }))
+}
+
+/// The Maintenance dashboard: every live zone in reach (and any other zone in
+/// reach that still has open work), each with today's monitor and its own open
+/// concerns, repairs and inspection rounds.
+async fn zone_board(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<MaintBoard>> {
+    need_any(&user, READERS)?;
+    let db = &state.db;
+    let scope = Scope::load(db, &user).await?;
+    let day = today();
+    let mut by: HashMap<Uuid, ZoneLoad> = scope
+        .areas
+        .iter()
+        .filter(|a| scope.sees(a.id) && crate::services::workforce_zones::active(&scope.areas, a.id))
+        .map(|a| (a.id, ZoneLoad { area_id: a.id, ..Default::default() }))
+        .collect();
+
+    let concerns = "SELECT jsonb_build_object('p', d.priority, 'target', d.target_date, 'area', a.area_id) AS j \
+                    FROM maint_concern_details d JOIN decision_alerts a ON a.id = d.issue_id WHERE d.status NOT IN ('Closed', 'Cancelled')";
+    for c in q(db, concerns, vec![]).await? {
+        if let Some(z) = zone_at(&mut by, &scope, &c["area"]) {
+            z.concerns[Priority::ALL.iter().position(|p| Some(p.as_str()) == c["p"].as_str()).unwrap_or(2)] += 1;
+            z.overdue += day_of(&c["target"]).is_some_and(|t| t < day) as i64;
+        }
+    }
+    let work = "SELECT jsonb_build_object('status', status, 'target', target_date, 'area', area_id) AS j FROM maint_work_orders WHERE status NOT IN ('Closed', 'Cancelled')";
+    for w in q(db, work, vec![]).await? {
+        if let Some(z) = zone_at(&mut by, &scope, &w["area"]) {
+            let status = serde_json::from_value::<shared::maintenance::WorkStatus>(w["status"].clone()).ok();
+            if let Some(i) = REPAIR_STAGES.iter().position(|s| Some(*s) == status) {
+                z.repairs[i] += 1;
+            }
+            z.overdue += day_of(&w["target"]).is_some_and(|t| t < day) as i64;
+        }
+    }
+    // Today's rounds, and forms from the six days before that never came back.
+    let rounds = "SELECT jsonb_build_object('status', status, 'due', due_on, 'area', area_id) AS j FROM maint_occurrences \
+                  WHERE status <> 'Excepted' AND due_on BETWEEN $1::date AND $2::date";
+    for o in q(db, rounds, vec![(day - Duration::days(6)).to_string().into(), day.to_string().into()]).await? {
+        let back = matches!(o["status"].as_str(), Some("Returned" | "Encoded"));
+        let Some(due) = day_of(&o["due"]) else { continue };
+        if let Some(z) = zone_at(&mut by, &scope, &o["area"]) {
+            if due == day {
+                z.due_today += 1;
+                z.back_today += back as i64;
+            } else if !back {
+                z.missing += 1;
+            }
+        }
+    }
+    let last = "SELECT jsonb_build_object('area', area_id, 'day', max(due_on)) AS j FROM maint_occurrences \
+                WHERE status IN ('Returned', 'Encoded') AND due_on <= $1::date GROUP BY area_id";
+    for r in q(db, last, vec![day.to_string().into()]).await? {
+        if let Some(z) = uuid(&r["area"]).and_then(|a| by.get_mut(&a)) {
+            z.last_inspected = day_of(&r["day"]);
+        }
+    }
+    // The latest revision of each encoding waiting for someone else's review.
+    let review = "SELECT jsonb_build_object('area', x.area_id) AS j FROM maint_inspections x \
+                  WHERE x.status = 'Submitted' AND NOT EXISTS (SELECT 1 FROM maint_inspections n WHERE n.supersedes = x.id)";
+    for i in q(db, review, vec![]).await? {
+        if let Some(z) = zone_at(&mut by, &scope, &i["area"]) {
+            z.to_review += 1;
+        }
+    }
+
+    let monitors: Vec<shared::maintenance::MonitorAssignment> = rows(db, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x", vec![]).await?;
+    let mut zones: Vec<ZoneLoad> = by
+        .into_values()
+        .map(|mut z| {
+            let area = scope.areas.iter().find(|a| a.id == z.area_id);
+            z.name = area.map(|a| a.name.clone()).unwrap_or_else(|| "(zone removed)".into());
+            z.parent_id = area.and_then(|a| a.parent_id);
+            z.monitor = super::foundation::primary_on(&monitors, z.area_id, day).first().map(|m| m.worker_id);
+            z
+        })
+        .collect();
+    zones.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Incidents: restricted.
+    let incidents_open = if sees_incidents(&user) {
+        let open = q(db, "SELECT jsonb_build_object('area', area_id) AS j FROM maint_incidents WHERE status <> 'Closed'", vec![]).await?;
+        Some(open.iter().filter(|i| uuid(&i["area"]).is_none_or(|a| scope.sees(a))).count() as i64)
+    } else {
+        None
+    };
+    Ok(Json(MaintBoard { zones, incidents_open }))
 }
 
 async fn latest(db: &impl ConnectionTrait, kind: SnapshotKind, key: &str) -> AppResult<Option<ReportSnapshot>> {

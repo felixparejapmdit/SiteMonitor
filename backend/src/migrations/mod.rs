@@ -22,6 +22,7 @@ mod m20261208_000017_alerts_snapshots;
 mod m20261209_000018_maintenance_fixes;
 mod m20261210_000019_first_time_setup;
 mod m20261211_000020_appearance;
+mod m20261212_000021_job_order_requests;
 
 pub struct Migrator;
 
@@ -49,6 +50,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000018_maintenance_fixes::Migration),
             Box::new(m20261210_000019_first_time_setup::Migration),
             Box::new(m20261211_000020_appearance::Migration),
+            Box::new(m20261212_000021_job_order_requests::Migration),
         ]
     }
 }

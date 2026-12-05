@@ -131,7 +131,7 @@ test.beforeAll(async () => {
   await ctx.dispose();
   const fixed = [
     "/", "/agenda", "/crew", "/equipment", "/decisions", "/map-studio", "/people", "/assignments", "/personnel", "/workforce", "/operations",
-    "/clinic", "/access", "/settings", "/archive", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
+    "/clinic", "/access", "/settings", "/archive", "/maintenance/dashboard", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
     "/maintenance/inspections", "/maintenance/concerns", "/maintenance/work-orders", "/maintenance/equipment-care", "/maintenance/emergency",
   ];
   routes = [
@@ -141,7 +141,7 @@ test.beforeAll(async () => {
     { name: "handover", path: `/handover/${items[0].id}` },
     { name: "not-found", path: "/no-such-page" },
   ];
-  expect(routes).toHaveLength(27);
+  expect(routes).toHaveLength(28);
 });
 
 test.afterAll(async () => {

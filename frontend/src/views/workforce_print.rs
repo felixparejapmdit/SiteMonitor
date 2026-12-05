@@ -7,10 +7,13 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 use serde_json::json;
+use shared::job_orders::{self as jo, JobOrderBatch, JobOrderStatus};
 use shared::*;
 use uuid::Uuid;
 
 use crate::components::ui::{EmptyState, Icon};
+use crate::state::use_app;
+use crate::views::job_orders;
 use crate::views::workforce_ops::{s, s5print, use_records, use_workers, S5Preview};
 
 /// Another page (e.g. Assignments) asks the Print tab to open a report, for some people.
@@ -18,6 +21,21 @@ pub static PRINT_REQUEST: GlobalSignal<Option<(&'static str, Vec<Uuid>)>> = Sign
 
 fn tomorrow() -> String {
     (chrono::Local::now().date_naive() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string()
+}
+
+/// The job orders a print view shows: the chosen people, else the group's (none
+/// = everyone), with a fingerprint of what they say. The encoder's print buttons
+/// ask for exactly this batch.
+pub fn batch_for(workers: &[Worker], chosen: Vec<Uuid>, group: &str, date: String, mode: &str, sig: String) -> JobOrderBatch {
+    let ids: Vec<Uuid> = if chosen.is_empty() && !group.is_empty() { workers.iter().filter(|w| w.project_group == group).map(|w| w.id).collect() } else { chosen };
+    let mut scope: Vec<&Worker> = workers.iter().filter(|w| if ids.is_empty() { !w.archived } else { ids.contains(&w.id) }).collect();
+    scope.sort_by_key(|w| w.id);
+    let fingerprint = jo::fingerprint(scope.iter().flat_map(|w| {
+        [w.id.to_string(), w.name.clone(), w.trade.clone(), w.project_group.clone(), w.status.label().to_string(), w.remarks.clone(), w.area.clone(), w.project.clone(), w.task.clone()]
+            .into_iter()
+            .chain([w.tomorrow_status.clone(), w.tomorrow_reason.clone(), w.tomorrow_area.clone(), w.tomorrow_project.clone(), w.tomorrow.clone()])
+    }));
+    JobOrderBatch { ids, date, mode: mode.into(), sig, fingerprint }.normalized()
 }
 
 #[component]
@@ -49,6 +67,7 @@ pub fn PrintTab(
 /// Service 5's print view: date, print scope, default signatory, "Print Now".
 #[component]
 fn JobOrders(ids: Vec<Uuid>, start_group: String, start_by: &'static str, date: String) -> Element {
+    let app = use_app();
     let workers = use_workers();
     let sigs = use_records("signatories");
     let from_encoder = !date.is_empty();
@@ -61,12 +80,14 @@ fn JobOrders(ids: Vec<Uuid>, start_group: String, start_by: &'static str, date: 
     });
     let mut sig = use_signal(String::new);
     let mut chosen = use_signal(|| ids.clone());
-    let group_ids: Vec<Uuid> = if start_group.is_empty() {
-        vec![]
-    } else {
-        workers.read().clone().unwrap_or_default().into_iter().filter(|w| w.project_group == start_group).map(|w| w.id).collect()
-    };
-    let picked: Vec<String> = if chosen().is_empty() { group_ids } else { chosen() }.iter().map(Uuid::to_string).collect();
+    let loaded = workers.read().is_some();
+    let everyone = workers.read().clone().unwrap_or_default();
+    // Without "Approve job orders", this exact batch prints only once it's approved.
+    let batch = batch_for(&everyone, chosen(), &start_group, day(), mode(), sig());
+    let picked: Vec<String> = batch.ids.iter().map(Uuid::to_string).collect();
+    let approver = job_orders::approves(app);
+    let latest = if approver { None } else { job_orders::latest_for(app, &batch) };
+    let can_print = approver || latest.as_ref().is_some_and(|r| r.status == JobOrderStatus::Approved);
     let names: Vec<String> = sigs.read().clone().unwrap_or_default().iter().map(|v| s(v, "name")).filter(|n| !n.is_empty()).collect();
     let n = chosen().len();
     rsx! {
@@ -97,7 +118,11 @@ fn JobOrders(ids: Vec<Uuid>, start_group: String, start_by: &'static str, date: 
                 }
             }
         }
-        S5Preview { report: "jobOrders", args: json!([{ "ids": picked, "date": day(), "mode": mode(), "sig": sig() }]) }
+        // Only once the people are loaded, so nobody asks for an empty batch.
+        if !approver && loaded {
+            job_orders::AskToPrint { batch, latest }
+        }
+        S5Preview { report: "jobOrders", args: json!([{ "ids": picked, "date": day(), "mode": mode(), "sig": sig() }]), can_print }
     }
 }
 

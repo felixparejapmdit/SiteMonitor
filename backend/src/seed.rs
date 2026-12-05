@@ -78,7 +78,7 @@ const ESTATE_TABLES: &str = "equipment_reservations, asset_transfer_logs, photo_
 
 /// The workforce merged from Service 5: people, every list (duty, attendance,
 /// overtime, visitations, signatories, clinic, pick lists) and its snapshots.
-const WORKFORCE_TABLES: &str = "workforce_records, workforce_snapshots, workers";
+const WORKFORCE_TABLES: &str = "workforce_records, workforce_snapshots, workers, job_order_requests";
 
 /// Settings → "Clear data": every operational record goes, the estate and the
 /// workforce alike, leaving a blank map. Sign-in accounts and settings stay.

@@ -13,7 +13,7 @@ use crate::services::offline_queue::{self, OfflineMutation};
 use crate::state::{AppState, ToastTone};
 use crate::util;
 
-pub const ALL_SCOPES: [DataScope; 9] = [
+pub const ALL_SCOPES: [DataScope; 10] = [
     DataScope::Map,
     DataScope::WorkItems,
     DataScope::Assets,
@@ -23,6 +23,7 @@ pub const ALL_SCOPES: [DataScope; 9] = [
     DataScope::Photos,
     DataScope::Settings,
     DataScope::Users,
+    DataScope::JobOrders,
 ];
 
 /// Fetches one slice of data into the cache. Failures keep the old data.
@@ -104,6 +105,9 @@ pub async fn load(app: AppState, scope: DataScope) {
         }
         DataScope::Maintenance => {
             *crate::views::maint::EPOCH.write() += 1;
+        }
+        DataScope::JobOrders => {
+            *crate::views::job_orders::EPOCH.write() += 1;
         }
         DataScope::Workforce => {
             *crate::views::personnel::REFRESH.write() += 1;

@@ -37,6 +37,8 @@ pub enum Permission {
     ManageVisitations,
     ManageSignatories,
     PrintWorkforce,
+    /// Approve job order print requests, and print job orders without asking.
+    ApproveJobOrders,
     BackupWorkforce,
     // Issues & decisions
     RaiseIssues,
@@ -86,7 +88,7 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
     ("Crew & equipment", &[ManageCrew, OperateEquipment, ManageEquipment]),
     (
         "Workforce (Service 5)",
-        &[ManageWorkforce, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories, PrintWorkforce, BackupWorkforce, ManageClinic],
+        &[ManageWorkforce, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories, PrintWorkforce, ApproveJobOrders, BackupWorkforce, ManageClinic],
     ),
     ("Issues & decisions", &[RaiseIssues, PublishDecisions, AnswerDecisions]),
     ("Schedule", &[ManageSchedule, BookQuietDays]),
@@ -97,10 +99,10 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 43] = [
+    pub const ALL: [Permission; 44] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
-        ManageSignatories, PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
+        ManageSignatories, PrintWorkforce, ApproveJobOrders, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
         ManageMap, ManagePeople, ManageAccess, ManageSettings, AccessConstruction, AccessMaintenance, ViewMaintenance, AssignMonitors,
         ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork, VerifyWork,
         ManagePlans, RecordReadings, ViewIncidents, ManageIncidents,
@@ -129,6 +131,7 @@ impl Permission {
             ManageVisitations => "Visitations",
             ManageSignatories => "Signatories",
             PrintWorkforce => "Print centre (ID cards, job orders, forms)",
+            ApproveJobOrders => "Approve job orders for printing",
             BackupWorkforce => "Backup, restore & snapshots",
             RaiseIssues => "Report issues",
             PublishDecisions => "Send decisions to the owner",
@@ -177,6 +180,7 @@ impl Permission {
             ManageVisitations => "Schedule and record visitations, visitation groups and ministers.",
             ManageSignatories => "Add signatories, their signatures and the project groups they sign for.",
             PrintWorkforce => "Print ID cards, job orders, attendance lists, family rosters and update forms.",
+            ApproveJobOrders => "Approve or reject requests to print job orders, and print them without asking. Anyone else who prints job orders asks first.",
             BackupWorkforce => "Download encrypted backups, import Service 5 backups, restore packages and snapshots.",
             RaiseIssues => "Send problems from the field to the office.",
             PublishDecisions => "Turn field reports into decisions for the owner.",
@@ -225,7 +229,7 @@ pub fn role_defaults(role: UserRole) -> &'static [Permission] {
         UserRole::OfficeAdmin => &[
             ManageProjects, UpdateProgress, UploadPhotos, ManagePhotoNotes, ManageCrew, OperateEquipment, ManageEquipment,
             ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories,
-            PrintWorkforce, BackupWorkforce, RaiseIssues, PublishDecisions, ManageSchedule, ManageMap, ManagePeople, ManageAccess, ManageSettings,
+            PrintWorkforce, ApproveJobOrders, BackupWorkforce, RaiseIssues, PublishDecisions, ManageSchedule, ManageMap, ManagePeople, ManageAccess, ManageSettings,
             AccessConstruction, AccessMaintenance,
         ],
     }

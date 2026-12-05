@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::maintenance::Priority;
+use crate::maintenance::{Priority, WorkStatus};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum AlertRule {
@@ -324,6 +324,117 @@ impl MaintStats {
     }
 }
 
+/// Open work-order stages, in order: the Maintenance dashboard's repair pipeline.
+pub const REPAIR_STAGES: [WorkStatus; 9] = [
+    WorkStatus::AwaitingAssessment,
+    WorkStatus::Assigned,
+    WorkStatus::InProgress,
+    WorkStatus::AwaitingMaterials,
+    WorkStatus::AwaitingApproval,
+    WorkStatus::AwaitingContractor,
+    WorkStatus::Mitigated,
+    WorkStatus::AwaitingVerification,
+    WorkStatus::FailedVerification,
+];
+
+/// One zone on the Maintenance dashboard: today's monitor and the zone's own
+/// open work (a sub-zone's records count in the sub-zone's row).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ZoneLoad {
+    pub area_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+    /// Today's primary monitor (a workforce person), if any.
+    pub monitor: Option<Uuid>,
+    /// Open concerns by priority, P1 to P4.
+    pub concerns: [i64; 4],
+    /// Open work orders by stage, in `REPAIR_STAGES` order.
+    pub repairs: [i64; 9],
+    /// Concerns and work orders past their target date.
+    pub overdue: i64,
+    /// Inspections due today, and how many of their forms are back.
+    pub due_today: i64,
+    pub back_today: i64,
+    /// Inspections due in the six days before today whose form never came back.
+    pub missing: i64,
+    /// Encoded inspections waiting for someone else's review.
+    pub to_review: i64,
+    /// The last day an inspection here was done (its form came back).
+    pub last_inspected: Option<NaiveDate>,
+}
+
+/// How a zone stands on the dashboard, from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZoneHealth {
+    Clear,
+    Pending,
+    Attention,
+}
+
+impl ZoneLoad {
+    fn stage(&self, s: WorkStatus) -> i64 {
+        REPAIR_STAGES.iter().position(|x| *x == s).map_or(0, |i| self.repairs[i])
+    }
+    pub fn open_concerns(&self) -> i64 {
+        self.concerns.iter().sum()
+    }
+    /// P1 and P2.
+    pub fn urgent_concerns(&self) -> i64 {
+        self.concerns[0] + self.concerns[1]
+    }
+    pub fn open_repairs(&self) -> i64 {
+        self.repairs.iter().sum()
+    }
+    /// Assigned, in progress, temporarily mitigated, or back after a failed check.
+    pub fn being_repaired(&self) -> i64 {
+        [WorkStatus::Assigned, WorkStatus::InProgress, WorkStatus::Mitigated, WorkStatus::FailedVerification].iter().map(|s| self.stage(*s)).sum()
+    }
+    /// Waiting for materials, approval or a contractor.
+    pub fn waiting(&self) -> i64 {
+        REPAIR_STAGES.iter().zip(self.repairs).filter(|(s, _)| s.is_waiting()).map(|(_, n)| n).sum()
+    }
+    pub fn failed_checks(&self) -> i64 {
+        self.stage(WorkStatus::FailedVerification)
+    }
+    /// Attention (red): an open P1/P2 concern, anything past its target date, or a
+    /// repair that failed its check. Pending (amber): other open concerns or
+    /// repairs, or a missing inspection form. Clear (green): nothing open.
+    pub fn health(&self) -> ZoneHealth {
+        if self.urgent_concerns() > 0 || self.overdue > 0 || self.failed_checks() > 0 {
+            ZoneHealth::Attention
+        } else if self.open_concerns() + self.open_repairs() + self.missing > 0 {
+            ZoneHealth::Pending
+        } else {
+            ZoneHealth::Clear
+        }
+    }
+    /// Adds another zone's counts to these (a sub-zone into its parent's total).
+    pub fn add(&mut self, o: &ZoneLoad) {
+        for (a, b) in self.concerns.iter_mut().zip(o.concerns) {
+            *a += b;
+        }
+        for (a, b) in self.repairs.iter_mut().zip(o.repairs) {
+            *a += b;
+        }
+        self.overdue += o.overdue;
+        self.due_today += o.due_today;
+        self.back_today += o.back_today;
+        self.missing += o.missing;
+        self.to_review += o.to_review;
+        self.last_inspected = self.last_inspected.max(o.last_inspected);
+    }
+}
+
+/// The Maintenance dashboard: every zone in reach, and the open incidents for
+/// people who may see incidents.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MaintBoard {
+    pub zones: Vec<ZoneLoad>,
+    pub incidents_open: Option<i64>,
+}
+
 /// How each figure is worked out (printed with every report and CSV).
 pub const KPI_NOTES: [(&str, &str); 6] = [
     ("Inspection completion", "Complete encodings divided by inspections due in the period. Missing, not returned and partial forms (any blank or not-inspected line) don't count as complete. N/A when nothing was due."),
@@ -463,5 +574,38 @@ mod tests {
         assert!(a.is_live(t0 + Duration::hours(2)));
         a.resolved_at = Some(t0);
         assert!(!a.is_live(t0 + Duration::hours(3)));
+    }
+
+    #[test]
+    fn a_zone_turns_red_amber_or_green() {
+        let stage = |s: WorkStatus| REPAIR_STAGES.iter().position(|x| *x == s).unwrap();
+        let mut z = ZoneLoad::default();
+        assert_eq!(z.health(), ZoneHealth::Clear);
+        z.concerns[2] = 1; // P3
+        assert_eq!(z.health(), ZoneHealth::Pending);
+        z.concerns[1] = 1; // P2
+        assert_eq!(z.health(), ZoneHealth::Attention);
+        let mut z = ZoneLoad { missing: 1, ..Default::default() };
+        assert_eq!(z.health(), ZoneHealth::Pending);
+        z.overdue = 1;
+        assert_eq!(z.health(), ZoneHealth::Attention);
+        let mut z = ZoneLoad::default();
+        z.repairs[stage(WorkStatus::AwaitingMaterials)] = 2;
+        z.repairs[stage(WorkStatus::InProgress)] = 1;
+        assert_eq!((z.health(), z.waiting(), z.being_repaired(), z.open_repairs()), (ZoneHealth::Pending, 2, 1, 3));
+        z.repairs[stage(WorkStatus::FailedVerification)] = 1;
+        assert_eq!((z.health(), z.being_repaired(), z.failed_checks()), (ZoneHealth::Attention, 2, 1));
+    }
+
+    #[test]
+    fn a_sub_zone_adds_into_its_parent() {
+        let day = |d: u32| NaiveDate::from_ymd_opt(2026, 12, d);
+        let mut parent = ZoneLoad { concerns: [1, 0, 0, 0], overdue: 1, due_today: 1, last_inspected: day(2), ..Default::default() };
+        let child = ZoneLoad { concerns: [0, 0, 2, 0], repairs: [1, 0, 0, 0, 0, 0, 0, 0, 0], due_today: 2, back_today: 1, missing: 1, to_review: 1, last_inspected: day(4), ..Default::default() };
+        parent.add(&child);
+        assert_eq!((parent.concerns, parent.open_repairs(), parent.overdue), ([1, 0, 2, 0], 1, 1));
+        assert_eq!((parent.due_today, parent.back_today, parent.missing, parent.to_review, parent.last_inspected), (3, 1, 1, 1, day(4)));
+        parent.add(&ZoneLoad::default());
+        assert_eq!(parent.last_inspected, day(4), "a zone never inspected doesn't hide a later round");
     }
 }

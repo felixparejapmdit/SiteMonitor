@@ -48,6 +48,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "map" => &["M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2z", "M9 4v14", "M15 6v14"],
         "archive" => &["M3 5h18v4H3z", "M5 9v11h14V9", "M10 13h4"],
         "check" => &["M5 12.5 10 17l9-10"],
+        "clipboard" => &["M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z", "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2", "M9 12h6", "M9 16h4"],
         "x" => &["M6 6l12 12", "M18 6 6 18"],
         "plus" => &["M12 5v14", "M5 12h14"],
         "minus" => &["M5 12h14"],
@@ -93,6 +94,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "settings" => &["M4 6h9", "M17 6h3", "M15 4v4", "M4 12h3", "M11 12h9", "M9 10v4", "M4 18h11", "M19 18h1", "M17 16v4"],
         "trash" => &["M4 7h16", "M10 11v6", "M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"],
         "chevron-up" => &["M6 15l6-6 6 6"],
+        "dashboard" => &["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
         _ => &["M12 12h.01"],
     };
     rsx! {

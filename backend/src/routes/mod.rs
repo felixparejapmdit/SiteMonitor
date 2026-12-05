@@ -4,6 +4,7 @@ pub mod agenda;
 pub mod assets;
 pub mod decisions;
 pub mod estate;
+pub mod job_orders;
 pub mod manpower;
 pub mod photos;
 pub mod settings;
@@ -132,6 +133,8 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/auth/workspace", put(workspaces::remember))
         .route("/workspaces/reviews", get(workspaces::reviews))
         .route("/workspaces/classify", post(workspaces::classify))
+        // Job order print requests and their approval
+        .merge(job_orders::routes())
         // Maintenance workspace (internal; every handler checks its own permission and zones)
         .merge(maint::routes().route_layer(middleware::from_fn_with_state(state.clone(), maint::gate)))
         .route_layer(middleware::from_fn_with_state(state, crate::auth::guard));
