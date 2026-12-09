@@ -8,11 +8,26 @@ pub mod appearance;
 pub mod archive;
 pub mod assignments;
 pub mod home;
+pub mod infractions;
 pub mod job_orders;
 pub mod people;
 pub mod clinic;
 pub mod encoder;
+pub mod financial;
+pub mod financial_audit;
+pub mod financial_closeout;
+pub mod financial_costing;
+pub mod financial_encode;
+pub mod financial_guard;
+pub mod financial_keys;
+pub mod financial_ledger;
+pub mod financial_menu;
+pub mod financial_onboarding;
+pub mod financial_purchases;
+pub mod financial_receipts;
+pub mod financial_undo;
 pub mod personnel;
+pub mod portal;
 pub mod profile;
 pub mod print_export;
 pub mod workforce_more;
@@ -37,7 +52,7 @@ use crate::state::AppState;
 /// sub-items list the same tabs and share the open one (`ui::PAGE_TABS`).
 /// Named after the Service 5 pages they replace.
 pub const WORKFORCE_TABS: &[&str] =
-    &["Dashboard", "Assignments", "Departments", "ID Cards", "Project Groups", "Visitations", "Reassign Volunteers", "Attendance Gen", "Update Forms", "Archived Personnel", "Areas & zones"];
+    &["Assignments", "Departments", "ID Cards", "Project Groups", "Visitations", "Reassign Volunteers", "Attendance Gen", "Update Forms", "Archived Personnel", "Profile Requests", "Areas & zones"];
 pub const OPERATIONS_TABS: &[&str] = &[
     "Overnight Duty", "Duty History", "Encoder", "Monthly Attendance", "OT Calculator", "OT Entries", "Org Chart", "History Log", "Dependability", "Signatories",
     "Bulk Update", "Pick Lists", "Print",
@@ -71,6 +86,18 @@ pub fn tab_permission(tab: &str) -> Permission {
         "Signatories" => Permission::ManageSignatories,
         _ => Permission::ManageWorkforce,
     }
+}
+
+/// Any of these reads the workers list (mirrors `WORKFORCE_MODULES` in
+/// backend/src/routes/workforce.rs, which refuses everyone else).
+pub const WORKFORCE_MODULES: [Permission; 10] = [
+    Permission::ManageWorkforce, Permission::ManageCrew, Permission::ViewWorkforceReports, Permission::ManageDuty, Permission::ManageOvertime,
+    Permission::ManageVisitations, Permission::ManageSignatories, Permission::PrintWorkforce, Permission::BackupWorkforce, Permission::ManageClinic,
+];
+
+/// May read the workers list (Crew, the people in quick search).
+pub fn reads_workforce(app: AppState) -> bool {
+    WORKFORCE_MODULES.iter().any(|p| app.can(*p))
 }
 
 /// Tabs for a page key ("" = the page has none).

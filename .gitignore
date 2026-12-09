@@ -57,6 +57,13 @@ keys/
 # Local tooling
 .serena/
 PLAN_MERGE_SERVICE5.md
+# The owner's private source files for the merge (D-04); only the folder's README is tracked
+/docs/merge/unified-integration/sources/*
+!/docs/merge/unified-integration/sources/README.md
 
 # Python bytecode
 __pycache__/
+# Tool and editor state, and a local audit note (scripts/git_hygiene.py fails if one is tracked)
+*.stackdump
+.vscode/
+/USER_ACCOUNT_AUDIT.md

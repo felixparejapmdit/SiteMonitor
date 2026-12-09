@@ -6,7 +6,7 @@
  * appears for that exact batch only once it's approved.
  */
 import { APIRequestContext, Browser, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
@@ -28,7 +28,7 @@ const tomorrow = () => {
 test.beforeAll(async () => {
   resetDatabase();
   const admin = await as("OfficeAdmin");
-  const sample = await admin.post("/api/settings/sample-data");
+  const sample = await admin.post("/api/settings/sample-data", { data: CONFIRM.sampleData });
   expect(sample.ok(), await sample.text()).toBeTruthy();
   // Jun prints (the print centre) but doesn't approve.
   const jun = (await (await admin.get("/api/access")).json()).users.find((u: { name: string }) => u.name.startsWith("Jun"));
@@ -236,7 +236,7 @@ test("an encoder who doesn't approve asks from the slip, and asks again after a 
 
 test("with no one getting job orders the button goes away, and J still opens them", async ({ page }) => {
   const admin = await as("OfficeAdmin");
-  expect((await admin.post("/api/settings/clear-data")).ok()).toBeTruthy();
+  expect((await admin.post("/api/settings/clear-data", { data: CONFIRM.clearData })).ok()).toBeTruthy();
   await admin.dispose();
   await openAs(page, "OfficeAdmin");
   await expect(page.getByTestId("sidebar")).toBeVisible();

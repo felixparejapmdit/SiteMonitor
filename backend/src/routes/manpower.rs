@@ -147,6 +147,7 @@ pub async fn reallocate(
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Notifications]).await;
 
-    let items = WorkItems::find().all(&state.db).await?.into_iter().map(convert::work_item).collect();
+    // The reply lists only projects this person may see (HOST-434-03).
+    let items = WorkItems::find().all(&state.db).await?.into_iter().filter_map(convert::work_item).filter(|w: &WorkItem| user.0.sees_domain(w.domain)).collect();
     Ok(Json(items))
 }

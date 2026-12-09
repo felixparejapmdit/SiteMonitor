@@ -23,15 +23,33 @@ enum Filter {
     Archived,
 }
 
+/// Rows a long people list draws before "Show more"; search and filters still cover everyone.
+pub const ROWS_AT_ONCE: usize = 200;
+/// How long the Personnel search waits for typing to pause.
+const SEARCH_PAUSE_MS: u32 = 150;
+
+/// "Show N more" under a list drawn `ROWS_AT_ONCE` at a time.
+#[component]
+pub fn ShowMore(total: usize, limit: Signal<usize>, testid: &'static str) -> Element {
+    let mut limit = limit;
+    rsx! {
+        if total > limit() {
+            button { class: "btn-secondary w-full no-print", "data-testid": "{testid}",
+                onclick: move |_| limit += ROWS_AT_ONCE,
+                "Show {(total - limit()).min(ROWS_AT_ONCE)} more ({limit()} of {total} shown)"
+            }
+        }
+    }
+}
+
 #[component]
 pub fn PersonnelView() -> Element {
     let app = use_app();
     let can_edit = app.can(Permission::ManageWorkforce);
-    let workers = use_resource(|| async {
-        let _ = REFRESH();
-        api::get::<Vec<Worker>>("/workers").await
-    });
+    let workers = use_resource(move || async move { crate::views::workforce_ops::workers_list(app).await });
+    // The search box filters once typing pauses: each pass rebuilds the list and its print table.
     let mut query = use_signal(String::new);
+    let mut typed = use_signal(|| 0u32);
     let mut filter = use_signal(|| Filter::All);
     let mut editing = use_signal(|| None::<Option<Worker>>);
     let mut reassigning = use_signal(|| None::<Worker>);
@@ -46,6 +64,8 @@ pub fn PersonnelView() -> Element {
     let mut action = use_signal(|| None::<Bulk>);
     let mut new_day = use_signal(|| false);
     let mut show_cols = use_signal(|| false);
+    // Rows drawn at once: a thousand people would block the page for ~200 ms (Phase 03).
+    let limit = use_signal(|| ROWS_AT_ONCE);
     // Extra details shown on each row (Service 5's "Columns"), remembered on this device.
     let mut cols = use_signal(|| util::storage_get(COLS_KEY).unwrap_or_else(|| "task,project".into()).split(',').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>());
 
@@ -83,6 +103,7 @@ pub fn PersonnelView() -> Element {
     let chosen: Vec<Worker> = all.iter().filter(|w| picked().contains(&w.id)).cloned().collect();
     let all_picked = !shown.is_empty() && shown.iter().all(|w| picked().contains(&w.id));
     let shown_ids: Vec<Uuid> = shown.iter().map(|w| w.id).collect();
+    let total = shown.len();
     let cols_now = cols();
     let clinic = app.can(Permission::ManageClinic);
     let column_choices: Vec<(&'static str, &'static str)> = EXTRA.iter().copied().filter(|(k, _)| *k != "medical" || clinic).collect();
@@ -187,8 +208,18 @@ pub fn PersonnelView() -> Element {
                 r#type: "search",
                 autofocus: true,
                 placeholder: "Search by name, A#, trade, area or group",
-                value: "{query}",
-                oninput: move |e| query.set(e.value()),
+                // Not tied to `query`, so a late filter pass never undoes what is being typed.
+                oninput: move |e| {
+                    let (text, n) = (e.value(), *typed.peek() + 1);
+                    typed.set(n);
+                    async move {
+                        gloo_timers::future::TimeoutFuture::new(SEARCH_PAUSE_MS).await;
+                        // Only the last keystroke's text is applied.
+                        if *typed.peek() == n {
+                            query.set(text);
+                        }
+                    }
+                },
             }
             div { class: "flex flex-wrap items-center gap-2 no-print", "data-testid": "personnel-filters",
                 FilterSelect { id: "f-trade", label: "Trade", all: "All trades", options: trades, value: f_trade(), on_change: move |v| f_trade.set(v) }
@@ -243,11 +274,11 @@ pub fn PersonnelView() -> Element {
                                 for id in &shown_ids { if e.checked() { p.insert(*id); } else { p.remove(id); } }
                             }
                         }
-                        "Select all {shown.len()} shown"
+                        "Select all {shown.len()} that match"
                     }
                 }
                 ul { class: "card divide-y divide-line no-print", "data-testid": "worker-list",
-                    for w in shown {
+                    for w in shown.into_iter().take(limit()) {
                         li {
                             key: "{w.id}",
                             class: "flex flex-wrap items-center gap-3 px-4 py-3 focus:outline-none focus-visible:bg-hover",
@@ -319,6 +350,7 @@ pub fn PersonnelView() -> Element {
                 }
             }
         }
+        ShowMore { total, limit, testid: "show-more-workers" }
         if let Some(target) = editing() {
             WorkerModal { worker: target, on_close: move |_| editing.set(None) }
         }
@@ -370,9 +402,26 @@ pub fn extra_value(w: &Worker, k: &str) -> String {
     }
 }
 
-/// One CSV cell, quoted when it holds a comma, quote or line break.
+/// One CSV cell, quoted when it holds a comma, quote or line break. A cell a
+/// spreadsheet would run as a formula (`=`, `+`, `-`, `@`, tab, CR) gets a leading `'`.
 pub fn csv_cell(v: &str) -> String {
-    if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
+    let v = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
+    if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_cell;
+
+    #[test]
+    fn formulas_are_written_as_text() {
+        assert_eq!(csv_cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_cell("+63 912"), "'+63 912");
+        assert_eq!(csv_cell("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_cell("-5"), "'-5");
+        assert_eq!(csv_cell("Ana, Jun"), "\"Ana, Jun\"");
+        assert_eq!(csv_cell("plain"), "plain");
+    }
 }
 
 #[component]

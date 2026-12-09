@@ -1,7 +1,7 @@
 //! Phase 1B: monitor assignments, checklist templates, inspection schedules,
 //! their occurrences, and the serial-numbered paper form register.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
@@ -14,7 +14,7 @@ use shared::maintenance::*;
 use shared::Permission;
 use uuid::Uuid;
 
-use super::{count, exists, insert, need, need_any, next_seq, notify, row, rows, st, today, update, Scope};
+use super::{count, exists, insert, need, need_any, next_seq, notify, row, rows, st, text_of, today, update, Scope};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, CurrentUser};
 
@@ -207,8 +207,8 @@ async fn ensure_templates(db: &impl ConnectionTrait) -> AppResult<()> {
         published_by: None,
     };
     let j = serde_json::to_value(&t).map_err(super::internal)?;
-    db.execute(st("INSERT INTO maint_templates SELECT * FROM jsonb_populate_record(NULL::maint_templates, $1) ON CONFLICT (slug, version) DO NOTHING", vec![j.into()]))
-        .await?;
+    let made = db.execute(st("INSERT INTO maint_templates SELECT * FROM jsonb_populate_record(NULL::maint_templates, $1) ON CONFLICT (slug, version) DO NOTHING", vec![j.clone().into()])).await?.rows_affected();
+    if made > 0 { super::classification::register(db, "maint_templates", &j).await?; }
     Ok(())
 }
 
@@ -416,18 +416,30 @@ async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): J
     if to < from || (to - from).num_days() > 31 {
         return Err(AppError::bad("Generate up to a month at a time."));
     }
-    let schedules: Vec<InspectionSchedule> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_schedules x", vec![]).await?;
-    let monitors: Vec<MonitorAssignment> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x", vec![]).await?;
     let txn = state.db.begin().await?;
+    let result = generate_period(&txn, &scope, from, to).await?;
+    txn.commit().await?;
+    notify(&state).await;
+    Ok(Json(result))
+}
+
+/// The same idempotent generator used by the paper-form screen and automation.
+/// A published version is snapshotted on first creation; rerunning never
+/// changes an existing round, its inspector, its checklist or its serial.
+async fn generate_period(db: &impl ConnectionTrait, scope: &Scope, from: NaiveDate, to: NaiveDate) -> AppResult<Value> {
+    // A fixed order: two overlapping runs (start-up, the sweep, Generate) then wait on each other instead of deadlocking.
+    let schedules: Vec<InspectionSchedule> = rows(db, "SELECT to_jsonb(x) AS j FROM maint_schedules x ORDER BY id", vec![]).await?;
+    let monitors: Vec<MonitorAssignment> = rows(db, "SELECT to_jsonb(x) AS j FROM maint_monitor_assignments x", vec![]).await?;
+    let templates: HashMap<String, ChecklistTemplate> = rows::<ChecklistTemplate>(db, "SELECT to_jsonb(x) AS j FROM maint_templates x WHERE status = 'Published'", vec![]).await?.into_iter().map(|t| (t.slug.clone(), t)).collect();
     let (mut created, mut unassigned) = (0u64, 0u64);
     let mut unpublished = vec![];
     for s in schedules.iter().filter(|s| scope.sees(s.area_id) && crate::services::workforce_zones::active(&scope.areas, s.area_id)) {
-        let Some(t) = published(&txn, &s.template_slug).await? else {
+        let Some(t) = templates.get(&s.template_slug) else {
             unpublished.push(s.template_slug.clone());
             continue;
         };
         for day in s.due_dates(from, to) {
-            let who = inspector(&monitors, &scope, s, day);
+            let who = inspector(&monitors, scope, s, day);
             let o = Occurrence {
                 id: Uuid::new_v4(),
                 schedule_id: s.id,
@@ -442,24 +454,102 @@ async fn generate(State(state): State<AppState>, user: CurrentUser, Json(req): J
                 created_at: Utc::now(),
             };
             let j = serde_json::to_value(&o).map_err(super::internal)?;
-            let n = txn
-                .execute(st(
-                    "INSERT INTO maint_occurrences SELECT * FROM jsonb_populate_record(NULL::maint_occurrences, $1) ON CONFLICT (occurrence_key) DO NOTHING",
-                    vec![j.into()],
-                ))
-                .await?
-                .rows_affected();
+            let n = db.execute(st(
+                "INSERT INTO maint_occurrences SELECT * FROM jsonb_populate_record(NULL::maint_occurrences, $1) ON CONFLICT (occurrence_key) DO NOTHING",
+                vec![j.clone().into()],
+            )).await?.rows_affected();
             created += n;
+            if n > 0 { super::classification::register(db, "maint_occurrences", &j).await?; }
             if n > 0 && who.is_none() {
                 unassigned += 1;
             }
         }
     }
-    txn.commit().await?;
-    notify(&state).await;
     unpublished.sort();
     unpublished.dedup();
-    Ok(Json(json!({ "created": created, "unassigned": unassigned, "skipped_unpublished": unpublished, "from": from, "to": to })))
+    Ok(json!({ "created": created, "unassigned": unassigned, "skipped_unpublished": unpublished, "from": from, "to": to }))
+}
+
+/// D-57: the automatic window, as preventive tasks use: back to the earliest
+/// schedule start but never more than 31 days, and the coming week.
+fn catch_up_window(first: NaiveDate, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    (first.max(today - Duration::days(31)), today + Duration::days(6))
+}
+
+/// Catches up the scheduled days of the last month at most, then plans the
+/// coming week. Unpublished checklists and archived zones never produce rounds.
+pub async fn generate_scheduled(state: &AppState) -> AppResult<u64> {
+    let txn = state.db.begin().await?;
+    let created = scheduled_rounds(&txn).await?;
+    txn.commit().await?;
+    if created > 0 { notify(state).await; }
+    Ok(created)
+}
+
+async fn scheduled_rounds(db: &impl ConnectionTrait) -> AppResult<u64> {
+    let first = db.query_one(st("SELECT min(starts_on)::text AS first FROM maint_schedules", vec![])).await?;
+    let Some(first) = first.and_then(|r| r.try_get::<Option<String>>("", "first").ok().flatten()).and_then(|s| s.parse::<NaiveDate>().ok()) else { return Ok(0) };
+    let (from, to) = catch_up_window(first, today());
+    let scope = Scope { areas: crate::services::all_areas(db).await?, allowed: None };
+    Ok(generate_period(db, &scope, from, to).await?["created"].as_u64().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scheduled_rounds_catch_up_once_and_keep_existing_exceptions() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let (map, area, archived, template, draft, schedule) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (slug, draft_slug) = (format!("published-{template}"), format!("draft-{draft}"));
+        let from = today() - Duration::days(3);
+        let to = today() + Duration::days(6);
+        txn.execute_unprepared(&format!(
+            "INSERT INTO base_map_versions (id, version_name, orthographic_image_url) VALUES ('{map}', 'Inspection test', '');
+             INSERT INTO spatial_areas (id, base_map_id, name, zone_class, is_archived) VALUES ('{area}', '{map}', 'Live test zone', 'Recreational', false), ('{archived}', '{map}', 'Archived test zone', 'Recreational', true);
+             INSERT INTO maint_templates (id, slug, form_code, name, version, status) VALUES ('{template}', '{slug}', 'SM-F01', 'Published', 1, 'Published'), ('{draft}', '{draft_slug}', 'SM-F01', 'Draft', 1, 'Draft');
+             INSERT INTO maint_schedules (id, template_slug, area_id, frequency, due_time, starts_on) VALUES
+               ('{schedule}', '{slug}', '{area}', 'Daily', '16:55', '{from}'),
+               (gen_random_uuid(), '{draft_slug}', '{area}', 'Daily', '16:55', '{from}'),
+               (gen_random_uuid(), '{slug}', '{archived}', 'Daily', '16:55', '{from}');
+             INSERT INTO maint_occurrences (id, schedule_id, occurrence_key, area_id, template_id, due_on, due_time, status, reason)
+               VALUES (gen_random_uuid(), '{schedule}', '{schedule}:{from}', '{area}', '{template}', '{from}', '16:55', 'Excepted', 'Restricted access');"
+        )).await.unwrap();
+        let scope = Scope { areas: crate::services::all_areas(&txn).await.unwrap(), allowed: Some([area, archived].into()) };
+        let result = generate_period(&txn, &scope, from, to).await.unwrap();
+        assert_eq!(result["created"], 9);
+        assert_eq!(result["unassigned"], 9);
+        assert_eq!(result["skipped_unpublished"], json!([draft_slug]));
+        assert_eq!(generate_period(&txn, &scope, from, to).await.unwrap()["created"], 0);
+        // The sweep: a two-month-old schedule back-fills one month, and nothing existing changes.
+        let old = Uuid::new_v4();
+        txn.execute_unprepared(&format!(
+            "INSERT INTO maint_schedules (id, template_slug, area_id, frequency, due_time, starts_on) VALUES ('{old}', '{slug}', '{area}', 'Daily', '16:55', '{}')",
+            today() - Duration::days(61)
+        )).await.unwrap();
+        assert!(scheduled_rounds(&txn).await.unwrap() >= 38);
+        let back: Vec<Occurrence> = rows(&txn, "SELECT to_jsonb(x) AS j FROM maint_occurrences x WHERE schedule_id = $1 ORDER BY due_on", vec![old.into()]).await.unwrap();
+        assert_eq!(back.len(), 38, "31 days back, today and the coming week");
+        assert_eq!(back[0].due_on, today() - Duration::days(31));
+        assert_eq!(scheduled_rounds(&txn).await.unwrap(), 0, "the next sweep creates nothing");
+        let rounds: Vec<Occurrence> = rows(&txn, "SELECT to_jsonb(x) AS j FROM maint_occurrences x WHERE schedule_id = $1 ORDER BY due_on", vec![schedule.into()]).await.unwrap();
+        assert_eq!(rounds.len(), 10);
+        assert_eq!(rounds[0].status, OccurrenceStatus::Excepted);
+        assert_eq!(rounds[0].reason, "Restricted access");
+        assert!(rounds.iter().all(|r| r.template_id == template));
+        txn.rollback().await.unwrap();
+    }
+
+    #[test]
+    fn catch_up_reaches_back_31_days_at_most() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let week = today + Duration::days(6);
+        assert_eq!(catch_up_window(today - Duration::days(3), today), (today - Duration::days(3), week));
+        assert_eq!(catch_up_window(today - Duration::days(61), today), (today - Duration::days(31), week), "a two-month-old schedule back-fills one month");
+        assert_eq!(catch_up_window(NaiveDate::from_ymd_opt(2002, 1, 1).unwrap(), today), (today - Duration::days(31), week), "a mistyped year too");
+    }
 }
 
 #[derive(Deserialize)]
@@ -497,18 +587,22 @@ struct FormQuery {
     status: Option<FormStatus>,
 }
 
+/// The status and the person's zones apply before the cap, so a status
+/// (Missing, Returned) lists its forms however old they are.
 async fn form_rows(db: &impl ConnectionTrait, scope: &Scope, status: Option<FormStatus>) -> AppResult<Vec<FormRow>> {
-    let forms: Vec<PaperForm> = rows(db, "SELECT to_jsonb(x) AS j FROM maint_forms x ORDER BY issued_at DESC, serial DESC LIMIT 2000", vec![]).await?;
+    let forms: Vec<PaperForm> = rows(
+        db,
+        "SELECT to_jsonb(x) AS j FROM maint_forms x WHERE ($1::text IS NULL OR x.status = $1) \
+         AND ($2::jsonb IS NULL OR x.area_id IN (SELECT jsonb_array_elements_text($2::jsonb)::uuid)) ORDER BY issued_at DESC, serial DESC LIMIT 2000",
+        vec![text_of(status), scope.sql()],
+    )
+    .await?;
     let versions: std::collections::HashMap<Uuid, i32> = rows::<ChecklistTemplate>(db, "SELECT to_jsonb(x) AS j FROM maint_templates x", vec![])
         .await?
         .into_iter()
         .map(|t| (t.id, t.version))
         .collect();
-    Ok(forms
-        .into_iter()
-        .filter(|f| scope.sees(f.area_id) && status.map_or(true, |s| s == f.status))
-        .map(|f| FormRow { area_label: scope.label(f.area_id), template_version: *versions.get(&f.template_id).unwrap_or(&0), form: f })
-        .collect())
+    Ok(forms.into_iter().map(|f| FormRow { area_label: scope.label(f.area_id), template_version: *versions.get(&f.template_id).unwrap_or(&0), form: f }).collect())
 }
 
 async fn list_forms(State(state): State<AppState>, user: CurrentUser, Query(q): Query<FormQuery>) -> AppResult<Json<Vec<FormRow>>> {

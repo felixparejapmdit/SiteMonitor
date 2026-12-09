@@ -44,7 +44,12 @@ fn ReporterView() -> Element {
                 h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Report an issue" }
                 p { class: "text-[15px] text-muted", "Spotted a problem? Tell the office in under a minute. It works without signal too." }
             }
-            FieldReportForm {}
+            // The server refuses a report without Report issues (HOST-434-05): say so instead of a form that always fails.
+            if app.can(Permission::RaiseIssues) {
+                FieldReportForm {}
+            } else {
+                p { class: "hint", "data-testid": "report-needs-grant", "Filing a report needs “Report issues”. Ask the Office Admin." }
+            }
             section { class: "space-y-3",
                 div { class: "flex flex-wrap items-center gap-2",
                     h2 { class: "section-title mr-2", "Your reports" }
@@ -312,9 +317,10 @@ fn IssueRow(d: DecisionAlert, active: bool, on_select: EventHandler<Uuid>, on_do
     let category = app.settings.read().category_label(d.category);
     rsx! {
         li { class: if active { "bg-accent-soft/50" } else { "hover:bg-hover/40 transition-colors" }, "data-testid": "issue-row",
-            div { class: "flex gap-3 p-3 cursor-pointer", role: "button", "aria-pressed": active, onclick: move |_| on_select.call(id),
+            div { class: "flex gap-3 p-3 cursor-pointer", role: "button", tabindex: "0", "aria-pressed": active, onclick: move |_| on_select.call(id),
+                onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter || e.key() == Key::Character(" ".into()) { e.prevent_default(); on_select.call(id); },
                 match d.photo_url.clone() {
-                    Some(src) => rsx! { img { src: "{src}", alt: "", class: "w-20 aspect-video object-cover rounded-md border border-line shrink-0" } },
+                    Some(src) => rsx! { img { src: "{src}", alt: "", loading: "lazy", decoding: "async", class: "w-20 aspect-video object-cover rounded-md border border-line shrink-0" } },
                     None => rsx! { div { class: "w-20 aspect-video rounded-md bg-hover text-muted flex items-center justify-center shrink-0", Icon { name: "flag" } } },
                 }
                 div { class: "min-w-0 flex-1",
@@ -475,7 +481,7 @@ fn IssueDetail(d: DecisionAlert, on_done: Callback<Uuid>) -> Element {
     rsx! {
         article { class: "card overflow-hidden", "data-testid": "issue-detail",
             if let Some(src) = d.photo_url.clone() {
-                a { href: "{src}", target: "_blank", rel: "noopener", img { src: "{src}", alt: "Photo for {d.title}", class: "w-full aspect-video object-cover" } }
+                a { href: "{src}", target: "_blank", rel: "noopener", img { src: "{src}", alt: "Photo for {d.title}", loading: "lazy", decoding: "async", class: "w-full aspect-video object-cover" } }
             }
             div { class: "p-5 space-y-3",
                 div { class: "flex flex-wrap items-center gap-2",
@@ -707,21 +713,21 @@ fn PublishEditor(draft: DecisionAlert) -> Element {
                     PhotoCapture { id: format!("draft-photo-{id}"), photo, label: "No photo yet — add one" }
                 }
                 div {
-                    label { class: "label", "Title the owner will see" }
-                    input { class: "field", "data-testid": "publish-title", value: "{title}", oninput: move |e| title.set(e.value()) }
+                    label { class: "label", r#for: "publish-title-{id}", "Title the owner will see" }
+                    input { id: "publish-title-{id}", class: "field", "data-testid": "publish-title", value: "{title}", oninput: move |e| title.set(e.value()) }
                 }
                 div {
-                    label { class: "label", "In short" }
-                    textarea { class: "field", rows: "3", "data-testid": "publish-summary", value: "{summary}", oninput: move |e| summary.set(e.value()) }
+                    label { class: "label", r#for: "publish-summary-{id}", "In short" }
+                    textarea { id: "publish-summary-{id}", class: "field", rows: "3", "data-testid": "publish-summary", value: "{summary}", oninput: move |e| summary.set(e.value()) }
                 }
                 div {
-                    label { class: "label", "What the team has already done" }
-                    textarea { class: "field", rows: "2", value: "{mitigation}", oninput: move |e| mitigation.set(e.value()) }
+                    label { class: "label", r#for: "publish-mitigation-{id}", "What the team has already done" }
+                    textarea { id: "publish-mitigation-{id}", class: "field", rows: "2", value: "{mitigation}", oninput: move |e| mitigation.set(e.value()) }
                 }
                 div { class: "grid sm:grid-cols-2 gap-4",
                     div {
-                        label { class: "label", "Type" }
-                        select { class: "field", onchange: move |e| {
+                        label { class: "label", r#for: "publish-type-{id}", "Type" }
+                        select { id: "publish-type-{id}", class: "field", onchange: move |e| {
                                 if let Some(c) = AlertCategory::ALL.iter().find(|c| format!("{c:?}") == e.value()) {
                                     category.set(*c);
                                     if *c == AlertCategory::RoutineUpdate { needs_choice.set(false); }
@@ -733,8 +739,8 @@ fn PublishEditor(draft: DecisionAlert) -> Element {
                         }
                     }
                     div {
-                        label { class: "label", "Urgency" }
-                        select { class: "field", onchange: move |e| {
+                        label { class: "label", r#for: "publish-urgency-{id}", "Urgency" }
+                        select { id: "publish-urgency-{id}", class: "field", onchange: move |e| {
                                 if let Some(u) = UrgencyLevel::ALL.iter().find(|u| format!("{u:?}") == e.value()) { urgency.set(*u); }
                             },
                             for u in UrgencyLevel::ALL {
@@ -878,7 +884,7 @@ fn DecisionList(items: Vec<DecisionAlert>, #[props(into)] empty: String) -> Elem
                             li { key: "{d.id}", class: "card border-l-4 {edge} p-3 sm:p-4 flex gap-3", "data-testid": "my-report",
                                 if let Some(src) = d.photo_url.clone() {
                                     a { href: "{src}", target: "_blank", rel: "noopener", class: "shrink-0", title: "Open the photo",
-                                        img { src: "{src}", alt: "Photo for {d.title}", class: "w-20 sm:w-24 aspect-video object-cover rounded-md border border-line", "data-testid": "report-photo-thumb" }
+                                        img { src: "{src}", alt: "Photo for {d.title}", loading: "lazy", decoding: "async", class: "w-20 sm:w-24 aspect-video object-cover rounded-md border border-line", "data-testid": "report-photo-thumb" }
                                     }
                                 }
                                 div { class: "flex-1 min-w-0 space-y-1.5",

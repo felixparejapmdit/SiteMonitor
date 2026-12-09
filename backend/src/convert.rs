@@ -11,6 +11,7 @@ use shared::*;
 use uuid::Uuid;
 
 use crate::entities::*;
+use crate::error::AppError;
 
 /// Enum -> its variant name.
 pub fn enc<T: Serialize>(value: &T) -> String {
@@ -21,10 +22,23 @@ pub fn enc<T: Serialize>(value: &T) -> String {
     }
 }
 
-/// Variant name -> enum. Panics only on corrupted data (guarded by CHECKs).
-pub fn dec<T: DeserializeOwned>(raw: &str) -> T {
-    serde_json::from_value(serde_json::Value::String(raw.to_string()))
-        .unwrap_or_else(|_| panic!("unknown enum value in database: {raw}"))
+/// Variant name -> enum; `None` (logged) for a value outside the enum. The
+/// columns it reads have CHECKs (`enum_checks`), but one left NOT VALID keeps
+/// older rows and a later version may drop a variant: lists skip such a row,
+/// single reads answer [`unreadable`].
+pub fn try_dec<T: DeserializeOwned>(raw: &str) -> Option<T> {
+    let value = serde_json::from_value(serde_json::Value::String(raw.to_string())).ok();
+    if value.is_none() {
+        tracing::warn!("unknown enum value in the database: {raw:?} is not a {}", std::any::type_name::<T>());
+    }
+    value
+}
+
+/// The 500 for one record holding a value [`try_dec`] can't read (it logged which).
+pub fn unreadable(what: &str) -> AppError {
+    AppError::Unreadable(format!(
+        "This {what} holds a value this version of Service 5 Management can't read. Ask the Office Admin to check the server log."
+    ))
 }
 
 pub fn to_json<T: Serialize>(value: &T) -> Json {
@@ -49,10 +63,10 @@ pub fn permissions(access: &AccessOverrides, role: UserRole) -> Vec<Permission> 
     p
 }
 
-pub fn user(m: user::Model) -> User {
-    let role: UserRole = dec(&m.role);
+pub fn user(m: user::Model) -> Option<User> {
+    let role: UserRole = try_dec(&m.role)?;
     let access = serde_json::from_value::<AccessOverrides>(m.permission_overrides.clone()).unwrap_or_default().normalized(role);
-    User {
+    Some(User {
         id: m.id,
         name: m.name,
         role,
@@ -66,7 +80,8 @@ pub fn user(m: user::Model) -> User {
         last_sign_in_at: m.last_sign_in_at,
         last_workspace: m.last_workspace.as_deref().and_then(Domain::parse),
         appearance: serde_json::from_value(m.appearance.clone()).unwrap_or_default(),
-    }
+        worker_id: m.worker_id,
+    })
 }
 
 pub fn base_map(m: base_map_version::Model) -> BaseMapVersion {
@@ -80,26 +95,26 @@ pub fn base_map(m: base_map_version::Model) -> BaseMapVersion {
     }
 }
 
-pub fn area(m: spatial_area::Model) -> SpatialArea {
-    SpatialArea {
+pub fn area(m: spatial_area::Model) -> Option<SpatialArea> {
+    Some(SpatialArea {
         id: m.id,
         base_map_id: m.base_map_id,
         parent_id: m.parent_id,
         name: m.name,
-        zone_class: dec(&m.zone_class),
+        zone_class: try_dec(&m.zone_class)?,
         polygon_points: from_json::<Vec<Point2D>>(&m.polygon_points),
         is_archived: m.is_archived,
-    }
+    })
 }
 
-pub fn work_item(m: work_item::Model) -> WorkItem {
-    WorkItem {
+pub fn work_item(m: work_item::Model) -> Option<WorkItem> {
+    Some(WorkItem {
         id: m.id,
         area_id: m.area_id,
-        stream: dec(&m.stream),
+        stream: try_dec(&m.stream)?,
         title: m.title,
         description: m.description,
-        status: dec(&m.status),
+        status: try_dec(&m.status)?,
         calculated_progress: m.calculated_progress.clamp(0, 100) as u8,
         original_deadline: m.original_deadline,
         current_target_deadline: m.current_target_deadline,
@@ -115,7 +130,7 @@ pub fn work_item(m: work_item::Model) -> WorkItem {
         before_photo_url: m.before_photo_url,
         after_photo_url: m.after_photo_url,
         domain: m.domain.as_deref().and_then(Domain::parse),
-    }
+    })
 }
 
 pub fn phase(m: project_phase::Model) -> ProjectPhase {
@@ -144,41 +159,41 @@ pub fn ledger(m: manpower_ledger_entry::Model) -> ManpowerLedgerEntry {
     }
 }
 
-pub fn decision(m: decision_alert::Model) -> DecisionAlert {
-    DecisionAlert {
+pub fn decision(m: decision_alert::Model) -> Option<DecisionAlert> {
+    Some(DecisionAlert {
         id: m.id,
         // Only project reports reach the Construction screens (they filter on a project).
         work_item_id: m.work_item_id.unwrap_or_default(),
         area_id: m.area_id,
-        urgency: dec(&m.urgency),
-        category: dec(&m.category),
+        urgency: try_dec(&m.urgency)?,
+        category: try_dec(&m.category)?,
         title: m.title,
         issue_description: m.issue_description,
         mitigation_action_taken: m.mitigation_action_taken,
         option_a_label: m.option_a_label,
         option_b_label: m.option_b_label,
-        status: dec(&m.status),
+        status: try_dec(&m.status)?,
         created_at: m.created_at,
         resolved_at: m.resolved_at,
         photo_url: m.photo_url,
         reported_by: m.reported_by,
         office_note: m.office_note,
-    }
+    })
 }
 
-pub fn asset(m: asset::Model) -> Asset {
-    Asset {
+pub fn asset(m: asset::Model) -> Option<Asset> {
+    Some(Asset {
         id: m.id,
         name: m.name,
-        mobility: dec(&m.mobility),
+        mobility: try_dec(&m.mobility)?,
         current_area_id: m.current_area_id,
         parent_asset_id: m.parent_asset_id,
-        health: dec(&m.health),
+        health: try_dec(&m.health)?,
         active_issue_report: m.active_issue_report,
-        impact_level: dec(&m.impact_level),
+        impact_level: try_dec(&m.impact_level)?,
         repair_eta: m.repair_eta,
         is_retired: m.is_retired,
-    }
+    })
 }
 
 pub fn transfer(m: asset_transfer_log::Model) -> AssetTransferLog {
@@ -205,47 +220,47 @@ pub fn photo(m: site_photo::Model) -> SitePhoto {
     }
 }
 
-pub fn callout(m: photo_call_out::Model) -> PhotoCallOut {
-    PhotoCallOut {
+pub fn callout(m: photo_call_out::Model) -> Option<PhotoCallOut> {
+    Some(PhotoCallOut {
         id: m.id,
         photo_id: m.photo_id,
         x_percent: m.x_percent,
         y_percent: m.y_percent,
         client_comment: m.client_comment,
         staff_reply: m.staff_reply,
-        status: dec(&m.status),
+        status: try_dec(&m.status)?,
         created_at: m.created_at,
         resolved_at: m.resolved_at,
-    }
+    })
 }
 
-pub fn timeline(m: timeline_event_record::Model) -> TimelineEventRecord {
-    TimelineEventRecord {
+pub fn timeline(m: timeline_event_record::Model) -> Option<TimelineEventRecord> {
+    Some(TimelineEventRecord {
         id: m.id,
         work_item_id: m.work_item_id,
         title: m.title,
         description: m.description,
         is_milestone: m.is_milestone,
-        delay_category: dec(&m.delay_category),
+        delay_category: try_dec(&m.delay_category)?,
         days_delayed: m.days_delayed.clamp(0, u16::MAX as i32) as u16,
         timestamp: m.timestamp,
-    }
+    })
 }
 
-pub fn agenda(m: estate_agenda_item::Model) -> EstateAgendaItem {
-    EstateAgendaItem {
+pub fn agenda(m: estate_agenda_item::Model) -> Option<EstateAgendaItem> {
+    Some(EstateAgendaItem {
         id: m.id,
         area_id: m.area_id,
         work_item_id: m.work_item_id,
         title: m.title,
         description: m.description,
-        event_type: dec(&m.event_type),
-        intrusion_level: dec(&m.intrusion_level),
+        event_type: try_dec(&m.event_type)?,
+        intrusion_level: try_dec(&m.intrusion_level)?,
         start_time: m.start_time,
         end_time: m.end_time,
         is_flagged_conflict: m.is_flagged_conflict,
         domain: m.domain.as_deref().and_then(Domain::parse),
-    }
+    })
 }
 
 pub fn handover(m: executive_handover_report::Model) -> ExecutiveHandoverReport {
@@ -263,11 +278,11 @@ pub fn handover(m: executive_handover_report::Model) -> ExecutiveHandoverReport 
     }
 }
 
-pub fn notification(m: notification::Model) -> Notification {
-    Notification {
+pub fn notification(m: notification::Model) -> Option<Notification> {
+    Some(Notification {
         id: m.id,
-        audience: dec(&m.audience),
-        kind: dec(&m.kind),
+        audience: try_dec(&m.audience)?,
+        kind: try_dec(&m.kind)?,
         work_item_id: m.work_item_id,
         title: m.title,
         body: m.body,
@@ -276,7 +291,7 @@ pub fn notification(m: notification::Model) -> Notification {
         created_at: m.created_at,
         dismissed: m.dismissed,
         domain: m.domain.as_deref().and_then(Domain::parse),
-    }
+    })
 }
 
 pub fn reservation(m: equipment_reservation::Model) -> EquipmentReservation {
@@ -290,8 +305,73 @@ mod tests {
     #[test]
     fn enum_encoding_matches_serde() {
         assert_eq!(enc(&WorkStatus::PendingSignOff), "PendingSignOff");
-        let back: WorkStatus = dec("PendingSignOff");
-        assert_eq!(back, WorkStatus::PendingSignOff);
+        let back: Option<WorkStatus> = try_dec("PendingSignOff");
+        assert_eq!(back, Some(WorkStatus::PendingSignOff));
         assert_eq!(enc(&UserRole::VipClient), "VipClient");
+    }
+
+    #[test]
+    fn try_dec_reads_every_variant_and_nothing_else() {
+        for role in UserRole::ALL {
+            assert_eq!(try_dec(&enc(&role)), Some(role));
+        }
+        let statuses = [
+            WorkStatus::Planning,
+            WorkStatus::InProgress,
+            WorkStatus::Halted,
+            WorkStatus::PendingSignOff,
+            WorkStatus::CompletedAndArchived,
+            WorkStatus::Cancelled,
+        ];
+        for status in statuses {
+            assert_eq!(try_dec(&enc(&status)), Some(status));
+        }
+        assert_eq!(try_dec::<UserRole>("NotARole"), None);
+        assert_eq!(try_dec::<WorkStatus>(""), None);
+        assert_eq!(try_dec::<WorkStatus>("pendingsignoff"), None);
+    }
+
+    fn person(role: &str) -> user::Model {
+        user::Model {
+            id: Uuid::new_v4(),
+            name: format!("Test {role}"),
+            role: role.into(),
+            phone: String::new(),
+            username: role.to_lowercase(),
+            assigned_area_ids: serde_json::json!([]),
+            is_active: true,
+            password_hash: None,
+            must_change_password: false,
+            permission_overrides: serde_json::json!({}),
+            last_sign_in_at: None,
+            last_workspace: None,
+            appearance: serde_json::json!({}),
+            worker_id: None,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_role_gives_no_user() {
+        assert_eq!(user(person("NotARole")), None);
+        assert_eq!(user(person("OfficeAdmin")).map(|u| u.role), Some(UserRole::OfficeAdmin));
+    }
+
+    #[test]
+    fn a_list_skips_only_the_unreadable_row() {
+        let rows = vec![person("OfficeAdmin"), person("NotARole"), person("SiteMonitor")];
+        let users: Vec<User> = rows.into_iter().filter_map(user).collect();
+        assert_eq!(users.iter().map(|u| u.role).collect::<Vec<_>>(), [UserRole::OfficeAdmin, UserRole::SiteMonitor]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_is_a_500_with_its_message() {
+        use axum::response::IntoResponse;
+        let res = unreadable("project").into_response();
+        assert_eq!(res.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(
+            body["message"],
+            "This project holds a value this version of Service 5 Management can't read. Ask the Office Admin to check the server log."
+        );
     }
 }

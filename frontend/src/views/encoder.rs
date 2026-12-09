@@ -363,7 +363,7 @@ pub fn Encoder() -> Element {
                 }
                 div { class: "flex rounded-lg border border-line overflow-hidden", role: "group",
                     for (v, l) in [("slip", "Group slip"), ("grid", "Grid"), ("card", "Card")] {
-                        button { key: "{v}", class: if view() == v { "px-3 h-9 text-sm bg-accent text-white" } else { "px-3 h-9 text-sm hover:bg-hover" }, "aria-pressed": view() == v, "data-testid": "enc-view-{v}", onclick: move |_| view.set(v), "{l}" }
+                        button { key: "{v}", class: if view() == v { "px-3 h-9 text-sm chip-on" } else { "px-3 h-9 text-sm hover:bg-hover" }, "aria-pressed": view() == v, "data-testid": "enc-view-{v}", onclick: move |_| view.set(v), "{l}" }
                     }
                 }
             }

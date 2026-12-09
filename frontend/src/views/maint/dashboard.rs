@@ -26,7 +26,8 @@ pub fn DashboardPage() -> Element {
 pub(crate) struct Branch {
     pub zone: ZoneLoad,
     pub total: ZoneLoad,
-    /// This zone and every zone inside it (for the filtered lists).
+    /// This zone first, then every zone inside it (for the filtered lists;
+    /// Work orders sends the first to the server).
     pub areas: Vec<Uuid>,
     pub children: Vec<Branch>,
 }

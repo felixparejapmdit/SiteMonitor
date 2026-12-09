@@ -6,7 +6,7 @@
 use chrono::{Duration, Local, Utc};
 use dioxus::prelude::*;
 use shared::maint_alerts::*;
-use shared::{Permission, UserRole};
+use shared::Permission;
 
 use super::{esc, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
@@ -68,11 +68,16 @@ fn AlertsReportsView() -> Element {
         let _ = (EPOCH(), reload());
         api::get::<MaintStats>("/maintenance/dashboard").await.ok()
     });
+    // The figures' boxes before they arrive (with the incident row when it will be
+    // there), so the alerts below don't jump down when the figures come in.
+    let incidents = super::can_see_incidents(app).then_some(0);
+    let pending = MaintStats { incidents_open: incidents, incidents_in_period: incidents, ..Default::default() };
     let alerts = use_resource(move || async move {
         let _ = (EPOCH(), reload());
         api::get::<Vec<MaintAlert>>("/maintenance/alerts").await.ok()
     });
-    let office = app.current_user.read().as_ref().is_some_and(|u| u.role != UserRole::SiteMonitor) && app.can(Permission::ViewMaintenance);
+    // Estate-wide reports are for the office: the server refuses zone-scoped roles (Site Monitor, Office Staff).
+    let office = app.current_user.read().as_ref().is_some_and(|u| !u.role.zone_scoped()) && app.can(Permission::ViewMaintenance);
     let me = app.current_user.read().as_ref().map(|u| u.id);
     let snapshots = use_resource(move || async move {
         let _ = (EPOCH(), reload());
@@ -108,10 +113,19 @@ fn AlertsReportsView() -> Element {
             section { class: "card p-4 space-y-3",
                 p { class: "font-semibold", "Last seven days" }
                 match stats().flatten() {
-                    None => rsx! { Spinner {} },
+                    None => rsx! {
+                        div { class: "grid sm:grid-cols-3 gap-2 text-sm", "aria-busy": "true",
+                            for (k, _) in pending.rows() {
+                                div { key: "{k}", class: "rounded-md border border-line p-2",
+                                    p { class: "text-xs text-muted", "{k}" }
+                                    p { class: "font-semibold tabular text-muted", "\u{2026}" }
+                                }
+                            }
+                        }
+                    },
                     Some(s) => rsx! {
                         if s.critical_risk() {
-                            p { class: "rounded-md border-2 border-red-700 text-red-700 font-semibold px-3 py-2 text-sm", "data-testid": "mx-critical",
+                            p { class: "rounded-md border-2 critical-note font-semibold px-3 py-2 text-sm", "data-testid": "mx-critical",
                                 "Critical risk: an open P1 concern or an escalated alert. It outweighs any favourable figure below."
                             }
                         }
@@ -123,20 +137,22 @@ fn AlertsReportsView() -> Element {
                                 }
                             }
                         }
-                        details { class: "text-xs text-muted",
-                            summary { class: "cursor-pointer", "How the figures are worked out" }
-                            for (k, v) in KPI_NOTES {
-                                p { key: "{k}", class: "mt-1", b { "{k}: " } "{v}" }
-                            }
-                        }
                     },
+                }
+                details { class: "text-xs text-muted",
+                    summary { class: "cursor-pointer", "How the figures are worked out" }
+                    for (k, v) in KPI_NOTES {
+                        p { key: "{k}", class: "mt-1", b { "{k}: " } "{v}" }
+                    }
                 }
             }
             section { class: "card p-4 space-y-3",
                 div { class: "flex flex-wrap items-center gap-2",
                     p { class: "font-semibold flex-1", "Alerts" }
                     input { class: "field min-w-[14rem]", "data-testid": "al-reason", placeholder: "Reason to snooze", value: "{reason}", oninput: move |e| reason.set(e.value()) }
-                    button { class: "btn-secondary", "data-testid": "al-check", onclick: check, "Check now" }
+                    if office {
+                        button { class: "btn-secondary", "data-testid": "al-check", onclick: check, "Check now" }
+                    }
                 }
                 match alerts().flatten() {
                     None => rsx! { Spinner {} },
@@ -152,13 +168,15 @@ fn AlertsReportsView() -> Element {
                                         span { class: "text-xs text-muted", "Snoozed until " {crate::util::day_time(u)} ": {a.snooze_reason}" }
                                     } else if a.acknowledged_at.is_some() {
                                         span { class: "text-xs text-muted", "Acknowledged" }
-                                    } else {
+                                    } else if a.priority.as_str() != "P1" || app.can(if matches!(a.rule, AlertRule::OpenIncident | AlertRule::VacantDuty) { Permission::ManageIncidents } else { Permission::ManageIssues }) {
                                         button { class: "btn-ghost text-sm", "data-testid": "al-ack", onclick: { let id = a.id; move |_| async move {
                                             match api::post::<_, MaintAlert>(&format!("/maintenance/alerts/{id}/ack"), &serde_json::json!({})).await {
                                                 Ok(_) => { app.success("Acknowledged"); reload += 1; }
                                                 Err(e) => app.error(e.message()),
                                             }
                                         } }, "Acknowledge" }
+                                    } else {
+                                        span { class: "text-xs text-muted", "Waiting for an authorized responder" }
                                     }
                                     if a.priority.as_str() != "P1" && a.snoozed_until.is_none_or(|u| u <= now) {
                                         button { class: "btn-ghost text-sm", "data-testid": "al-snooze", onclick: { let id = a.id; move |_| async move {

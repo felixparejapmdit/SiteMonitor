@@ -22,6 +22,25 @@ pub enum ToastTone {
     Error,
 }
 
+/// A button on a toast (Phase 16B: "Undo"). Clicking it runs `run` and dismisses the toast.
+#[derive(Clone)]
+pub struct ToastAction {
+    pub label: String,
+    pub run: std::rc::Rc<dyn Fn()>,
+}
+
+impl PartialEq for ToastAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && std::rc::Rc::ptr_eq(&self.run, &other.run)
+    }
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ToastAction({})", self.label)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
     pub id: u64,
@@ -29,6 +48,7 @@ pub struct Toast {
     pub title: String,
     pub body: Option<String>,
     pub leaving: bool,
+    pub action: Option<ToastAction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +125,8 @@ impl AppState {
         }
     }
 
-    /// Construction / Maintenance workspaces are switched on (Access → Modules) and this
-    /// staff member can enter at least one. The owner keeps the Showcase.
+    /// Workspaces are switched on (Access → Modules) and this staff member can enter at
+    /// least one. The owner keeps the unfiltered Showcase, even with Financial (D-46).
     pub fn workspaces_on(&self) -> bool {
         self.settings.read().workspaces_enabled
             && !self.is_vip()
@@ -145,6 +165,11 @@ impl AppState {
         self.role() == Some(UserRole::OfficeAdmin)
     }
 
+    /// See [`lacks_workspace`].
+    pub fn lacks_workspace(&self) -> bool {
+        self.current_user.read().as_ref().is_some_and(lacks_workspace)
+    }
+
     /// Checks the access matrix (the server checks again on every action).
     pub fn can(&self, p: Permission) -> bool {
         self.current_user.read().as_ref().map(|u| u.can(p)).unwrap_or(false)
@@ -175,20 +200,30 @@ impl AppState {
 
     /// Shows a calm toast that dismisses itself.
     pub fn toast(&self, tone: ToastTone, title: impl Into<String>, body: Option<String>) {
-        let mut seq = self.toast_seq;
-        let mut toasts = self.toasts;
-        let id = *seq.peek() + 1;
-        seq.set(id);
-        toasts.write().push(Toast { id, tone, title: title.into(), body, leaving: false });
-        // Keep at most four on screen.
-        if toasts.peek().len() > 4 {
-            toasts.write().remove(0);
-        }
         let duration = match tone {
             ToastTone::Error => 6500,
             ToastTone::Warning => 6000,
             _ => 4200,
         };
+        self.push_toast(tone, title.into(), body, None, duration);
+    }
+
+    /// A toast with one button (Phase 16B: "Undo"), kept for `ms` milliseconds.
+    pub fn toast_with_action(&self, title: impl Into<String>, label: impl Into<String>, run: impl Fn() + 'static, ms: u32) {
+        let action = ToastAction { label: label.into(), run: std::rc::Rc::new(run) };
+        self.push_toast(ToastTone::Info, title.into(), None, Some(action), ms);
+    }
+
+    fn push_toast(&self, tone: ToastTone, title: String, body: Option<String>, action: Option<ToastAction>, duration: u32) {
+        let mut seq = self.toast_seq;
+        let mut toasts = self.toasts;
+        let id = *seq.peek() + 1;
+        seq.set(id);
+        toasts.write().push(Toast { id, tone, title, body, leaving: false, action });
+        // Keep at most four on screen.
+        if toasts.peek().len() > 4 {
+            toasts.write().remove(0);
+        }
         spawn(async move {
             TimeoutFuture::new(duration).await;
             dismiss_toast(toasts, id).await;
@@ -202,6 +237,12 @@ impl AppState {
     pub fn error(&self, message: impl Into<String>) {
         self.toast(ToastTone::Error, "That didn't work", Some(message.into()));
     }
+}
+
+/// Staff with neither the Construction nor the Maintenance workspace. The server
+/// refuses them the estate map, equipment and site files, and their lists come back empty.
+pub fn lacks_workspace(u: &User) -> bool {
+    !u.sees_domain(None)
 }
 
 /// Animates a toast out, then removes it.

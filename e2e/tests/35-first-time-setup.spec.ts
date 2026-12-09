@@ -9,6 +9,7 @@
 import { APIRequestContext, APIResponse, request as pwRequest } from "@playwright/test";
 import {
   BASE_URL,
+  CONFIRM,
   DEMO_PASSWORD,
   SETUP_PASSWORD,
   completeSetup,
@@ -183,7 +184,7 @@ test("a package from another installation brings history, never sign-in", async 
   const here = await as((await completeSetup("restorer", "Restoring Admin")).token);
   // A local "ana" exists already: the package's Ana keeps her records under another username.
   expect((await here.post("/api/users", { data: newPerson("ana", "SiteMonitor") })).ok()).toBeTruthy();
-  const restored = await here.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(PASS) } });
+  const restored = await here.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(PASS), ...CONFIRM.restore } });
   expect(restored.ok(), await restored.text()).toBeTruthy();
   const report = await restored.json();
   expect([report.accounts_added, report.accounts_renamed]).toEqual([4, 1]);

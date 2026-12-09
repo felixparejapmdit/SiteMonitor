@@ -1,15 +1,14 @@
+import { resolve } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
+import { checkEnv } from "./guard";
 
-const PORT = Number(process.env.SITEMONITOR_PORT ?? 8737);
-// The suite wipes whatever database DATABASE_URL names (helpers.ts resetDatabase), so refuse
-// anything that could be a real installation: the live port, or a database not named *_e2e.
-const DB = (process.env.DATABASE_URL ?? "").replace(/[?#].*$/, "").split("/").pop() ?? "";
-if (PORT === 8737 || !DB.endsWith("_e2e")) {
-  throw new Error(
-    `Refused: the end-to-end tests wipe their database. Set SITEMONITOR_PORT and PORT to a test port (not 8737) ` +
-      `and DATABASE_URL to a database whose name ends in _e2e (now: port ${PORT}, database "${DB || "not set"}").`,
-  );
+// The suite wipes its database, uploads and personnel key and builds its own backend, so it refuses
+// to start with anything that could be a real installation's (R-05, D-10; guard.ts, README Tests).
+const problems = checkEnv(process.env, resolve(__dirname, ".."), process.platform);
+if (problems.length) {
+  throw new Error(`Refused: the end-to-end tests must not touch a real installation.\n- ${problems.join("\n- ")}`);
 }
+const PORT = Number(process.env.SITEMONITOR_PORT);
 
 export default defineConfig({
   testDir: "./tests",
@@ -34,7 +33,8 @@ export default defineConfig({
     command: "cargo run -p backend --release",
     cwd: "..",
     url: `http://localhost:${PORT}/api/health`,
-    reuseExistingServer: true,
+    // Never test whatever already answers on the port: it may be an old build or a live database's backend.
+    reuseExistingServer: false,
     // Demo mode exposes the seeded accounts the tests sign in with.
     env: { SITEMONITOR_DEMO: "1" },
     timeout: 300_000,

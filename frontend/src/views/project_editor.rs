@@ -2,6 +2,7 @@
 
 use chrono::{Duration, Utc};
 use dioxus::prelude::*;
+use shared::financial::ProjectList;
 use shared::api::{CancelProjectRequest, PhaseInput, SaveWorkItemRequest, WorkItemDetail};
 use shared::ws::DataScope;
 use shared::*;
@@ -15,6 +16,15 @@ use crate::util;
 use crate::Route;
 
 const PICKABLE: [WorkStatus; 3] = [WorkStatus::Planning, WorkStatus::InProgress, WorkStatus::Halted];
+
+/// The workspace a saved project is filed under. From Financial, a project goes to the first
+/// operational workspace the person may enter: the server refuses Financial on project writes.
+fn project_domain(open: Option<Domain>, allowed: &[Domain]) -> Option<Domain> {
+    match open {
+        Some(Domain::Financial) => allowed.iter().copied().find(|d| Domain::OPERATIONAL.contains(d)),
+        d => d,
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct PhaseRow {
@@ -139,6 +149,13 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
     });
     let mut next_key = use_signal(|| 100u32);
     let mut busy = use_signal(|| false);
+    // Link to a Financial project (Phase 17): editing a Construction project, with the rights to link.
+    let fin_ok = existing.as_ref().is_some_and(|w| w.domain == Some(Domain::Construction)) && app.can(Permission::ManageProjects) && crate::views::financial::can_link(app);
+    let fin_was = detail.as_ref().and_then(|d| d.financial.clone());
+    let mut fin = use_signal(|| fin_was.as_ref().map(|f| f.project_id));
+    let fin_projects = use_resource(move || async move {
+        if fin_ok { api::get::<ProjectList>("/financial/projects?status=active").await.map(|l| l.items).unwrap_or_default() } else { Vec::new() }
+    });
 
     let zones: Vec<util::FlatArea> = app.flat_areas().into_iter().filter(|a| !a.area.is_archived).collect();
     let capital = stream() == WorkStream::CapitalProject;
@@ -152,11 +169,12 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
     };
     let can_save = !title().trim().is_empty() && area().is_some() && deadline.is_some() && phases_ok && !busy();
 
+    let fin_was_id = fin_was.as_ref().map(|f| f.project_id);
     let save = move |_| async move {
         let (Some(area_id), Some(target)) = (area(), deadline) else { return };
         busy.set(true);
         let req = SaveWorkItemRequest {
-            domain: app.current_workspace(),
+            domain: project_domain(app.current_workspace(), &app.current_user.peek().as_ref().map(|u| u.workspaces()).unwrap_or_default()),
             area_id,
             stream: stream(),
             title: title(),
@@ -177,8 +195,20 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
         busy.set(false);
         match result {
             Ok(w) => {
-                app.success(if id.is_some() { format!("{} saved", w.title) } else { format!("{} created", w.title) });
+                // The save is done. The link goes after it, then one reload shows both; a refused link keeps the modal
+                // open with the server's words.
+                let linked = if fin_ok && fin() != fin_was_id {
+                    let body = serde_json::json!({ "project_id": fin() });
+                    api::send_raw("PUT", &format!("/work-items/{}/financial-link", w.id), Some(&body)).await.map(|_| ())
+                } else {
+                    Ok(())
+                };
                 sync::reload(app, vec![DataScope::WorkItems, DataScope::Map, DataScope::Agenda]);
+                if let Err(e) = linked {
+                    app.error(e.message());
+                    return;
+                }
+                app.success(if id.is_some() { format!("{} saved", w.title) } else { format!("{} created", w.title) });
                 on_close.call(());
                 if id.is_none() {
                     nav.push(Route::Project { id: w.id });
@@ -371,6 +401,24 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
                     {person("Office contact", "office",pp.admin_coordinator_name.clone(), pp.admin_coordinator_phone.clone())}
                 }
 
+                if fin_ok {
+                    div {
+                        label { class: "label", r#for: "proj-fin-link", "Financial project" }
+                        select { id: "proj-fin-link", class: "field", "data-testid": "proj-fin-link",
+                            onchange: move |e| fin.set(Uuid::parse_str(&e.value()).ok()),
+                            option { value: "", selected: fin().is_none(), "None" }
+                            // A linked project that is no longer offered (completed) stays selectable, so saving never unlinks it quietly.
+                            if let Some(f) = fin_was.clone().filter(|f| !fin_projects.read().as_ref().is_some_and(|l| l.iter().any(|p| p.id == f.project_id))) {
+                                option { value: "{f.project_id}", selected: fin() == Some(f.project_id), "{f.name}" }
+                            }
+                            for p in fin_projects.read().clone().unwrap_or_default() {
+                                option { key: "{p.id}", value: "{p.id}", selected: fin() == Some(p.id), "{p.name}" }
+                            }
+                        }
+                        p { class: "hint", "Shown only to people who can see Financial records. It never changes a figure." }
+                    }
+                }
+
                 if let Some(w) = existing.clone().filter(|w| w.status.is_active()) {
                     StopProject { item: w, on_done: move |_| on_close.call(()) }
                 }
@@ -384,5 +432,20 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_from_financial_lands_in_an_operational_workspace() {
+        let both = [Domain::Construction, Domain::Maintenance];
+        assert_eq!(project_domain(Some(Domain::Financial), &both), Some(Domain::Construction));
+        assert_eq!(project_domain(Some(Domain::Financial), &[Domain::Maintenance]), Some(Domain::Maintenance));
+        assert_eq!(project_domain(Some(Domain::Financial), &[Domain::Financial]), None);
+        assert_eq!(project_domain(Some(Domain::Maintenance), &both), Some(Domain::Maintenance));
+        assert_eq!(project_domain(None, &both), None);
     }
 }

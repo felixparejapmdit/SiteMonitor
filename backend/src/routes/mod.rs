@@ -4,10 +4,14 @@ pub mod agenda;
 pub mod assets;
 pub mod decisions;
 pub mod estate;
+pub mod financial;
+pub mod infractions;
 pub mod job_orders;
 pub mod manpower;
 pub mod photos;
+pub mod portal;
 pub mod settings;
+pub mod uploads;
 pub mod workforce;
 pub mod users;
 pub mod work_items;
@@ -20,7 +24,7 @@ use axum::middleware;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, Statement};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, Statement};
 use shared::api::*;
 use shared::ws::DataScope;
 use shared::*;
@@ -77,6 +81,7 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/workforce/export", get(workforce::export))
         .route("/workforce/import/preview", post(workforce::import_preview).layer(DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/settings/backup", post(settings::backup_export))
+        .route("/settings/backup-status", get(settings::backup_status))
         .route("/settings/restore", post(settings::backup_import).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)))
         .route("/workforce/snapshots", get(workforce::snapshots).post(workforce::take_snapshot))
         .route("/workforce/snapshots/{id}/restore", post(workforce::restore_snapshot))
@@ -91,6 +96,7 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/work-items", get(work_items::list).post(work_items::create))
         .route("/work-items/{id}", get(work_items::detail).put(work_items::update).delete(work_items::remove))
         .route("/work-items/{id}/cancel", post(work_items::cancel))
+        .route("/work-items/{id}/financial-link", put(work_items::financial_link))
         .route("/work-items/{id}/sign-off", post(work_items::sign_off))
         .route("/work-items/{id}/complete-task", post(work_items::complete_task))
         .route("/work-items/{id}/delay", post(work_items::log_delay))
@@ -129,17 +135,27 @@ pub fn api(state: AppState) -> Router<AppState> {
         .route("/notifications", get(notifications))
         .route("/notifications/{id}/dismiss", post(dismiss_notification))
         .route("/admin/jobs/{job}/run", post(run_job))
-        // Construction / Maintenance workspaces
+        // Workspace entry; Financial owns separate records from estate work.
+        .route("/financial", get(workspaces::financial))
         .route("/auth/workspace", put(workspaces::remember))
         .route("/workspaces/reviews", get(workspaces::reviews))
         .route("/workspaces/classify", post(workspaces::classify))
         // Job order print requests and their approval
         .merge(job_orders::routes())
+        // A Maytungkulin's own portal, and the office's review of their profile changes
+        .merge(portal::routes())
         // Maintenance workspace (internal; every handler checks its own permission and zones)
         .merge(maint::routes().route_layer(middleware::from_fn_with_state(state.clone(), maint::gate)))
+        // Financial records (Phase 13A): the Workspaces switch and AccessFinancial, then each handler's own permission
+        .merge(financial::routes().route_layer(middleware::from_fn_with_state(state.clone(), financial::gate)))
+        // Infractions & discipline (Phase 22): no workspace gate; every function checks its own permission, default deny
+        .merge(infractions::routes())
+        // Inside the guard, so it knows who is writing.
+        .route_layer(middleware::from_fn_with_state(state.clone(), crate::idempotency::layer))
         .route_layer(middleware::from_fn_with_state(state, crate::auth::guard));
     // Full-resolution map pictures arrive base64-encoded (60 MB file ≈ 80 MB body).
-    public.merge(private).layer(DefaultBodyLimit::max(90 * 1024 * 1024))
+    // An unknown API path is a 404, not the app shell's index.html with 200.
+    public.merge(private).fallback(|| async { AppError::not_found("API route") }).layer(DefaultBodyLimit::max(90 * 1024 * 1024))
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -156,18 +172,27 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthRespons
 
 /// `GET /api/users` — everyone on the estate team (for pickers and contact
 /// cards). Usernames, access and sign-in details are only for those who manage
-/// people or access; everyone else sees name, role, phone and zones.
+/// people or access; everyone else sees name, role, phone and zones, and no
+/// worker (Maytungkulin) accounts. Staff with no workspace see only themselves.
 async fn users(State(state): State<AppState>, me: CurrentUser) -> AppResult<Json<Vec<User>>> {
     let full = me.0.can(Permission::ManagePeople) || me.0.can(Permission::ManageAccess);
+    let only_me = only_self(full, &me.0);
     let mut list: Vec<User> = Users::find()
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::user)
-        .map(|u| if full || u.id == me.0.id { u } else { User { username: String::new(), access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default(), ..u } })
+        .filter_map(convert::user)
+        .filter(|u| u.id == me.0.id || full || (!only_me && u.role != UserRole::Maytungkulin))
+        .map(|u| if full || u.id == me.0.id { u } else { User { username: String::new(), access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default(), worker_id: None, ..u } })
         .collect();
     list.sort_by_key(|u| (UserRole::ALL.iter().position(|r| *r == u.role), u.name.clone()));
     Ok(Json(list))
+}
+
+/// Without an operational workspace, the people list shows only oneself (D-48):
+/// entry to Financial alone opens no estate people.
+fn only_self(full: bool, me: &User) -> bool {
+    !full && !me.sees_domain(None)
 }
 
 /// `GET /api/activity` — the latest happenings across the estate (project
@@ -193,7 +218,7 @@ async fn activity(State(state): State<AppState>, user: CurrentUser, axum::extrac
         .await?;
     let mut out: Vec<ActivityItem> = events
         .into_iter()
-        .map(convert::timeline)
+        .filter_map(convert::timeline)
         .map(|t| ActivityItem {
             id: t.id,
             kind: if t.days_delayed > 0 {
@@ -225,21 +250,37 @@ async fn activity(State(state): State<AppState>, user: CurrentUser, axum::extrac
     Ok(Json(out))
 }
 
-/// `GET /api/notifications` — visible, undismissed notices for my role.
+/// `GET /api/notifications` — visible, undismissed notices for my role, and my personal ones.
 async fn notifications(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<Notification>>> {
-    let list = Notifications::find()
-        .filter(notification::Column::Audience.eq(enc(&user.0.role)))
+    Ok(Json(notices_for(&state.db, &user.0).await?))
+}
+
+/// A Maytungkulin gets only the notices addressed to them, never role-wide ones (04:2).
+async fn notices_for(db: &impl ConnectionTrait, user: &User) -> AppResult<Vec<Notification>> {
+    let mine = notification::Column::RecipientId.eq(user.id);
+    let to = match user.role {
+        UserRole::Maytungkulin => Condition::all().add(mine),
+        _ => Condition::any().add(notification::Column::RecipientId.is_null()).add(mine),
+    };
+    Ok(Notifications::find()
+        .filter(notification::Column::Audience.eq(enc(&user.role)))
+        .filter(to)
         .filter(notification::Column::Dismissed.eq(false))
         .filter(notification::Column::VisibleFrom.lte(Utc::now()))
         .order_by_desc(notification::Column::CreatedAt)
-        .all(&state.db)
+        .all(db)
         .await?
         .into_iter()
-        .map(convert::notification)
-        // Notices from a workspace this person can't enter stay hidden; shared notices always show.
-        .filter(|n: &Notification| n.domain.is_none() || user.0.sees_domain(n.domain))
-        .collect();
-    Ok(Json(list))
+        .filter_map(convert::notification)
+        // Estate notices need an operational workspace (D-48); shared and personal ones always show.
+        .filter(|n: &Notification| shared::access::can_see_notice(user, n))
+        .collect())
+}
+
+/// Your role's notices and your own; a role-wide notice is never a Maytungkulin's
+/// to dismiss (it would go for every worker).
+fn may_dismiss(user: &User, row: &notification::Model) -> bool {
+    row.audience == enc(&user.role) && row.recipient_id.map_or(user.role != UserRole::Maytungkulin, |r| r == user.id)
 }
 
 async fn dismiss_notification(
@@ -248,14 +289,14 @@ async fn dismiss_notification(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Notification>> {
     let row = Notifications::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("notice"))?;
-    if row.audience != enc(&user.0.role) {
+    if !may_dismiss(&user.0, &row) {
         return Err(AppError::forbidden("That notice belongs to someone else."));
     }
     let mut a = row.into_active_model();
     a.dismissed = Set(true);
     let saved = a.update(&state.db).await?;
     state.hub.changed(&[DataScope::Notifications]).await;
-    Ok(Json(convert::notification(saved)))
+    Ok(Json(convert::notification(saved).ok_or_else(|| convert::unreadable("notice"))?))
 }
 
 /// `POST /api/admin/jobs/{job}/run` — run an automation now (Office Admin).
@@ -272,4 +313,124 @@ async fn run_job(
         _ => return Err(AppError::not_found("automation")),
     };
     Ok(Json(scheduler::run(&state, job).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::TransactionTrait;
+
+    fn person(role: &str) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "", "role": role, "phone": "", "username": "", "assigned_area_ids": []
+        }))
+        .unwrap()
+    }
+
+    fn notice(audience: &User, recipient: Option<Uuid>) -> notification::Model {
+        notification::Model {
+            id: Uuid::new_v4(),
+            audience: enc(&audience.role),
+            kind: enc(&NotificationKind::General),
+            work_item_id: None,
+            title: String::new(),
+            body: String::new(),
+            lines: serde_json::json!([]),
+            visible_from: Utc::now(),
+            created_at: Utc::now(),
+            dismissed: false,
+            dedupe_key: None,
+            domain: None,
+            recipient_id: recipient,
+        }
+    }
+
+    #[test]
+    fn a_maytungkulin_dismisses_only_notices_addressed_to_them() {
+        let worker = person("Maytungkulin");
+        let other = person("Maytungkulin");
+        assert!(may_dismiss(&worker, &notice(&worker, Some(worker.id))));
+        assert!(!may_dismiss(&worker, &notice(&worker, None)), "a role-wide notice would go for every worker");
+        assert!(!may_dismiss(&worker, &notice(&other, Some(other.id))));
+        let admin = person("OfficeAdmin");
+        assert!(may_dismiss(&admin, &notice(&admin, None)), "other roles keep dismissing their role's notices");
+        assert!(!may_dismiss(&admin, &notice(&worker, Some(worker.id))));
+    }
+
+    #[test]
+    fn financial_alone_lists_only_oneself_among_people() {
+        let mut u = person("OfficeStaff");
+        u.permissions = vec![Permission::AccessFinancial];
+        assert!(only_self(false, &u), "Financial entry alone opens no estate people (D-48)");
+        u.permissions = vec![Permission::AccessMaintenance];
+        assert!(!only_self(false, &u), "an operational workspace shows the people list");
+        u.permissions = vec![Permission::AccessFinancial, Permission::ManagePeople];
+        assert!(!only_self(true, &u), "people managers always see everyone");
+    }
+
+    #[tokio::test]
+    async fn a_maytungkulin_lists_only_notices_addressed_to_them() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let worker = person("Maytungkulin");
+        crate::entities::user::ActiveModel {
+            id: Set(worker.id),
+            name: Set("Test worker".into()),
+            role: Set(enc(&worker.role)),
+            phone: Set(String::new()),
+            username: Set(format!("test-{}", worker.id.simple())),
+            assigned_area_ids: Set(serde_json::json!([])),
+            is_active: Set(true),
+            password_hash: Set(None),
+            must_change_password: Set(false),
+            permission_overrides: Set(serde_json::json!({})),
+            last_sign_in_at: Set(None),
+            last_workspace: Set(None),
+            appearance: Set(serde_json::json!({})),
+            worker_id: Set(None),
+        }
+        .insert(&txn)
+        .await
+        .unwrap();
+        let everyone = crate::services::NewNotice {
+            audience: UserRole::Maytungkulin,
+            kind: NotificationKind::General,
+            work_item_id: None,
+            title: "everyone".into(),
+            body: String::new(),
+            lines: vec![],
+            visible_from: Utc::now(),
+            dedupe_key: None,
+        };
+        crate::services::create_notice(&txn, everyone).await.unwrap();
+        crate::services::personal_notice(&txn, &worker, "personal".into(), String::new()).await.unwrap();
+        let titles: Vec<String> = notices_for(&txn, &worker).await.unwrap().into_iter().map(|n| n.title).collect();
+        txn.rollback().await.unwrap();
+        assert_eq!(titles, vec!["personal".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn financial_alone_gets_no_estate_notices_but_keeps_shared_ones() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let mut admin = person("OfficeAdmin");
+        admin.permissions = vec![Permission::AccessFinancial];
+        for (kind, title) in [(NotificationKind::DailyDigest, "digest"), (NotificationKind::MorningRosterPrompt, "roster")] {
+            let notice = crate::services::NewNotice {
+                audience: UserRole::OfficeAdmin,
+                kind,
+                work_item_id: None,
+                title: title.into(),
+                body: String::new(),
+                lines: vec![],
+                visible_from: Utc::now(),
+                dedupe_key: None,
+            };
+            crate::services::create_notice(&txn, notice).await.unwrap();
+        }
+        let titles: Vec<String> = notices_for(&txn, &admin).await.unwrap().into_iter().map(|n| n.title).collect();
+        txn.rollback().await.unwrap();
+        assert!(!titles.contains(&"digest".to_string()), "the owner's estate digest needs an operational workspace");
+        assert!(titles.contains(&"roster".to_string()), "the roster prompt is shared");
+    }
 }

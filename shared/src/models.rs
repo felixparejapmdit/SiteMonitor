@@ -13,15 +13,20 @@ use uuid::Uuid;
 // 4.1 Users & Role-Based Access Control
 // ---------------------------------------------------------------------------
 
-/// The three kinds of people who sign in to SiteMonitor.
+/// The kinds of people who sign in to SiteMonitor (D-01).
 ///
-/// The physical construction crew does not carry phones and has no user
-/// accounts; their daily headcount is tracked through the Manpower Ledger.
+/// Most of the construction crew have no accounts; their daily headcount is
+/// tracked through the Manpower Ledger. A worker who does sign in is a
+/// Maytungkulin and sees only their own job orders and profile.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum UserRole {
     VipClient,
     OfficeAdmin,
     SiteMonitor,
+    /// Office work with least-privilege defaults: nothing until granted.
+    OfficeStaff,
+    /// A worker's own self-service account: no permissions, ever.
+    Maytungkulin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,6 +57,9 @@ pub struct User {
     /// This person's own look (Settings → Appearance); never affects anyone else.
     #[serde(default)]
     pub appearance: Appearance,
+    /// The worker record a Maytungkulin account belongs to, set by an admin (D-02).
+    #[serde(default)]
+    pub worker_id: Option<Uuid>,
 }
 
 /// Settings → Appearance, stored on each account and mirrored in the browser so
@@ -154,13 +162,13 @@ impl User {
         Domain::ALL.into_iter().filter(|d| self.can(d.permission())).collect()
     }
 
-    /// Whether a record of this domain is visible to this person. Shared and
-    /// not-yet-classified records stay visible to anyone with a workspace, so
-    /// classification never hides work people can reach today.
+    /// Whether an operational record is visible to this person. Shared and
+    /// not-yet-classified operational records need Construction or Maintenance;
+    /// Financial entry alone never grants access to estate records.
     pub fn sees_domain(&self, domain: Option<Domain>) -> bool {
         match domain {
             Some(d) => self.can(d.permission()),
-            None => !self.workspaces().is_empty(),
+            None => Domain::OPERATIONAL.into_iter().any(|d| self.can(d.permission())),
         }
     }
 
@@ -168,6 +176,17 @@ impl User {
     pub fn home_workspace(&self) -> Option<Domain> {
         let allowed = self.workspaces();
         self.last_workspace.filter(|d| allowed.contains(d)).or(allowed.first().copied())
+    }
+
+    /// Whether `new` reaches less than this account did (D-47): another account, role or
+    /// worker link, a lost zone or a lost permission. ManageClinic follows the Clinic module
+    /// switch, not this person's access, so it never counts.
+    pub fn access_narrowed(&self, new: &User) -> bool {
+        self.id != new.id
+            || self.role != new.role
+            || self.worker_id != new.worker_id
+            || self.assigned_area_ids.iter().any(|z| !new.assigned_area_ids.contains(z))
+            || self.permissions.iter().any(|p| *p != crate::access::Permission::ManageClinic && !new.can(*p))
     }
 }
 
@@ -310,22 +329,25 @@ pub enum WorkStream {
     ReactiveRepair,
 }
 
-/// The two operational workspaces. Shared records (zones, people, equipment,
-/// Quiet Days, system notices) carry no domain; unclassified legacy records
-/// also carry none until an admin reviews them.
+/// Application workspaces. Operational records (zones, equipment, Quiet Days)
+/// and unclassified legacy work carry no domain; Financial keeps its own records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Domain {
     Construction,
     Maintenance,
+    Financial,
 }
 
 impl Domain {
-    pub const ALL: [Domain; 2] = [Domain::Construction, Domain::Maintenance];
+    pub const ALL: [Domain; 3] = [Domain::Construction, Domain::Maintenance, Domain::Financial];
+    /// Domains that own existing estate work; Financial never reclassifies it.
+    pub const OPERATIONAL: [Domain; 2] = [Domain::Construction, Domain::Maintenance];
 
     pub fn label(self) -> &'static str {
         match self {
             Domain::Construction => "Construction",
             Domain::Maintenance => "Maintenance",
+            Domain::Financial => "Financial",
         }
     }
 
@@ -342,6 +364,7 @@ impl Domain {
         match self {
             Domain::Construction => crate::access::Permission::AccessConstruction,
             Domain::Maintenance => crate::access::Permission::AccessMaintenance,
+            Domain::Financial => crate::access::Permission::AccessFinancial,
         }
     }
 
@@ -364,10 +387,11 @@ impl Domain {
         }
     }
 
-    /// Whether a record belongs in a workspace view: its own domain, or shared /
-    /// not-yet-classified records, which appear in every workspace.
+    /// Shared and unclassified operational records appear in both operational
+    /// workspaces. Financial never includes those records.
     pub fn in_view(view: Option<Domain>, record: Option<Domain>) -> bool {
         match (view, record) {
+            (Some(Domain::Financial), None) => false,
             (Some(v), Some(r)) => v == r,
             _ => true,
         }
@@ -780,6 +804,20 @@ pub struct EstateSettings {
     /// Maintenance alert acknowledgment targets by priority.
     #[serde(default)]
     pub maint_alert_targets: crate::maint_alerts::AlertTargets,
+    /// The daily database package. `None` is the default: on only in production.
+    pub daily_backup: Option<bool>,
+    /// Local "HH:MM" the daily package is made.
+    pub daily_backup_time: String,
+    /// Daily packages kept (1 to 60); the oldest go.
+    pub daily_backup_keep: u32,
+}
+
+fn default_daily_backup_time() -> String {
+    "01:30".into()
+}
+
+fn default_daily_backup_keep() -> u32 {
+    14
 }
 
 impl Default for EstateSettings {
@@ -805,6 +843,9 @@ impl Default for EstateSettings {
             clinic_enabled: false,
             workspaces_enabled: false,
             maint_alert_targets: Default::default(),
+            daily_backup: None,
+            daily_backup_time: default_daily_backup_time(),
+            daily_backup_keep: default_daily_backup_keep(),
         }
     }
 }
@@ -965,6 +1006,38 @@ mod appearance_tests {
         assert_eq!(json, r#"{"design":"GoldenGate","color":"Dark","window":"Desktop"}"#);
         assert_eq!(serde_json::from_str::<Appearance>(&json).unwrap(), chosen);
         assert_eq!([chosen.design.attr(), chosen.color.attr(), chosen.window.attr()], ["golden-gate", "dark", "desktop"]);
+    }
+}
+
+#[cfg(test)]
+mod access_narrowed_tests {
+    use super::*;
+    use crate::access::Permission::*;
+
+    #[test]
+    fn only_lost_access_narrows() {
+        let (z1, z2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut old: User = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(9), "name": "Ana", "role": "OfficeStaff", "phone": "", "username": "ana", "assigned_area_ids": [z1, z2]
+        }))
+        .unwrap();
+        old.permissions = vec![AccessConstruction, ManageProjects, ManageClinic];
+        let narrowed = |f: &dyn Fn(&mut User)| {
+            let mut new = old.clone();
+            f(&mut new);
+            old.access_narrowed(&new)
+        };
+        assert!(!narrowed(&|_| {}));
+        assert!(!narrowed(&|u| u.name = "Ana Cruz".into()), "not an access change");
+        assert!(!narrowed(&|u| u.permissions.push(AccessFinancial)), "a gained permission");
+        assert!(!narrowed(&|u| u.assigned_area_ids.push(Uuid::from_u128(3))), "a gained zone");
+        assert!(!narrowed(&|u| u.permissions.retain(|p| *p != ManageClinic)), "the Clinic module switch");
+        assert!(narrowed(&|u| u.permissions.retain(|p| *p != ManageProjects)));
+        assert!(narrowed(&|u| u.permissions = vec![AccessMaintenance, ManageProjects, ManageClinic]), "a swap loses one");
+        assert!(narrowed(&|u| u.assigned_area_ids.retain(|z| *z != z2)));
+        assert!(narrowed(&|u| u.id = Uuid::from_u128(10)));
+        assert!(narrowed(&|u| u.role = UserRole::SiteMonitor));
+        assert!(narrowed(&|u| u.worker_id = Some(Uuid::from_u128(4))));
     }
 }
 

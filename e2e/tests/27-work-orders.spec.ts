@@ -6,7 +6,7 @@
  * the person who completed it. Concerns follow their work orders' status.
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
@@ -30,7 +30,7 @@ test.beforeAll(async () => {
   const ctx = await admin();
   const settings = await (await ctx.get("/api/settings")).json();
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
-  expect((await ctx.post("/api/settings/sample-data")).ok()).toBeTruthy();
+  expect((await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData })).ok()).toBeTruthy();
   const users: { id: string; username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
   const id = (u: string) => users.find((x) => x.username === u)!.id;
   // Marco runs the work; Ana (a Site Monitor) can only record verifications.

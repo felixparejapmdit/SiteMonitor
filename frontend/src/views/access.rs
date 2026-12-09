@@ -10,11 +10,13 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 use shared::access::{role_defaults, GROUPS};
 use shared::api::*;
+use shared::ws::DataScope;
 use shared::*;
 use uuid::Uuid;
 
 use crate::api;
 use crate::components::ui::{Avatar, Icon, Modal, Spinner};
+use crate::services::sync;
 use crate::state::use_app;
 use crate::util;
 
@@ -80,6 +82,8 @@ pub fn AccessView() -> Element {
         .users
         .iter()
         .filter(|u| show_inactive() || u.is_active)
+        // A Maytungkulin uses the personal portal and can never be granted anything.
+        .filter(|u| u.role != UserRole::Maytungkulin)
         .filter(|u| role_filter().map(|r| r == u.role).unwrap_or(true))
         .filter(|u| q.is_empty() || u.name.to_lowercase().contains(&q) || u.username.to_lowercase().contains(&q))
         .cloned()
@@ -152,6 +156,7 @@ pub fn AccessView() -> Element {
                 div { class: "min-w-0",
                     h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Access" }
                     p { class: "text-[15px] text-muted mt-1 max-w-2xl", "Decide what each person can do. Everyone starts with their role's defaults; a change here applies to that one person, straight away." }
+                    p { class: "hint", "Maytungkulin accounts aren't listed: they use their own portal and never have permissions." }
                 }
                 div { class: "flex flex-wrap gap-2 text-xs",
                     span { class: "inline-flex items-center gap-1.5 rounded-full border border-line px-2.5 h-6", span { class: "font-semibold text-ink", "{m.users.iter().filter(|u| u.is_active).count()}" } span { class: "text-muted", "active people" } }
@@ -170,7 +175,7 @@ pub fn AccessView() -> Element {
                 }
                 div { class: "inline-flex p-0.5 rounded-lg bg-hover text-sm overflow-x-auto no-scrollbar", role: "tablist", "aria-label": "Filter by role",
                     RoleChip { label: "Everyone", active: role_filter().is_none(), on_click: move |_| role_filter.set(None) }
-                    for r in UserRole::ALL {
+                    for r in UserRole::ALL.into_iter().filter(|r| *r != UserRole::Maytungkulin) {
                         RoleChip { key: "{r:?}", label: r.label(), active: role_filter() == Some(r), on_click: move |_| role_filter.set(Some(r)) }
                     }
                 }
@@ -451,11 +456,15 @@ fn ModulesCard() -> Element {
                 let mut settings = app.settings;
                 settings.set(v.clone());
                 app.success(if v.clinic_enabled { "Clinic module switched on" } else { "Clinic module switched off" });
-                // Everyone's permissions change with it; reload to pick up yours.
-                gloo_timers::future::TimeoutFuture::new(600).await;
-                if let Some(w) = web_sys::window() {
-                    let _ = w.location().reload();
+                // Everyone's permissions change with it: pick up yours as sign-in does, then the lists showing them.
+                if let Ok(Some(me)) = api::get::<Option<User>>("/auth/me").await {
+                    let current = app.current_user;
+                    let same = current.peek().as_ref().is_some_and(|u| u.id == me.id);
+                    if same {
+                        crate::refresh_identity(app, me);
+                    }
                 }
+                sync::load_many(app, &[DataScope::Settings, DataScope::Users]).await;
             }
             Err(e) => app.error(e.message()),
         }

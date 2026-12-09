@@ -230,8 +230,8 @@ test("Project groups: one group, Print All, and the group change report", async 
 });
 
 test("Dashboard: only the Present roster prints (Service 5's Print All Present)", async ({ page }) => {
-  await open(page, "/workforce");
-  await page.getByTestId("tab-Dashboard").click();
+  // The Dashboard has its own route now (it is no longer a Workforce tab).
+  await open(page, "/workforce/dashboard");
   await page.getByTestId("wf-area").first().click();
   await expect(page.getByTestId("roster-modal")).toBeVisible();
   await expect(page.getByTestId("roster-print")).toHaveCount(0);

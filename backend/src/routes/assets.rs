@@ -18,9 +18,10 @@ use crate::error::{AppError, AppResult};
 use crate::services::{create_notice, log_timeline, NewNotice};
 use crate::state::{AppState, CurrentUser};
 
-/// `GET /api/assets`
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<AssetsResponse>> {
-    let mut assets: Vec<Asset> = Assets::find().all(&state.db).await?.into_iter().map(convert::asset).collect();
+/// `GET /api/assets` — equipment serves both workspaces, so it needs one of them.
+pub async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<AssetsResponse>> {
+    user.require_workspace(None)?;
+    let mut assets: Vec<Asset> = Assets::find().all(&state.db).await?.into_iter().filter_map(convert::asset).collect();
     assets.sort_by(|a, b| a.name.cmp(&b.name));
     let recent_transfers = AssetTransferLogs::find()
         .order_by_desc(asset_transfer_log::Column::Timestamp)
@@ -59,6 +60,7 @@ async fn check_form(state: &AppState, req: &SaveAssetRequest) -> AppResult<Strin
 pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req): Json<SaveAssetRequest>) -> AppResult<Json<Asset>> {
     user.require(Permission::ManageEquipment)?;
     let name = check_form(&state, &req).await?;
+    user.require_zone(&state.db, req.current_area_id).await?;
     let saved = asset::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(name),
@@ -74,7 +76,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
     .insert(&state.db)
     .await?;
     state.hub.changed(&[DataScope::Assets, DataScope::Map]).await;
-    Ok(Json(convert::asset(saved)))
+    Ok(Json(convert::asset(saved).ok_or_else(|| convert::unreadable("equipment"))?))
 }
 
 /// `PUT /api/assets/{id}` — rename, change type or home zone, retire or bring back (Office Admin).
@@ -88,6 +90,11 @@ pub async fn update(
     let row = Assets::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("equipment"))?;
     let name = check_form(&state, &req).await?;
     let moving = row.current_area_id != req.current_area_id;
+    // Zone-limited staff manage equipment in their zones: where it is and where it goes.
+    user.require_zone(&state.db, row.current_area_id).await?;
+    if moving {
+        user.require_zone(&state.db, req.current_area_id).await?;
+    }
     if moving && row.parent_asset_id.is_some() {
         return Err(AppError::bad("This part is installed inside other equipment. Detach it first, then move it."));
     }
@@ -116,7 +123,7 @@ pub async fn update(
     let saved = a.update(&txn).await?;
     txn.commit().await?;
     state.hub.changed(&[DataScope::Assets, DataScope::Map, DataScope::WorkItems]).await;
-    Ok(Json(convert::asset(saved)))
+    Ok(Json(convert::asset(saved).ok_or_else(|| convert::unreadable("equipment"))?))
 }
 
 /// Moves an asset and every component nested inside it, logging each move.
@@ -172,7 +179,7 @@ pub async fn relocate(
     txn.commit().await?;
     state.hub.changed(&[DataScope::Assets, DataScope::Map]).await;
     let saved = Assets::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("equipment"))?;
-    Ok(Json(convert::asset(saved)))
+    Ok(Json(convert::asset(saved).ok_or_else(|| convert::unreadable("equipment"))?))
 }
 
 /// `POST /api/assets/{id}/link` — attach to / detach from a parent asset.
@@ -211,6 +218,8 @@ pub async fn link(
             a.parent_asset_id = Set(Some(parent_id));
             a.update(&txn).await?;
             if let Some(area) = parent_area {
+                // Installing moves the part into its host's zone, so both ends are checked (as `relocate`).
+                user.require_zone(&txn, area).await?;
                 move_with_children(&txn, id, area, user.0.id).await?;
             }
         }
@@ -223,7 +232,7 @@ pub async fn link(
     txn.commit().await?;
     state.hub.changed(&[DataScope::Assets, DataScope::Map]).await;
     let saved = Assets::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("equipment"))?;
-    Ok(Json(convert::asset(saved)))
+    Ok(Json(convert::asset(saved).ok_or_else(|| convert::unreadable("equipment"))?))
 }
 
 /// `POST /api/assets/{id}/report-issue` — the machinery breakdown flow.
@@ -242,6 +251,10 @@ pub async fn report_issue(
     }
     let row = active_asset(&state, id).await?;
     user.require_zone(&state.db, row.current_area_id).await?;
+    // The linked project gets delayed or halted below, so it must be one this person works on.
+    if let Some(wid) = req.work_item_id {
+        user.require_job(&state.db, wid).await?;
+    }
     let asset_name = row.name.clone();
     let txn = state.db.begin().await?;
     let mut a = row.into_active_model();
@@ -249,7 +262,7 @@ pub async fn report_issue(
     a.impact_level = Set(enc(&req.impact));
     a.active_issue_report = Set(Some(req.note.trim().to_string()));
     a.repair_eta = Set(req.repair_eta);
-    let saved = convert::asset(a.update(&txn).await?);
+    let saved = convert::asset(a.update(&txn).await?).ok_or_else(|| convert::unreadable("equipment"))?;
 
     let mut work_item_title = None;
     if let Some(wid) = req.work_item_id {
@@ -280,7 +293,8 @@ pub async fn report_issue(
             &txn,
             NewNotice {
                 audience: role,
-                kind: NotificationKind::General,
+                // Estate work either way (D-48): without a work item, DeadlineWarning is the estate marker, as for Quiet Day.
+                kind: if req.work_item_id.is_some() { NotificationKind::General } else { NotificationKind::DeadlineWarning },
                 work_item_id: req.work_item_id,
                 title: format!("{asset_name} reported: {}", req.health.label().to_lowercase()),
                 body: format!("{} Reported by {}.", req.note.trim(), user.0.name),
@@ -321,7 +335,7 @@ pub async fn mark_repaired(
     a.impact_level = Set(enc(&ImpactLevel::NoImpact));
     a.active_issue_report = Set(None);
     a.repair_eta = Set(None);
-    let saved = convert::asset(a.update(&txn).await?);
+    let saved = convert::asset(a.update(&txn).await?).ok_or_else(|| convert::unreadable("equipment"))?;
     if was_stoppage {
         let flagged: Vec<Uuid> = EstateAgendaItems::find()
             .filter(crate::entities::estate_agenda_item::Column::IsFlaggedConflict.eq(true))

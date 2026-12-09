@@ -124,7 +124,7 @@ test("tonight's roster: 10 people per column, Service 5's area order, photos, on
   expect((await request.put(`/api/workforce/records/duty_schedules/${today}`, { data: {
     dateStr: today, assignments: [...gate, { areaId: "ui-roster-cc", aNumber: "99112" }],
   } })).ok()).toBeTruthy();
-  await openAs(page, "OfficeAdmin", "/workforce");
+  await openAs(page, "OfficeAdmin", "/workforce/dashboard");
   const roster = page.getByTestId("wf-tonight");
   const grid = roster.getByTestId("wf-tonight-grid");
   await expect(grid.getByTestId("wf-tonight-person")).toHaveCount(12);

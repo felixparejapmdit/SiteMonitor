@@ -5,7 +5,10 @@
 
 mod api;
 mod components;
+#[cfg(test)]
+mod design_guard;
 mod services;
+mod shortcuts;
 mod state;
 mod util;
 mod views;
@@ -15,10 +18,11 @@ use gloo_timers::future::TimeoutFuture;
 use shared::*;
 use uuid::Uuid;
 
+use components::dialog_focus::{trap_tab, use_dialog_focus};
 use components::toast::ToastHost;
 use std::collections::{HashMap, HashSet};
 
-use components::ui::{current_tab, Avatar, Icon, PAGE_TABS};
+use components::ui::{current_tab, Avatar, Icon, Modal, PAGE_TABS};
 use services::{live, sync};
 use state::{use_app, AppState};
 use views::{
@@ -60,6 +64,22 @@ pub enum Route {
         Personnel {},
         #[route("/workforce")]
         Workforce {},
+        #[route("/workforce/dashboard")]
+        WorkforceDashboard {},
+        #[route("/infractions?:tab")]
+        Infractions { tab: String },
+        #[route("/infractions/cases/:id")]
+        InfractionCase { id: Uuid },
+        #[route("/infractions/statements/:id")]
+        InfractionStatement { id: Uuid },
+        #[route("/infractions/people/:id")]
+        InfractionPerson { id: Uuid },
+        #[route("/infractions/print/cases/:id")]
+        InfractionPrintCase { id: Uuid },
+        #[route("/infractions/print/people/:id")]
+        InfractionPrintPerson { id: Uuid },
+        #[route("/infractions/print/statements/:id")]
+        InfractionPrintStatement { id: Uuid },
         #[route("/operations")]
         Operations {},
         #[route("/clinic")]
@@ -70,6 +90,20 @@ pub enum Route {
         Settings {},
         #[route("/archive")]
         Archive {},
+        #[route("/financial")]
+        Financial {},
+        #[route("/financial/projects/:id")]
+        FinancialProject { id: Uuid },
+        #[route("/financial/projects/:id/costing")]
+        FinancialCosting { id: Uuid },
+        #[route("/financial/encode?:project")]
+        FinancialEncode { project: String },
+        #[route("/financial/review?:kind")]
+        FinancialReview { kind: String },
+        #[route("/financial/audit?:project")]
+        FinancialAudit { project: String },
+        #[route("/financial/import")]
+        FinancialImport {},
         #[route("/maintenance/dashboard")]
         MaintDashboard {},
         #[route("/maintenance/monitors")]
@@ -88,6 +122,36 @@ pub enum Route {
         MaintEmergency {},
         #[route("/maintenance/alerts-reports")]
         MaintAlertsReports {},
+        #[route("/maintenance/residential")]
+        MaintResidential {},
+        #[route("/maintenance/residential/items?:kpi&:zone&:window")]
+        MaintResidentialItems { kpi: String, zone: String, window: String },
+        #[route("/maintenance/residential/zones/:id")]
+        MaintResidentialZone { id: Uuid },
+        #[route("/maintenance/residential/review")]
+        MaintResidentialReview {},
+        #[route("/maintenance/residential/alerts")]
+        MaintResidentialAlerts {},
+        #[route("/maintenance/residential/work")]
+        MaintResidentialWork {},
+        #[route("/maintenance/residential/work/:id")]
+        MaintResidentialOrder { id: Uuid },
+        #[route("/maintenance/residential/plans")]
+        MaintResidentialPlans {},
+        #[route("/maintenance/residential/monitoring")]
+        MaintResidentialMonitoring {},
+        #[route("/maintenance/residential/reports")]
+        MaintResidentialReports {},
+        #[route("/maintenance/residential/equipment")]
+        MaintResidentialEquipment {},
+        #[route("/maintenance/residential/equipment/:id")]
+        MaintResidentialEquipmentItem { id: Uuid },
+        #[route("/maintenance/residential/access?:zone&:order")]
+        MaintResidentialAccess { zone: String, order: String },
+        #[route("/maintenance/residential/replacements")]
+        MaintResidentialReplacements {},
+        #[route("/maintenance/residential/replacements/:id")]
+        MaintResidentialReplacement { id: Uuid },
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
 }
@@ -118,6 +182,9 @@ fn App() -> Element {
         } else if let Some(u) = user {
             if u.must_change_password {
                 ForcedPasswordChange {}
+            } else if u.role == UserRole::Maytungkulin {
+                // Their own portal only: no sidebar, workspaces or estate pages.
+                views::portal::PortalApp {}
             } else {
                 Router::<Route> {}
             }
@@ -125,21 +192,15 @@ fn App() -> Element {
             LoginPage {}
         }
         ToastHost {}
+        SignOutPrompt {}
     }
 }
 
 /// Asks the server who is signed in (the session cookie), then warms the cache.
 async fn bootstrap(app: AppState) {
-    let current = app.current_user;
     let mut ready = app.auth_ready;
     // A 401 anywhere means the session ended: drop back to the sign-in page.
-    api::on_signed_out(move || {
-        let mut c = current;
-        if c.peek().is_some() {
-            c.set(None);
-        }
-        spawn(forget_private_files());
-    });
+    api::on_signed_out(move || signed_out(app));
     match api::get::<Option<User>>("/auth/me").await {
         Ok(Some(me)) => start_session(app, me).await,
         // Nobody is signed in: offline copies left by an earlier session go.
@@ -165,16 +226,92 @@ pub async fn start_session(app: AppState, user: User) {
     details.write().clear();
     parent.set(None);
     if !user.must_change_password {
-        sync::load_many(app, &sync::ALL_SCOPES).await;
+        sync::load_many(app, &sync::scopes_for(Some(&user))).await;
     }
     current.set(Some(user));
 }
 
-/// Ends the session on the server and reloads to a clean sign-in page.
+/// Set by `sign_out`: this tab reloads itself, so the 401s and the closed live
+/// connection that follow the logout must not start a second reload.
+static SIGNING_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Changes saved on this device when the person pressed Sign out (0: no question open).
+static SIGNOUT_ASK: GlobalSignal<usize> = Signal::global(|| 0);
+
+/// The Sign out buttons: asks first when the device holds changes not yet sent, because
+/// signing out deletes them all, another person's left here included (D-102).
+pub async fn request_sign_out(app: AppState) {
+    let saved = app.pending_offline_mutations.peek().len();
+    if saved > 0 {
+        *SIGNOUT_ASK.write() = saved;
+    } else {
+        sign_out().await;
+    }
+}
+
+#[component]
+fn SignOutPrompt() -> Element {
+    let n = SIGNOUT_ASK();
+    if n == 0 {
+        return rsx! {};
+    }
+    let what = util::plural(n, "change");
+    rsx! {
+        Modal { title: "Sign out?", on_close: move |_| *SIGNOUT_ASK.write() = 0,
+            div { class: "space-y-4", "data-testid": "signout-ask",
+                p { class: "text-sm", "{what} saved on this device haven't been sent. Signing out deletes them. Sign out anyway?" }
+                div { class: "flex flex-wrap justify-end gap-2",
+                    button { class: "btn-secondary", "data-testid": "signout-stay", onclick: move |_| *SIGNOUT_ASK.write() = 0, "Stay signed in" }
+                    button { class: "btn-danger", "data-testid": "signout-discard", onclick: move |_| { spawn(sign_out()); }, "Sign out and delete" }
+                }
+            }
+        }
+    }
+}
+
+/// Ends the session on the server and reloads to a clean sign-in page. The person chose this,
+/// so whatever is still queued on this device goes with the private files.
 pub async fn sign_out() {
+    SIGNING_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
+    views::financial_undo::clear();
+    views::financial_encode::clear_tape();
+    // Before the logout, so the gap between the session ending and the reload stays as short as before Phase 18.
+    let _ = services::offline_queue::clear().await;
     let _ = api::post::<_, serde_json::Value>("/auth/logout", &()).await;
     forget_private_files().await;
     let _ = util::window().location().set_href("/");
+}
+
+/// The session ended without this tab signing out (signed out elsewhere, deactivated,
+/// password reset): reload to a clean sign-in page like `sign_out`, so nothing kept for
+/// this person (notices, lists, open pages) is shown to whoever signs in next.
+pub fn signed_out(app: AppState) {
+    let mut current = app.current_user;
+    if current.peek().is_none() || SIGNING_OUT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    current.set(None);
+    views::financial_undo::clear();
+    views::financial_encode::clear_tape();
+    // On the root scope: the page whose request was refused goes away with the user.
+    dioxus::core::spawn_forever(async {
+        forget_private_files().await;
+        let _ = util::window().location().set_href("/");
+    });
+}
+
+/// Narrowed access also invalidates page-local resources and private upload copies:
+/// start a clean app with the still-valid session and new grants. Wider access and
+/// module switches only update the signed-in user (D-47).
+pub fn refresh_identity(app: AppState, me: User) {
+    // A reply that arrives after sign-out (or the reload it started) signs nobody back in.
+    let Some(narrowed) = app.current_user.peek().as_ref().map(|old| old.access_narrowed(&me)) else { return };
+    if narrowed {
+        signed_out(app);
+    } else {
+        let mut current = app.current_user;
+        current.set(Some(me));
+    }
 }
 
 /// Removes the site photos and maps the service worker kept for offline use,
@@ -212,19 +349,61 @@ struct NavItem {
 enum Hit {
     Page { route: Route, page: &'static str, tab: &'static str, label: String, icon: &'static str },
     Person(Worker),
+    /// A Financial record: where it opens, and the row or supplier to show there (Phase 16D).
+    Fin { group: &'static str, label: String, detail: String, project: Uuid, focus: Option<views::financial_keys::Focus> },
+    /// A `>` action.
+    Action { act: shortcuts::QAct, label: &'static str },
 }
 
 /// Ctrl+K quick search: every page and tab you can open, and the people (by
-/// name, A# or trade). Arrows move, Enter opens, Esc closes.
+/// name, A# or trade) for whoever may read the workers list. Arrows move,
+/// Enter opens, Esc closes.
 #[component]
 fn QuickSearch(on_close: EventHandler<()>) -> Element {
-    let app = use_app();
-    let router = use_navigator();
+    // The workers list is the workforce modules'; nobody else asks for it.
+    if views::reads_workforce(use_app()) {
+        rsx! { QuickSearchPeople { on_close } }
+    } else {
+        rsx! { QuickSearchBox { on_close, people: None } }
+    }
+}
+
+#[component]
+fn QuickSearchPeople(on_close: EventHandler<()>) -> Element {
     let workers = views::workforce_ops::use_workers();
-    let mut q = use_signal(String::new);
-    let mut sel = use_signal(|| 0usize);
-    let mut profile = use_signal(|| None::<Worker>);
-    let ql = q().trim().to_lowercase();
+    rsx! { QuickSearchBox { on_close, people: Some(workers) } }
+}
+
+/// The Financial hits the server answered, after the pages and people: materials, sellers (with spend), BOQ items, projects.
+fn fin_hits(f: &shared::financial_search::FinancialSearch) -> Vec<Hit> {
+    use views::financial_keys::Focus;
+    let focus = |project, tab, row, supplier| Some(Focus { project, tab, row, supplier });
+    let mut v = vec![];
+    for m in &f.materials {
+        let detail = format!("{} \u{b7} {} \u{b7} {}", m.supplier.clone().unwrap_or_default(), m.project_name, m.price.text);
+        v.push(Hit::Fin { group: "Material", label: m.item.clone(), detail, project: m.project, focus: focus(m.project, "Purchases", Some(m.id), None) });
+    }
+    for s in &f.sellers {
+        let detail = format!("{} \u{b7} {} purchases", s.spend.text, s.purchases);
+        v.push(Hit::Fin { group: "Seller", label: s.supplier.clone(), detail, project: s.project, focus: focus(s.project, "Purchases", None, Some(s.supplier.clone())) });
+    }
+    for b in &f.boq {
+        v.push(Hit::Fin { group: "BOQ", label: b.item.clone(), detail: b.project_name.clone(), project: b.project, focus: focus(b.project, "BOQ", Some(b.id), None) });
+    }
+    for p in &f.projects {
+        v.push(Hit::Fin { group: "Project", label: p.name.clone(), detail: p.status.clone().unwrap_or_default(), project: p.id, focus: None });
+    }
+    v
+}
+
+/// The pages and tabs matching `q`, then the people; a leading `>` lists the actions instead.
+fn quick_hits(app: AppState, q: &str, people: &[Worker]) -> Vec<Hit> {
+    if let Some(rest) = q.trim_start().strip_prefix('>') {
+        let rest = rest.trim().to_lowercase();
+        let ctx = shortcuts::QuickCtx::of(app, views::financial_keys::PROJECT.peek().is_some());
+        return shortcuts::quick_actions(&ctx).into_iter().filter(|(_, label)| rest.is_empty() || label.to_lowercase().contains(&rest)).map(|(act, label)| Hit::Action { act, label }).collect();
+    }
+    let ql = q.trim().to_lowercase();
     let mut hits: Vec<Hit> = vec![];
     for item in nav_for(app) {
         if ql.is_empty() || item.label.to_lowercase().contains(&ql) {
@@ -240,56 +419,148 @@ fn QuickSearch(on_close: EventHandler<()>) -> Element {
     }
     hits.truncate(if ql.is_empty() { 12 } else { 10 });
     if !ql.is_empty() {
-        let people = workers.read().clone().unwrap_or_default();
         hits.extend(
             people
-                .into_iter()
+                .iter()
                 .filter(|w| [&w.name, &w.a_number, &w.trade, &w.project_group].iter().any(|f| f.to_lowercase().contains(&ql)))
                 .take(10)
+                .cloned()
                 .map(Hit::Person),
         );
     }
+    hits
+}
+
+#[component]
+fn QuickSearchBox(on_close: EventHandler<()>, people: Option<Resource<Vec<Worker>>>) -> Element {
+    use_dialog_focus();
+    let app = use_app();
+    let router = use_navigator();
+    // What is typed, and what the list shows: the list follows a short pause in the typing.
+    let mut typed = use_signal(String::new);
+    let mut shown = use_signal(String::new);
+    let mut sel = use_signal(|| 0usize);
+    let mut profile = use_signal(|| None::<Worker>);
+    // Financial records come from the server after the same short pause, and only for those who may read them.
+    let fin_on = views::financial::can_view(app);
+    let fin = use_resource(move || async move {
+        let q = shown().trim().to_string();
+        if !fin_on || q.is_empty() || q.starts_with('>') {
+            return None;
+        }
+        let enc = String::from(js_sys::encode_uri_component(&q));
+        let project = (*views::financial_keys::PROJECT.peek()).map(|p| format!("&project={p}")).unwrap_or_default();
+        api::get::<shared::financial_search::FinancialSearch>(&format!("/financial/search?q={enc}{project}")).await.ok()
+    });
+    let search = move |q: &str| {
+        let mut hits = match people {
+            Some(r) => quick_hits(app, q, r.read().as_deref().unwrap_or_default()),
+            None => quick_hits(app, q, &[]),
+        };
+        // What the server answered belongs to what was shown when it asked.
+        if *shown.peek() == q {
+            if let Some(Some(f)) = fin.read().as_ref() {
+                hits.extend(fin_hits(f));
+            }
+        }
+        hits
+    };
+    let hits = search(&shown());
+    let route_now: Route = use_route();
     let n = hits.len();
     let cur = sel().min(n.saturating_sub(1));
     let can_profile = app.can(Permission::ManageWorkforce);
-    let open = {
-        let hits = hits.clone();
-        Callback::new(move |i: usize| match hits.get(i).cloned() {
-            Some(Hit::Page { route, page, tab, .. }) => {
-                if !tab.is_empty() {
-                    PAGE_TABS.write().insert(page, tab);
-                }
-                router.push(route);
+    let open = Callback::new(move |h: Hit| match h {
+        Hit::Page { route, page, tab, .. } => {
+            if !tab.is_empty() {
+                PAGE_TABS.write().insert(page, tab);
+            }
+            router.push(route);
+            on_close.call(());
+        }
+        Hit::Person(w) => {
+            if can_profile {
+                profile.set(Some(w));
+            } else {
+                router.push(Route::Personnel {});
                 on_close.call(());
             }
-            Some(Hit::Person(w)) => {
-                if can_profile {
-                    profile.set(Some(w));
-                } else {
-                    router.push(Route::Personnel {});
-                    on_close.call(());
+        }
+        Hit::Fin { project, focus, .. } => {
+            *views::financial_keys::FOCUS.write() = focus;
+            router.push(Route::FinancialProject { id: project });
+            on_close.call(());
+        }
+        Hit::Action { act, .. } => {
+            use shortcuts::QAct;
+            let project = (*views::financial_keys::PROJECT.peek()).map(|p| p.to_string()).unwrap_or_default();
+            let on_financial = matches!(
+                route_now,
+                Route::Financial {} | Route::FinancialProject { .. } | Route::FinancialCosting { .. } | Route::FinancialEncode { .. } | Route::FinancialReview { .. } | Route::FinancialAudit { .. } | Route::FinancialImport {}
+            );
+            match act {
+                QAct::Tab { tab, table } => views::financial_keys::send(shortcuts::Cmd::Tab { tab, table }),
+                QAct::New(kind) => views::financial_keys::send(shortcuts::Cmd::New(kind)),
+                QAct::Encode => { router.push(Route::FinancialEncode { project }); }
+                QAct::Review => { router.push(Route::FinancialReview { kind: String::new() }); }
+                QAct::Audit => { router.push(Route::FinancialAudit { project }); }
+                QAct::Import => { router.push(Route::FinancialImport {}); }
+                QAct::Help => {
+                    // The help is part of the Financial pages, so the person lands on one first.
+                    *views::financial_keys::HELP.write() = true;
+                    if !on_financial {
+                        router.push(Route::Financial {});
+                    }
+                }
+                QAct::Replay => {
+                    views::financial_onboarding::replay();
+                    router.push(Route::Financial {});
+                }
+                QAct::Backup => {
+                    PAGE_TABS.write().insert("settings", "Backup DB");
+                    router.push(Route::Settings {});
                 }
             }
-            None => {}
-        })
-    };
+            on_close.call(());
+        }
+    });
     if let Some(w) = profile() {
         return rsx! { views::profile::ProfileModal { worker: w, on_close: move |_| on_close.call(()) } };
     }
     rsx! {
-        div { class: "fixed inset-0 z-50 bg-black/30 flex items-start justify-center pt-[12vh] px-4", "data-testid": "quick-search",
+        div { class: "fixed inset-0 z-50 bg-scrim/30 flex items-start justify-center pt-[12vh] px-4", "data-testid": "quick-search",
             onclick: move |_| on_close.call(()),
             div { class: "card shadow-pop w-full max-w-xl overflow-hidden", role: "dialog", "aria-label": "Quick search",
                 onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e: KeyboardEvent| trap_tab(&e),
                 div { class: "flex items-center gap-2 px-4 border-b border-line",
                     Icon { name: "search" }
                     input { class: "flex-1 h-12 bg-transparent outline-none text-[15px]", autofocus: true, "data-testid": "quick-search-input",
-                        placeholder: "Search pages, tabs and people…", "aria-label": "Quick search", value: "{q}",
-                        oninput: move |e| { q.set(e.value()); sel.set(0); },
+                        onmounted: move |e| { spawn(async move { let _ = e.set_focus(true).await; }); },
+                        placeholder: "Search pages, tabs and people…", "aria-label": "Quick search",
+                        oninput: move |e| {
+                            let text = e.value();
+                            typed.set(text.clone());
+                            spawn(async move {
+                                TimeoutFuture::new(150).await;
+                                // Only the latest typing is shown: a pause that more typing followed is dropped.
+                                if *typed.peek() == text && *shown.peek() != text {
+                                    shown.set(text);
+                                    sel.set(0);
+                                }
+                            });
+                        },
                         onkeydown: move |e: KeyboardEvent| match e.key() {
                                 Key::ArrowDown => { e.prevent_default(); sel.set((cur + 1).min(n.saturating_sub(1))); }
                                 Key::ArrowUp => { e.prevent_default(); sel.set(cur.saturating_sub(1)); }
-                                Key::Enter => open.call(cur),
+                                Key::Enter => {
+                                    // Enter during the pause opens the first match for what is typed.
+                                    let q = typed.peek().clone();
+                                    let i = if *shown.peek() == q { cur } else { 0 };
+                                    if let Some(h) = search(&q).into_iter().nth(i) {
+                                        open.call(h);
+                                    }
+                                }
                                 Key::Escape => on_close.call(()),
                                 _ => {}
                         }
@@ -299,18 +570,29 @@ fn QuickSearch(on_close: EventHandler<()>) -> Element {
                 ul { class: "max-h-[60vh] overflow-y-auto p-1.5", "data-testid": "quick-search-results",
                     if n == 0 { li { class: "px-3 py-6 text-center text-sm text-muted", "Nothing matches." } }
                     for (i, h) in hits.into_iter().enumerate() {
-                        li { key: "{i}",
-                            button { class: if i == cur { "w-full flex items-center gap-3 px-3 py-2 rounded text-left text-sm bg-accent-soft" } else { "w-full flex items-center gap-3 px-3 py-2 rounded text-left text-sm hover:bg-hover" },
-                                "data-testid": "quick-search-hit",
-                                onmouseenter: move |_| sel.set(i),
-                                onclick: move |_| open.call(i),
-                                match h {
-                                    Hit::Page { label, icon, .. } => rsx! { Icon { name: icon } span { class: "flex-1", "{label}" } span { class: "text-xs text-muted", "Page" } },
-                                    Hit::Person(w) => rsx! {
-                                        views::workforce_ops::WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 }
-                                        span { class: "flex-1 truncate", "{w.name}" span { class: "text-muted ml-2", "A# {w.a_number} · {w.trade}" } }
-                                        span { class: "text-xs text-muted", "Person" }
-                                    },
+                        {
+                            let pick = h.clone();
+                            rsx! {
+                                li { key: "{i}",
+                                    button { class: if i == cur { "w-full flex items-center gap-3 px-3 py-2 rounded text-left text-sm bg-accent-soft" } else { "w-full flex items-center gap-3 px-3 py-2 rounded text-left text-sm hover:bg-hover" },
+                                        "data-testid": "quick-search-hit",
+                                        onmouseenter: move |_| sel.set(i),
+                                        onclick: move |_| open.call(pick.clone()),
+                                        match h {
+                                            Hit::Page { label, icon, .. } => rsx! { Icon { name: icon } span { class: "flex-1", "{label}" } span { class: "text-xs text-muted", "Page" } },
+                                            Hit::Person(w) => rsx! {
+                                                views::workforce_ops::WorkerPhoto { id: w.id, name: w.name.clone(), has_photo: w.has_photo, size: 24 }
+                                                span { class: "flex-1 truncate", "{w.name}" span { class: "text-muted ml-2", "A# {w.a_number} · {w.trade}" } }
+                                                span { class: "text-xs text-muted", "Person" }
+                                            },
+                                            Hit::Fin { group, label, detail, .. } => rsx! {
+                                                Icon { name: "layers" }
+                                                span { class: "flex-1 truncate", "data-group": "{group}", "{label}" span { class: "text-muted ml-2", "data-testid": "quick-search-detail", "{detail}" } }
+                                                span { class: "text-xs text-muted", "{group}" }
+                                            },
+                                            Hit::Action { label, .. } => rsx! { Icon { name: "chevron-right" } span { class: "flex-1", "{label}" } span { class: "text-xs text-muted", "Action" } },
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -340,16 +622,16 @@ impl Hue {
     /// The icon colour (phone tab bar).
     fn ink(self) -> &'static str {
         match self {
-            Hue::Emerald => "nav-hue text-emerald-600",
-            Hue::Sky => "nav-hue text-sky-600",
-            Hue::Amber => "nav-hue text-amber-600",
-            Hue::Rose => "nav-hue text-rose-600",
-            Hue::Violet => "nav-hue text-violet-600",
-            Hue::Teal => "nav-hue text-teal-600",
-            Hue::Stone => "nav-hue text-stone-500",
-            Hue::Blue => "nav-hue text-blue-600",
-            Hue::Indigo => "nav-hue text-indigo-600",
-            Hue::Slate => "nav-hue text-slate-500",
+            Hue::Emerald => "nav-hue hue-emerald",
+            Hue::Sky => "nav-hue hue-sky",
+            Hue::Amber => "nav-hue hue-amber",
+            Hue::Rose => "nav-hue hue-rose",
+            Hue::Violet => "nav-hue hue-violet",
+            Hue::Teal => "nav-hue hue-teal",
+            Hue::Stone => "nav-hue hue-stone",
+            Hue::Blue => "nav-hue hue-blue",
+            Hue::Indigo => "nav-hue hue-indigo",
+            Hue::Slate => "nav-hue hue-slate",
         }
     }
 }
@@ -390,6 +672,32 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
     };
     let mut v = vec![];
     match app.role() {
+        Some(_) if app.current_workspace() == Some(Domain::Financial) => {
+            v.push(item(Route::Financial {}, "Overview", "layers", "Financial", Hue::Emerald));
+            const SHARED: &str = "Shared services";
+            if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
+                v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
+            }
+            if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
+                v.push(item(Route::Assignments {}, "Assignments", "check", SHARED, Hue::Emerald));
+            }
+            // The other workspaces reach the workforce dashboard among the shared services.
+            if app.current_workspace() != Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
+                v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
+            }
+            if !views::page_tabs(app, "workforce").is_empty() {
+                v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
+            }
+            if !views::page_tabs(app, "operations").is_empty() {
+                v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+            }
+            if app.can(Permission::ManageClinic) {
+                v.push(item(Route::Clinic {}, "Clinic ledger", "info", SHARED, Hue::Rose));
+            }
+            if app.can(Permission::ViewInfractions) {
+                v.push(item(Route::Infractions { tab: String::new() }, "Infractions", "alert", SHARED, Hue::Rose));
+            }
+        }
         Some(UserRole::VipClient) | None => {
             v.push(item(Route::Home {}, "Overview", "home", "", Hue::Emerald));
             v.push(item(Route::Agenda {}, "Agenda", "calendar", "Your estate", Hue::Violet));
@@ -397,6 +705,14 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
                 v.push(item(Route::Studio {}, "Map Studio", "pen-tool", "Your estate", Hue::Teal));
             }
             v.push(item(Route::Archive {}, "History", "archive", "Your estate", Hue::Stone));
+            // The owner keeps the Showcase and reaches Financial from here (D-46).
+            if app.settings.read().workspaces_enabled && app.can(Permission::AccessFinancial) {
+                v.push(item(Route::Financial {}, "Financial", "layers", "Your estate", Hue::Blue));
+            }
+            // An owner holding the read grants reaches the cases here (they never hold the write ones).
+            if app.can(Permission::ViewInfractions) {
+                v.push(item(Route::Infractions { tab: String::new() }, "Infractions", "alert", "Your estate", Hue::Rose));
+            }
         }
         // Construction / Maintenance: the open workspace's own pages, then the shared
         // services both workspaces use. (While workspaces are off, the branch below applies.)
@@ -408,10 +724,16 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.current_workspace() == Some(Domain::Maintenance) && views::maint::can_read(app) {
                 v.push(item(Route::MaintDashboard {}, "Dashboard", "dashboard", "", Hue::Emerald));
             }
+            // Construction's dashboard (the workforce's), its own page right below the overview.
+            if app.current_workspace() == Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
+                v.push(item(Route::WorkforceDashboard {}, "Dashboard", "dashboard", "", Hue::Emerald));
+            }
             v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", here, Hue::Rose));
             v.push(item(Route::Agenda {}, "Schedule", "calendar", here, Hue::Violet));
             v.push(item(Route::Archive {}, "History", "archive", here, Hue::Stone));
-            v.push(item(Route::Crew {}, "Crew", "hard-hat", here, Hue::Sky));
+            if views::reads_workforce(app) {
+                v.push(item(Route::Crew {}, "Crew", "hard-hat", here, Hue::Sky));
+            }
             if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
                 v.push(item(Route::Assignments {}, "Assignments", "check", here, Hue::Emerald));
             }
@@ -439,33 +761,47 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
                 v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
             }
-            // Workforce records and Operations are Construction's (see `use_construction_page`).
-            let construction = app.current_workspace() != Some(Domain::Maintenance);
-            if construction && !views::page_tabs(app, "workforce").is_empty() {
+            // Workforce records and Operations are shared across all workspaces.
+            // The other workspaces reach the workforce dashboard among the shared services.
+            if app.current_workspace() != Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
+                v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
+            }
+            if !views::page_tabs(app, "workforce").is_empty() {
                 v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
             }
-            if construction && !views::page_tabs(app, "operations").is_empty() {
+            if !views::page_tabs(app, "operations").is_empty() {
                 v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
             }
             if app.can(Permission::ManageClinic) {
                 v.push(item(Route::Clinic {}, "Clinic ledger", "info", SHARED, Hue::Rose));
+            }
+            if app.can(Permission::ViewInfractions) {
+                v.push(item(Route::Infractions { tab: String::new() }, "Infractions", "alert", SHARED, Hue::Rose));
             }
         }
         Some(r) => {
             // One platform: the estate, the workforce, operations, and the system.
             let admin = r == UserRole::OfficeAdmin;
             v.push(item(Route::Home {}, if admin { "Overview" } else { "Today" }, "home", "", Hue::Emerald));
-            const ESTATE: &str = "Estate command";
-            if app.can(Permission::ManageMap) {
-                v.push(item(Route::Studio {}, "Map Studio", "pen-tool", ESTATE, Hue::Teal));
+            if app.can(views::tab_permission("Dashboard")) {
+                v.push(item(Route::WorkforceDashboard {}, "Dashboard", "dashboard", "", Hue::Emerald));
             }
-            v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", ESTATE, Hue::Rose));
-            v.push(item(Route::Agenda {}, "Schedule", "calendar", ESTATE, Hue::Violet));
-            v.push(item(Route::Equipment {}, "Equipment", "truck", ESTATE, Hue::Amber));
-            v.push(item(Route::Archive {}, "History", "archive", ESTATE, Hue::Stone));
+            const ESTATE: &str = "Estate command";
+            // The estate's pages need a workspace (the server refuses the map and equipment without one).
+            if !app.lacks_workspace() {
+                if app.can(Permission::ManageMap) {
+                    v.push(item(Route::Studio {}, "Map Studio", "pen-tool", ESTATE, Hue::Teal));
+                }
+                v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", ESTATE, Hue::Rose));
+                v.push(item(Route::Agenda {}, "Schedule", "calendar", ESTATE, Hue::Violet));
+                v.push(item(Route::Equipment {}, "Equipment", "truck", ESTATE, Hue::Amber));
+                v.push(item(Route::Archive {}, "History", "archive", ESTATE, Hue::Stone));
+            }
             const CREW: &str = "Workforce & crew";
-            v.push(item(Route::Crew {}, "Crew", "hard-hat", CREW, Hue::Sky));
-            // Assignments sits in Workforce records (after Dashboard); crew-only managers keep a direct link.
+            if views::reads_workforce(app) {
+                v.push(item(Route::Crew {}, "Crew", "hard-hat", CREW, Hue::Sky));
+            }
+            // Assignments sits in Workforce records (its first tab); crew-only managers keep a direct link.
             if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
                 v.push(item(Route::Assignments {}, "Assignments", "check", CREW, Hue::Emerald));
             }
@@ -480,6 +816,9 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             }
             if app.can(Permission::ManageClinic) {
                 v.push(item(Route::Clinic {}, "Clinic ledger", "info", "Operations & duty", Hue::Rose));
+            }
+            if app.can(Permission::ViewInfractions) {
+                v.push(item(Route::Infractions { tab: String::new() }, "Infractions", "alert", CREW, Hue::Rose));
             }
         }
     }
@@ -525,7 +864,7 @@ fn Shell() -> Element {
     // Phone: the slide-out menu and the "More" sheet.
     let mut drawer = use_signal(|| false);
     let mut more = use_signal(|| false);
-    let pending = app.pending_offline_mutations.read().len();
+    let pending = sync::waiting_count(app);
     let user = app.current_user.read().clone();
     let bar: Vec<NavItem> = nav.iter().take(4).cloned().collect();
     let more_active = !bar.iter().any(|i| is_active(&route, &i.route));
@@ -540,7 +879,7 @@ fn Shell() -> Element {
                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); dioxus.send('open'); }
                else if (e.key.toLowerCase() === 'j' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.repeat
                         && !e.target.isContentEditable && !(e.target.closest && e.target.closest('input, textarea, select'))
-                        && !document.querySelector('[aria-modal=true]')) { e.preventDefault(); dioxus.send('jo'); }
+                        && !document.querySelector('[aria-modal=true]') && !document.body.dataset.finChord) { e.preventDefault(); dioxus.send('jo'); }
              });
              window.addEventListener('message', e => {
                if (e.origin === location.origin && e.data === 's5-quick-search') dioxus.send('open');
@@ -612,8 +951,11 @@ fn Shell() -> Element {
                         }
                     }
                     views::job_orders::QuickButton { fold }
-                    crate::views::workspaces::WorkspaceSwitcher { fold }
-                    NavTree { fold, prefix: "nav" }
+                    // The workspace list and its pages scroll as one, so a page never shows under the wrong workspace.
+                    div { class: "flex-1 min-h-0 overflow-y-auto no-scrollbar",
+                        crate::views::workspaces::WorkspaceSwitcher { fold }
+                        NavTree { fold, prefix: "nav" }
+                    }
                     LiveStatus { class: live_class, compact: fold }
                     if let Some(u) = user.clone() {
                         if fold {
@@ -640,7 +982,11 @@ fn Shell() -> Element {
                     if app.is_staff() && (pending > 0 || !(app.is_online)()) {
                         OfflineBanner {}
                     }
+                    if app.is_staff() {
+                        UnsentBanner {}
+                    }
                     if app.is_staff() && user.is_some() {
+                        views::settings::BackupWarning {}
                         views::maint::CriticalAlertsBanner {}
                         views::job_orders::ApprovalsBanner {}
                     }
@@ -697,7 +1043,7 @@ fn NavTree(fold: bool, prefix: &'static str, #[props(default)] on_navigate: Opti
     // Reports the office sent back to me for more details.
     let asked_me = decisions.iter().filter(|d| d.status == DecisionStatus::NeedsDetails && d.reported_by == me).count();
     rsx! {
-        nav { class: "px-2 pb-2 flex-1 overflow-y-auto no-scrollbar", "aria-label": "Main",
+        nav { class: "px-2 pb-2", "aria-label": "Main",
             for (gi, (group, items)) in nav_groups(&nav).into_iter().enumerate() {
                 div { key: "{gi}",
                     if group.is_empty() || fold {
@@ -767,6 +1113,7 @@ fn focus_panel(id: &str) {
 /// Phone and small tablet: the whole sidebar as a slide-out panel.
 #[component]
 fn MobileDrawer(on_close: EventHandler<()>) -> Element {
+    use_dialog_focus();
     let app = use_app();
     let user = app.current_user.read().clone();
     rsx! {
@@ -779,8 +1126,8 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
             tabindex: "-1",
             "data-testid": "mobile-drawer",
             onmounted: move |_| focus_panel("mobile-drawer"),
-            onkeydown: move |e: KeyboardEvent| { if e.key() == Key::Escape { on_close.call(()); } },
-            div { class: "absolute inset-0 bg-[#0f0f0f]/30 fade-in", onclick: move |_| on_close.call(()) }
+            onkeydown: move |e: KeyboardEvent| { if e.key() == Key::Escape { on_close.call(()); } trap_tab(&e); },
+            div { class: "absolute inset-0 bg-scrim/30 fade-in", onclick: move |_| on_close.call(()) }
             aside { class: "absolute inset-y-0 left-0 w-[290px] max-w-[85vw] bg-sidebar border-r border-line shadow-pop flex flex-col drawer-in",
                 div { class: "pl-4 pr-2 pt-4 pb-1 flex items-center gap-2.5",
                     div { class: "w-8 h-8 rounded-lg chip-on flex items-center justify-center font-serif text-sm shrink-0", "S" }
@@ -788,8 +1135,10 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
                     button { class: "btn-icon btn-ghost h-9 w-9", "aria-label": "Close the menu", "data-testid": "menu-close", onclick: move |_| on_close.call(()), Icon { name: "x" } }
                 }
                 views::job_orders::QuickButton { fold: false }
-                crate::views::workspaces::WorkspaceSwitcher { fold: false }
-                NavTree { fold: false, prefix: "drawer", on_navigate: move |_| on_close.call(()) }
+                div { class: "flex-1 min-h-0 overflow-y-auto no-scrollbar",
+                    crate::views::workspaces::WorkspaceSwitcher { fold: false }
+                    NavTree { fold: false, prefix: "drawer", on_navigate: move |_| on_close.call(()) }
+                }
                 LiveStatus { class: "px-4 pb-2 text-xs text-muted" }
                 if let Some(u) = user {
                     div { class: "p-2 m-2 rounded-lg border border-line space-y-2 safe-bottom",
@@ -811,6 +1160,7 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
 /// The bottom bar's "More": every page, in the same categories as the sidebar.
 #[component]
 fn MoreSheet(on_close: EventHandler<()>) -> Element {
+    use_dialog_focus();
     let app = use_app();
     let route: Route = use_route();
     let nav = nav_for(app);
@@ -824,8 +1174,8 @@ fn MoreSheet(on_close: EventHandler<()>) -> Element {
             tabindex: "-1",
             "data-testid": "more-sheet",
             onmounted: move |_| focus_panel("more-sheet"),
-            onkeydown: move |e: KeyboardEvent| { if e.key() == Key::Escape { on_close.call(()); } },
-            div { class: "absolute inset-0 bg-[#0f0f0f]/30 fade-in", onclick: move |_| on_close.call(()) }
+            onkeydown: move |e: KeyboardEvent| { if e.key() == Key::Escape { on_close.call(()); } trap_tab(&e); },
+            div { class: "absolute inset-0 bg-scrim/30 fade-in", onclick: move |_| on_close.call(()) }
             div { class: "absolute inset-x-0 bottom-0 max-h-[80vh] overflow-y-auto bg-surface rounded-t-2xl shadow-pop sheet-in safe-bottom",
                 div { class: "sticky top-0 bg-surface/95 backdrop-blur flex items-center justify-between px-5 h-14 border-b border-line",
                     p { class: "font-semibold", "All pages" }
@@ -863,7 +1213,7 @@ fn MoreSheet(on_close: EventHandler<()>) -> Element {
 #[component]
 fn OfflineBanner() -> Element {
     let app = use_app();
-    let pending = app.pending_offline_mutations.read().len();
+    let pending = sync::waiting_count(app);
     let online = (app.is_online)();
     let syncing = (app.syncing)();
     let text = if !online {
@@ -887,6 +1237,52 @@ fn OfflineBanner() -> Element {
                         class: "btn h-7 bg-surface/60 hover:bg-surface text-tag-amber-text",
                         onclick: move |_| { spawn(async move { sync::flush(app).await; }); },
                         "Send now"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Changes the server refused when they were sent: kept, with its words, until the person decides (D-103).
+#[component]
+fn UnsentBanner() -> Element {
+    let app = use_app();
+    let mut open = use_signal(|| false);
+    let list = sync::refused_mine(app);
+    if list.is_empty() {
+        return rsx! {};
+    }
+    let last = list.len() == 1;
+    rsx! {
+        div {
+            class: "bg-tag-amber-bg text-tag-amber-text border-b border-tag-amber-text/20 fade-in",
+            "data-testid": "unsent-badge",
+            div { class: "w-full px-4 sm:px-6 lg:px-10 h-10 flex items-center gap-2 text-sm font-medium",
+                Icon { name: "alert" }
+                span { class: "flex-1", "{list.len()} couldn't be sent" }
+                button { class: "btn h-7 bg-surface/60 hover:bg-surface text-tag-amber-text", "data-testid": "unsent-open", onclick: move |_| open.set(true), "Review" }
+            }
+        }
+        if open() {
+            Modal { title: "Couldn't send", on_close: move |_| open.set(false),
+                div { class: "space-y-3", "data-testid": "unsent-modal",
+                    for (m, key) in list.into_iter().map(|m| (m.clone(), m.key)) {
+                        div { key: "{key}", class: "card p-3 space-y-2", "data-testid": "unsent-item",
+                            p { class: "text-sm font-medium", "{m.label}" }
+                            p { class: "text-xs text-muted", "Saved " {util::local(m.queued_at).format("%b %-d, %-I:%M %p").to_string()} }
+                            p { class: "text-sm", "data-testid": "unsent-reason", "{m.refused.clone().unwrap_or_default()}" }
+                            div { class: "flex flex-wrap gap-2",
+                                button { class: "btn-secondary h-9", "data-testid": "unsent-retry",
+                                    onclick: move |_| { let m = m.clone(); if last { open.set(false); } spawn(async move { sync::retry(app, m).await; }); },
+                                    "Try again"
+                                }
+                                button { class: "btn-ghost h-9", "data-testid": "unsent-discard",
+                                    onclick: move |_| { if last { open.set(false); } spawn(async move { sync::discard(app, key).await; }); },
+                                    "Discard"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -942,8 +1338,9 @@ fn LiveStatus(class: &'static str, #[props(default)] compact: bool) -> Element {
         span {
             class: "flex items-center gap-1.5 {class}",
             title: if connected { "Live updates are on" } else { "Reconnecting to live updates…" },
-            span { class: if !online { "w-1.5 h-1.5 rounded-full bg-[#e5a33d]" } else if connected { "w-1.5 h-1.5 rounded-full bg-[#34c38f]" } else { "w-1.5 h-1.5 rounded-full bg-muted/50 animate-pulse" } }
-            if !compact {
+            span { class: if !online { "w-1.5 h-1.5 rounded-full status-dot-offline" } else if connected { "w-1.5 h-1.5 rounded-full status-dot-live" } else { "w-1.5 h-1.5 rounded-full bg-muted/50 animate-pulse" }, "aria-hidden": "true" }
+            // The state is words too, never colour alone (hidden visually in the compact form).
+            span { class: if compact { "sr-only" } else { "" },
                 if !online { "Offline" } else if connected { "Live" } else { "Connecting…" }
             }
         }
@@ -967,10 +1364,11 @@ fn NavLink(item: NavItem, active: bool, folded: bool, badge: usize, badge_tone: 
             onclick: move |_| { if let Some(h) = on_navigate { h.call(()) } },
             title: if folded { name.clone() } else { String::new() },
             "aria-label": "{name}",
+            "data-testid": if item.label == "Infractions" { Some("nav-infractions") } else { None },
             span { class: "relative w-5 h-5 flex items-center justify-center shrink-0",
                 Icon { name: item.icon, size: 17 }
                 if folded && badge > 0 {
-                    span { class: "absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[10px] leading-4 font-semibold text-center", "{badge}" }
+                    span { class: "absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full badge-count text-[10px] leading-4 font-semibold text-center", "{badge}" }
                 }
             }
             if !folded {
@@ -1016,7 +1414,7 @@ fn SubItem(item: NavItem, active: bool, badge: usize, badge_tone: &'static str, 
     };
     rsx! {
         li { class: "relative",
-            Link { to: item.route.clone(), class, "aria-label": "{name}", onclick: move |_| { if let Some(h) = on_navigate { h.call(()) } },
+            Link { to: item.route.clone(), class, "aria-label": "{name}", "data-testid": if item.label == "Infractions" { Some("nav-infractions") } else { None }, onclick: move |_| { if let Some(h) = on_navigate { h.call(()) } },
                 span { class: "flex-1 truncate", "{item.label}" }
                 if badge > 0 {
                     span { class: "pill {badge_tone}", "data-testid": "nav-badge", "{badge}" }
@@ -1061,11 +1459,18 @@ fn SubItem(item: NavItem, active: bool, badge: usize, badge_tone: &'static str, 
 
 #[component]
 fn Home() -> Element {
+    let app = use_app();
+    if app.current_workspace() == Some(Domain::Financial) {
+        return rsx! { views::financial::FinancialView {} };
+    }
     rsx! { HomeView {} }
 }
 
 #[component]
 fn Zone(id: Uuid) -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { ZonePage { key: "{id}", id } }
 }
 
@@ -1081,37 +1486,60 @@ fn Project(id: Uuid) -> Element {
             }
         }
     });
+    if app.lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { ProjectPage { key: "{id}", id } }
 }
 
 #[component]
 fn Handover(id: Uuid) -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { HandoverPage { key: "{id}", id } }
 }
 
 #[component]
 fn Agenda() -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { AgendaView {} }
 }
 
 #[component]
 fn Crew() -> Element {
+    let app = use_app();
+    // The crew list is the workers list, which the server gives only to the workforce modules.
+    if app.is_staff() && !views::reads_workforce(app) {
+        return no_access("hard-hat", "Crew", "Move crew between jobs");
+    }
     rsx! { StaffOnly { CrewView {} } }
 }
 
 #[component]
 fn Equipment() -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { StaffOnly { EquipmentView {} } }
 }
 
 #[component]
 fn Decisions() -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { StaffOnly { DecisionsView {} } }
 }
 
 #[component]
 fn Studio() -> Element {
     let app = use_app();
+    if app.lacks_workspace() {
+        return no_workspace();
+    }
     if !app.can(Permission::ManageMap) {
         return rsx! { components::ui::EmptyState { icon: "pen-tool", title: "You don't have access to Map Studio", body: "Ask the Office Admin to give you \u{201c}Edit the estate map\u{201d}." } };
     }
@@ -1149,45 +1577,109 @@ fn no_access(icon: &'static str, page: &str, permission: &str) -> Element {
     rsx! { components::ui::EmptyState { icon, title: format!("You don't have access to {page}"), body: format!("Ask the Office Admin to give you \u{201c}{permission}\u{201d}.") } }
 }
 
-/// Workforce records and Operations live in the Construction workspace (the
-/// mirror of `MaintGate`): opening one from a link or a bookmark switches to
-/// Construction once; switching to Maintenance from here leaves for the overview.
-/// Someone without Construction goes to the overview.
-fn use_construction_page() {
-    let app = use_app();
-    let nav = use_navigator();
-    let mut arrived = use_signal(|| false);
-    use_effect(move || {
-        let ws = app.current_workspace();
-        if !app.workspaces_on() {
-            return;
+/// The estate's pages for staff with neither workspace (`AppState::lacks_workspace`).
+fn no_workspace() -> Element {
+    rsx! {
+        components::ui::EmptyState {
+            icon: "map",
+            title: "You don't have a workspace yet",
+            body: "Ask the Office Admin to give you \u{201c}Construction workspace\u{201d} or \u{201c}Maintenance workspace\u{201d}.",
         }
-        if !app.can(Permission::AccessConstruction) {
-            nav.replace(Route::Home {});
-        } else if !*arrived.peek() {
-            arrived.set(true);
-            // Pin this tab: the remembered workspace can change from another tab or device.
-            if *app.workspace.peek() != Some(Domain::Construction) {
-                views::workspaces::switch_workspace(app, Domain::Construction);
-            }
-        } else if ws == Some(Domain::Maintenance) {
-            nav.push(Route::Home {});
-        }
-    });
+    }
+}
+
+#[component]
+fn Financial() -> Element {
+    rsx! { views::financial::FinancialView {} }
+}
+
+#[component]
+fn FinancialProject(id: Uuid) -> Element {
+    rsx! { views::financial::ProjectPage { id } }
+}
+
+#[component]
+fn FinancialCosting(id: Uuid) -> Element {
+    rsx! { views::financial_costing::CostingPage { id } }
+}
+
+#[component]
+fn FinancialEncode(project: String) -> Element {
+    rsx! { views::financial_encode::EncodePage { project } }
+}
+
+#[component]
+fn FinancialReview(kind: String) -> Element {
+    rsx! { views::financial::ReviewPage { kind } }
+}
+
+#[component]
+fn FinancialAudit(project: String) -> Element {
+    rsx! { views::financial_audit::AuditPage { project } }
+}
+
+#[component]
+fn FinancialImport() -> Element {
+    rsx! { views::financial::ImportPage {} }
 }
 
 #[component]
 fn Workforce() -> Element {
-    use_construction_page();
     if views::page_tabs(use_app(), "workforce").is_empty() {
         return no_access("layers", "workforce records", "Assignments, personnel & project groups");
     }
     rsx! { views::workforce_ops::WorkforceView {} }
 }
 
+/// The workforce dashboard: counts and birthdays, the paired panels and stale tasks, then the charts.
+#[component]
+fn WorkforceDashboard() -> Element {
+    if !use_app().can(views::tab_permission("Dashboard")) {
+        return no_access("dashboard", "the workforce dashboard", "Workforce reports");
+    }
+    rsx! { views::workforce_ops::WorkforceDashboardView {} }
+}
+
+#[component]
+fn Infractions(tab: String) -> Element {
+    if !use_app().can(Permission::ViewInfractions) {
+        return no_access("alert", "infractions", "See infraction cases");
+    }
+    rsx! { views::infractions::InfractionsView { tab } }
+}
+
+#[component]
+fn InfractionCase(id: Uuid) -> Element {
+    rsx! { views::infractions::detail::CasePage { id } }
+}
+
+#[component]
+fn InfractionStatement(id: Uuid) -> Element {
+    rsx! { views::infractions::workspace::StatementPage { id } }
+}
+
+#[component]
+fn InfractionPerson(id: Uuid) -> Element {
+    rsx! { views::infractions::history::PersonPage { id } }
+}
+
+#[component]
+fn InfractionPrintCase(id: Uuid) -> Element {
+    rsx! { views::infractions::print::PrintCasePage { id } }
+}
+
+#[component]
+fn InfractionPrintPerson(id: Uuid) -> Element {
+    rsx! { views::infractions::print::PrintPersonPage { id } }
+}
+
+#[component]
+fn InfractionPrintStatement(id: Uuid) -> Element {
+    rsx! { views::infractions::print::PrintStatementPage { id } }
+}
+
 #[component]
 fn Operations() -> Element {
-    use_construction_page();
     if views::page_tabs(use_app(), "operations").is_empty() {
         return no_access("clock", "operations", "Overnight duty");
     }
@@ -1238,6 +1730,81 @@ fn MaintEquipmentCare() -> Element {
 }
 
 #[component]
+fn MaintResidential() -> Element {
+    rsx! { views::maint::residential::OverviewPage {} }
+}
+
+#[component]
+fn MaintResidentialItems(kpi: String, zone: String, window: String) -> Element {
+    rsx! { views::maint::residential::RecordsPage { kpi, zone, window } }
+}
+
+#[component]
+fn MaintResidentialZone(id: Uuid) -> Element {
+    rsx! { views::maint::residential::ZonePage { id } }
+}
+
+#[component]
+fn MaintResidentialReview() -> Element {
+    rsx! { views::maint::residential::ReviewPage {} }
+}
+
+#[component]
+fn MaintResidentialAlerts() -> Element {
+    rsx! { views::maint::residential_work::AlertsPage {} }
+}
+
+#[component]
+fn MaintResidentialWork() -> Element {
+    rsx! { views::maint::residential_work::WorkPage {} }
+}
+
+#[component]
+fn MaintResidentialOrder(id: Uuid) -> Element {
+    rsx! { views::maint::residential_work::OrderPage { id } }
+}
+
+#[component]
+fn MaintResidentialPlans() -> Element {
+    rsx! { views::maint::residential_plans::PlansPage {} }
+}
+
+#[component]
+fn MaintResidentialMonitoring() -> Element {
+    rsx! { views::maint::residential_watch::MonitoringPage {} }
+}
+
+#[component]
+fn MaintResidentialReports() -> Element {
+    rsx! { views::maint::residential_watch::ReportsPage {} }
+}
+
+#[component]
+fn MaintResidentialEquipment() -> Element {
+    rsx! { views::maint::residential_assets::EquipmentPage {} }
+}
+
+#[component]
+fn MaintResidentialEquipmentItem(id: Uuid) -> Element {
+    rsx! { views::maint::residential_assets::EquipmentItemPage { id } }
+}
+
+#[component]
+fn MaintResidentialAccess(zone: String, order: String) -> Element {
+    rsx! { views::maint::residential_access::AccessPage { zone, order } }
+}
+
+#[component]
+fn MaintResidentialReplacements() -> Element {
+    rsx! { views::maint::residential_replace::ReplacementsPage {} }
+}
+
+#[component]
+fn MaintResidentialReplacement(id: Uuid) -> Element {
+    rsx! { views::maint::residential_replace::ReplacementPage { id } }
+}
+
+#[component]
 fn MaintEmergency() -> Element {
     rsx! { views::maint::incidents::EmergencyPage {} }
 }
@@ -1266,6 +1833,9 @@ fn Access() -> Element {
 
 #[component]
 fn Archive() -> Element {
+    if use_app().lacks_workspace() {
+        return no_workspace();
+    }
     rsx! { ArchiveView {} }
 }
 

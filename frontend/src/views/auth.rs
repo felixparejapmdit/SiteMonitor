@@ -249,7 +249,7 @@ pub fn ForcedPasswordChange() -> Element {
                 PasswordForm {
                     on_done: move |u: User| { spawn(async move { crate::start_session(app, u).await; }); },
                 }
-                button { class: "btn-ghost w-full", onclick: move |_| { spawn(crate::sign_out()); }, Icon { name: "log-out" } "Sign out" }
+                button { class: "btn-ghost w-full", onclick: move |_| { spawn(crate::request_sign_out(app)); }, Icon { name: "log-out" } "Sign out" }
             }
         }
     }
@@ -332,11 +332,11 @@ pub fn AccountActions(#[props(default)] compact: bool) -> Element {
             button { class: "btn-icon btn-ghost", title: "Change password", "aria-label": "Change password", "data-testid": "change-password",
                 onclick: move |_| changing.set(true), Icon { name: "key" } }
             if compact {
-                button { class: "btn-icon btn-ghost", title: "Sign out", "aria-label": "Sign out", "data-testid": "sign-out", onclick: move |_| { spawn(crate::sign_out()); },
+                button { class: "btn-icon btn-ghost", title: "Sign out", "aria-label": "Sign out", "data-testid": "sign-out", onclick: move |_| { spawn(crate::request_sign_out(app)); },
                     Icon { name: "log-out" }
                 }
             } else {
-                button { class: "btn-ghost h-9 px-2.5 ml-auto", "data-testid": "sign-out", onclick: move |_| { spawn(crate::sign_out()); },
+                button { class: "btn-ghost h-9 px-2.5 ml-auto", "data-testid": "sign-out", onclick: move |_| { spawn(crate::request_sign_out(app)); },
                     Icon { name: "log-out" }
                     "Sign out"
                 }

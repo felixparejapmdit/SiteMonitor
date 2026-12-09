@@ -46,17 +46,18 @@ pub fn CrewView() -> Element {
     let mut show_move = use_signal(|| false);
     let is_admin = app.is_admin();
 
-    let items: Vec<WorkItem> = app
-        .work_items
+    // Every job, whichever workspace is open: Crew spans Construction and Maintenance.
+    let all_jobs = use_resource(move || async move {
+        let _ = app.detail_epoch.read();
+        crate::api::get::<Vec<WorkItem>>("/work-items").await.unwrap_or_default()
+    });
+    let items: Vec<WorkItem> = all_jobs
         .read()
-        .as_ref()
-        .map(|w| {
-            w.iter()
-                .filter(|w| matches!(w.status, WorkStatus::Planning | WorkStatus::InProgress | WorkStatus::Halted) && app.can_work_in(w.area_id))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| matches!(w.status, WorkStatus::Planning | WorkStatus::InProgress | WorkStatus::Halted) && app.can_work_in(w.area_id))
+        .collect();
     let flat = app.flat_areas();
     // Merged Service 5 workforce: today's attendance and project groups linked to jobs.
     let workers = crate::views::workforce_ops::use_workers();

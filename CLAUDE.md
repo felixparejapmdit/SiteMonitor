@@ -17,3 +17,16 @@ SiteMonitor has two interface designs, **SiteMonitor Classic** and **macOS Golde
 - A fresh installation has no accounts: the first administrator is created on the first-time setup screen with the one-time code in `data/setup-code.txt`. Demo accounts exist only through `backend reset-sample` (tests and demos).
 - Never run `backend reset`, `reset-sample` or the e2e suite against a database you want to keep. Use `scripts\scratch-windows.ps1` or separate `DATABASE_URL` / `PORT` / `UPLOAD_DIR` / `DATA_KEY_FILE` values.
 - Never commit `data/`, `.env`, keys, dumps, backups or uploads.
+
+## Execution and advisor workflow
+
+Approved multi-phase work follows the [Accelerated Development Protocol](docs/development/ACCELERATED_DEVELOPMENT.md): one continuous cycle, targeted searches, incremental builds and focused tests, one full acceptance run at the end. It never overrides the safety rules in this file.
+
+Model routing is set in `.claude/settings.json` (`model`, `advisorModel`, `CLAUDE_CODE_SUBAGENT_MODEL`) and `.claude/agents/Explore.md`.
+
+- **Sonnet (primary executor):** routine implementation, file edits, test runs and standard refactoring.
+- **Opus (advisor, via the `advisor` tool):** consult it only at these points:
+  - before starting a complex plan that spans several files or changes the architecture;
+  - when an error persists after two failed fix attempts;
+  - for a final audit of the diff and its logic before concluding a major task.
+- **Haiku (subagents):** codebase discovery, dependency tracing and documentation lookups always go to a subagent on Haiku (the `Explore` agent, or `model: haiku`).

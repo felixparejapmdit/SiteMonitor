@@ -28,13 +28,7 @@ fn tomorrow() -> String {
 /// ask for exactly this batch.
 pub fn batch_for(workers: &[Worker], chosen: Vec<Uuid>, group: &str, date: String, mode: &str, sig: String) -> JobOrderBatch {
     let ids: Vec<Uuid> = if chosen.is_empty() && !group.is_empty() { workers.iter().filter(|w| w.project_group == group).map(|w| w.id).collect() } else { chosen };
-    let mut scope: Vec<&Worker> = workers.iter().filter(|w| if ids.is_empty() { !w.archived } else { ids.contains(&w.id) }).collect();
-    scope.sort_by_key(|w| w.id);
-    let fingerprint = jo::fingerprint(scope.iter().flat_map(|w| {
-        [w.id.to_string(), w.name.clone(), w.trade.clone(), w.project_group.clone(), w.status.label().to_string(), w.remarks.clone(), w.area.clone(), w.project.clone(), w.task.clone()]
-            .into_iter()
-            .chain([w.tomorrow_status.clone(), w.tomorrow_reason.clone(), w.tomorrow_area.clone(), w.tomorrow_project.clone(), w.tomorrow.clone()])
-    }));
+    let fingerprint = jo::workers_fingerprint(workers.iter().filter(|w| if ids.is_empty() { !w.archived } else { ids.contains(&w.id) }));
     JobOrderBatch { ids, date, mode: mode.into(), sig, fingerprint }.normalized()
 }
 
@@ -90,6 +84,8 @@ fn JobOrders(ids: Vec<Uuid>, start_group: String, start_by: &'static str, date: 
     let can_print = approver || latest.as_ref().is_some_and(|r| r.status == JobOrderStatus::Approved);
     let names: Vec<String> = sigs.read().clone().unwrap_or_default().iter().map(|v| s(v, "name")).filter(|n| !n.is_empty()).collect();
     let n = chosen().len();
+    // "Print now" asks the server about exactly this batch first.
+    let print_batch = Some(batch.clone());
     rsx! {
         div { class: "flex flex-wrap items-end gap-3 no-print", "data-testid": "jo-toolbar",
             div {
@@ -122,7 +118,7 @@ fn JobOrders(ids: Vec<Uuid>, start_group: String, start_by: &'static str, date: 
         if !approver && loaded {
             job_orders::AskToPrint { batch, latest }
         }
-        S5Preview { report: "jobOrders", args: json!([{ "ids": picked, "date": day(), "mode": mode(), "sig": sig() }]), can_print }
+        S5Preview { report: "jobOrders", args: json!([{ "ids": picked, "date": day(), "mode": mode(), "sig": sig() }]), can_print, batch: print_batch }
     }
 }
 

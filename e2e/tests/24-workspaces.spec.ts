@@ -113,31 +113,35 @@ test("a link to a project opens the workspace it belongs to", async ({ page, req
   await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
 });
 
-test("Workforce records and Operations belong to Construction only", async ({ page }) => {
+test("Workforce records and Operations are shared without changing the selected workspace", async ({ page }) => {
   const sidebar = page.getByTestId("sidebar");
   const links = (path: string) => sidebar.locator(`a[href="${path}"]`);
-  // Still in Maintenance from the last test: neither menu is there.
+  // Still in Maintenance from the last test: both shared menus remain available.
   await openAs(page, "OfficeAdmin", "/");
   await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
   await expect(sidebar).toContainText("Shared services");
-  await expect(links("/workforce")).toHaveCount(0);
-  await expect(links("/operations")).toHaveCount(0);
-  // A link or bookmark to one opens Construction, with both menus (and their tab dropdowns).
-  await page.goto("/workforce");
-  await expect(page.getByTestId("workspace-Construction")).toHaveAttribute("aria-checked", "true");
   await expect(links("/workforce").first()).toBeVisible();
   await expect(links("/operations").first()).toBeVisible();
-  // Switching to Maintenance from there leaves for the overview and hides them, and it sticks.
-  await page.getByTestId("workspace-Maintenance").click();
-  await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
-  await expect(links("/workforce")).toHaveCount(0);
-  await expect(links("/operations")).toHaveCount(0);
-  await page.waitForTimeout(500);
-  await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
-  await page.goto("/operations");
+  for (const path of ["/workforce", "/operations"]) {
+    await page.goto(path);
+    await expect(page).toHaveURL(new RegExp(`${path}$`));
+    await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
+    await expect(links("/workforce").first()).toBeVisible();
+    await expect(links("/operations").first()).toBeVisible();
+  }
+  await page.getByTestId("workspace-Construction").click();
   await expect(page.getByTestId("workspace-Construction")).toHaveAttribute("aria-checked", "true");
   await expect(page).toHaveURL(/\/operations$/);
+  // Match this switch's own save: the Construction PUT above may still be in flight.
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/auth/workspace") && r.request().method() === "PUT" && r.request().postDataJSON()?.domain === "Maintenance");
+  await page.getByTestId("workspace-Maintenance").click();
+  expect((await saved).status()).toBe(204);
+  await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
+  await page.reload();
+  await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
+  await expect(page).toHaveURL(/\/operations$/);
+  await expect(links("/workforce").first()).toBeVisible();
+  await expect(links("/operations").first()).toBeVisible();
 });
 
 test("an admin classifies a reactive repair with a reason; the decision is kept", async ({ page, request }) => {

@@ -11,6 +11,39 @@ use uuid::Uuid;
 
 use crate::models::Asset;
 
+/// Categories live inside the Maintenance workspace. Residential is reserved
+/// for its importer and pages; the existing paper workflow is General.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum MaintenanceCategory {
+    #[default]
+    General,
+    Residential,
+}
+
+impl MaintenanceCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General Maintenance",
+            Self::Residential => "Residential Maintenance",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Residential => "Residential",
+        }
+    }
+}
+
+/// A legacy maintenance repair whose category needs an explicit decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaintenanceCategoryReview {
+    pub table_name: String,
+    pub record_id: Uuid,
+    pub title: String,
+    pub reason: String,
+}
+
 fn now() -> DateTime<Utc> {
     Utc::now()
 }

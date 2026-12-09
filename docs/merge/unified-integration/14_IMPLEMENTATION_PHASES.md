@@ -12,7 +12,7 @@ Deliver the scoped functionality or audit evidence; list affected files, migrati
 Deliver the scoped functionality or audit evidence; list affected files, migration impact, tests and unresolved decisions. Stop for review. Do not advance with unresolved critical defects.
 ## Phase 04 — Atomic parity and compatibility mapping
 Deliver the scoped functionality or audit evidence; list affected files, migration impact, tests and unresolved decisions. Stop for review. Do not advance with unresolved critical defects.
-## Phase 05 — Four-role access architecture
+## Phase 05 — Five-role access architecture
 Deliver the scoped functionality or audit evidence; list affected files, migration impact, tests and unresolved decisions. Stop for review. Do not advance with unresolved critical defects.
 ## Phase 06 — Maytungkulin portal
 Deliver the scoped functionality or audit evidence; list affected files, migration impact, tests and unresolved decisions. Stop for review. Do not advance with unresolved critical defects.

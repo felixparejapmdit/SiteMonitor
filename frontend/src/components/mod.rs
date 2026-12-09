@@ -1,5 +1,6 @@
 //! Reusable UI components.
 
+pub mod dialog_focus;
 pub mod estate_map;
 pub mod handover_report;
 pub mod live_feed;

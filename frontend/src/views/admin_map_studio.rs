@@ -17,7 +17,7 @@ use crate::api;
 use crate::components::estate_map::{capture_pointer, fit, map_ratio, surface_point, wheel_factor, zoom_at, BaseMapLayer, MapButton};
 use crate::components::ui::{Icon, Modal, Pill, SkeletonPage, Spinner};
 use crate::services::{media_canvas, sync};
-use crate::state::use_app;
+use crate::state::{use_app, AppState};
 use crate::util::{self, FlatArea};
 
 const CANVAS_ID: &str = "studio-canvas";
@@ -44,6 +44,7 @@ fn outside_path(pts: &[Point2D]) -> String {
 #[component]
 pub fn MapStudio() -> Element {
     let app = use_app();
+    let zoned = zone_limited(app);
     let mut mode = use_signal(|| Mode::Select);
     let mut selected = use_signal(|| None::<Uuid>);
     let mut draft_points = use_signal(Vec::<Point2D>::new);
@@ -163,8 +164,10 @@ pub fn MapStudio() -> Element {
                     }
                 }
                 div { class: "flex gap-2",
-                    button { class: "btn-secondary", "data-testid": "upload-base-map", onclick: move |_| show_upload.set(true), Icon { name: "upload" } span { class: "hidden sm:inline", "New map picture" } }
-                    if !drawing {
+                    if !zoned {
+                        button { class: "btn-secondary", "data-testid": "upload-base-map", onclick: move |_| show_upload.set(true), Icon { name: "upload" } span { class: "hidden sm:inline", "New map picture" } }
+                    }
+                    if !drawing && !zoned {
                         button { class: "btn-primary", "data-testid": "draw-zone", onclick: start_drawing, Icon { name: "pen-tool" } "Draw a new zone" }
                     }
                 }
@@ -348,7 +351,16 @@ pub fn MapStudio() -> Element {
                         ToolButton { active: !drawing, icon: "map", label: "Select", testid: "tool-select",
                             on_click: move |_| { mode.set(Mode::Select); draft_points.set(vec![]); } }
                         ToolButton { active: drawing, icon: "pen-tool", label: "Draw", testid: "tool-draw",
-                            on_click: move |_| { if mode() != Mode::Draw { draw_parent.set(selected()); mode.set(Mode::Draw); draft_points.set(vec![]); edit_points.set(None); } } }
+                            on_click: move |_| {
+                                if mode() == Mode::Draw { return; }
+                                if !may_draw_in(zoned, selected(), |z| app.can_work_in(z)) {
+                                    return app.error("Select a zone you can work in, then press Draw.");
+                                }
+                                draw_parent.set(selected());
+                                mode.set(Mode::Draw);
+                                draft_points.set(vec![]);
+                                edit_points.set(None);
+                            } }
                         span { class: "w-px h-5 bg-line mx-1" }
                         ToolButton { active: show_labels(), icon: "eye", label: "Labels", testid: "tool-labels", on_click: move |_| show_labels.toggle() }
                         ToolButton { active: show_archived(), icon: "archive", label: "Archived", testid: "tool-archived", on_click: move |_| show_archived.toggle() }
@@ -475,6 +487,17 @@ fn LegendSwatch(class: &'static str, label: &'static str) -> Element {
     }
 }
 
+/// Zone-limited editors may only draw inside zones they can work in, and never
+/// change the base map (the server refuses both for zone-scoped roles).
+fn zone_limited(app: AppState) -> bool {
+    app.current_user.read().as_ref().is_some_and(|me| me.role.zone_scoped())
+}
+
+/// Whether a new zone may start under the given parent (None is the top level).
+fn may_draw_in(limited: bool, parent: Option<Uuid>, can_work_in: impl Fn(Uuid) -> bool) -> bool {
+    !limited || parent.is_some_and(can_work_in)
+}
+
 fn parent_options(flat: &[FlatArea], exclude: Option<Uuid>) -> Vec<FlatArea> {
     let blocked = exclude.map(|id| util::subtree(flat, id)).unwrap_or_default();
     flat.iter().filter(|a| !a.area.is_archived && !blocked.contains(&a.area.id)).cloned().collect()
@@ -497,7 +520,8 @@ fn NewZonePanel(
     });
     let mut busy = use_signal(|| false);
     let ready = points.len() >= 3 && !name().trim().is_empty() && outside == 0;
-    let options = parent_options(&flat, None);
+    let limited = zone_limited(app);
+    let options: Vec<FlatArea> = parent_options(&flat, None).into_iter().filter(|a| !limited || app.can_work_in(a.area.id)).collect();
     rsx! {
         div { class: "card p-4 space-y-4 rise-in", "data-testid": "new-zone-panel",
             div { class: "flex items-center gap-2",
@@ -508,7 +532,9 @@ fn NewZonePanel(
             div {
                 label { class: "label", "Inside of" }
                 select { class: "field", "data-testid": "zone-parent", onchange: move |e| parent.set(Uuid::parse_str(&e.value()).ok()),
-                    option { value: "", selected: parent().is_none(), "Nothing — top level of the estate" }
+                    if !limited {
+                        option { value: "", selected: parent().is_none(), "Nothing — top level of the estate" }
+                    }
                     for a in options.iter() {
                         option { key: "{a.area.id}", value: "{a.area.id}", selected: parent() == Some(a.area.id), "{\"\u{2003}\".repeat(a.depth)}{a.area.name}" }
                     }
@@ -741,6 +767,7 @@ fn ZoneTree(flat: Vec<FlatArea>, selected: Option<Uuid>, show_archived: bool, on
 #[component]
 fn BaseMapHistory(history: Vec<BaseMapVersion>, on_replace: EventHandler<BaseMapVersion>) -> Element {
     let app = use_app();
+    let limited = zone_limited(app);
     let mut switching = use_signal(|| None::<Uuid>);
     let activate = move |b: BaseMapVersion| async move {
         switching.set(Some(b.id));
@@ -762,12 +789,12 @@ fn BaseMapHistory(history: Vec<BaseMapVersion>, on_replace: EventHandler<BaseMap
             ul { class: "px-2 pb-2 space-y-1",
                 for b in history {
                     li { key: "{b.id}", class: if b.is_active { "flex items-center gap-3 rounded-lg p-2 bg-accent-soft" } else { "flex items-center gap-3 rounded-lg p-2" },
-                        img { src: "{b.preview_url()}", alt: "", class: "w-14 aspect-[16/10] object-cover rounded border border-line" }
+                        img { src: "{b.preview_url()}", alt: "", loading: "lazy", decoding: "async", class: "w-14 aspect-[16/10] object-cover rounded border border-line" }
                         div { class: "flex-1 min-w-0",
                             p { class: "text-sm truncate", title: "{b.version_name}", "{b.version_name}" }
                             p { class: "text-xs text-muted", "{util::day(b.created_at)}" }
                         }
-                        button {
+                        if !limited { button {
                             class: "btn-icon btn-ghost h-8 w-8 shrink-0",
                             title: "Update picture",
                             "aria-label": "Update the picture for {b.version_name}",
@@ -777,10 +804,10 @@ fn BaseMapHistory(history: Vec<BaseMapVersion>, on_replace: EventHandler<BaseMap
                                 move |_| on_replace.call(b.clone())
                             },
                             Icon { name: "upload" }
-                        }
+                        } }
                         if b.is_active {
                             Pill { tone: Tone::Green, text: "Live" }
-                        } else {
+                        } else if !limited {
                             button {
                                 class: "btn-secondary h-8 px-2.5 text-xs shrink-0",
                                 "data-testid": "activate-base-map",
@@ -893,5 +920,22 @@ fn UploadBaseMap(#[props(default)] replacing: Option<BaseMapVersion>, on_close: 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zone_editors_draw_only_inside_a_zone_they_can_work_in() {
+        let inside = Uuid::from_u128(1);
+        let outside = Uuid::from_u128(2);
+        let can_work = |z: Uuid| z == inside;
+        assert!(may_draw_in(false, None, can_work), "office roles may start a top-level zone");
+        assert!(may_draw_in(false, Some(outside), can_work));
+        assert!(!may_draw_in(true, None, can_work), "a zone-limited editor cannot start a top-level zone");
+        assert!(may_draw_in(true, Some(inside), can_work));
+        assert!(!may_draw_in(true, Some(outside), can_work));
     }
 }

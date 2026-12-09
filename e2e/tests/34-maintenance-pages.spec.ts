@@ -6,7 +6,7 @@
  * eight without incident access (her own zones only), and the owner none.
  */
 import { APIRequestContext, Page, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
@@ -67,7 +67,7 @@ test.beforeAll(async () => {
   };
   const settings = await (await ctx.get("/api/settings")).json();
   await ok("workspaces on", ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } }));
-  await ok("sample estate", ctx.post("/api/settings/sample-data"));
+  await ok("sample estate", ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData }));
   const users: { id: string; username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
   const id = (u: string) => users.find((x) => x.username === u)!.id;
   await ok("grants", ctx.put("/api/access", {
@@ -121,7 +121,11 @@ function watch(page: Page, allowStatus: number[] = []) {
 }
 
 async function settle(page: Page) {
-  await page.waitForLoadState("networkidle").catch(() => {});
+  // Wait for the selected page's loading indicators, independently of live
+  // background traffic: networkidle can otherwise consume the whole test.
+  const main = page.locator("main").first();
+  await expect(main).toBeVisible();
+  await expect(main.locator("svg.animate-spin, [aria-busy=true]")).toHaveCount(0);
   await expect(page.getByText(/Something went wrong|Couldn.t load/)).toHaveCount(0);
 }
 

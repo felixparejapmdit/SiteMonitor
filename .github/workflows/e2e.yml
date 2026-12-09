@@ -1,0 +1,89 @@
+name: End-to-end tests
+
+# Manual only (Actions > End-to-end tests > Run workflow) until the owner approves
+# running the full Playwright suite (about 45 minutes) on every push.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  playwright:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          # A throwaway password for this job's own disposable database, not a secret.
+          POSTGRES_USER: sitemonitor
+          POSTGRES_PASSWORD: ci-e2e
+          POSTGRES_DB: sitemonitor_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sitemonitor -d sitemonitor_e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Everything the suite wipes, serves or builds is its own; e2e/guard.ts refuses anything else.
+      DATABASE_URL: postgres://sitemonitor:ci-e2e@127.0.0.1:5432/sitemonitor_e2e
+      PORT: "8738"
+      SITEMONITOR_PORT: "8738"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/e2e-backend
+      STATIC_DIR: ${{ github.workspace }}/target/e2e-backend/dx/frontend/release/web/public
+      UPLOAD_DIR: data/e2e/uploads
+      DATA_KEY_FILE: data/e2e/keys/personnel.key
+      SITEMONITOR_TEST_BACKEND: ${{ github.workspace }}/target/e2e-backend/release/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            e2e/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+      - name: Install the pinned Dioxus CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/DioxusLabs/dioxus/releases/download/v0.7.10
+          mkdir -p "$RUNNER_TEMP/dioxus"
+          cd "$RUNNER_TEMP/dioxus"
+          curl --fail --location --retry 3 "$base/dx-x86_64-unknown-linux-gnu.tar.gz" -o dx-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --location --retry 3 "$base/dx-x86_64-unknown-linux-gnu.sha256" -o checksums
+          grep ' dx-x86_64-unknown-linux-gnu.tar.gz$' checksums | sha256sum --check
+          tar -xzf dx-x86_64-unknown-linux-gnu.tar.gz
+          install -m 755 "$(find . -type f -name dx -print -quit)" "$HOME/.cargo/bin/dx"
+      - name: Build the web app and the backend into the test folder
+        run: |
+          node scripts/build.mjs --skip-backend
+          cargo build --locked -p backend --release
+          test -s "$STATIC_DIR/index.html"
+          test -x "$SITEMONITOR_TEST_BACKEND"
+      - name: Check the web app size budget
+        run: python3 scripts/wasm_size.py "$STATIC_DIR"
+      - name: Install Playwright and its browsers
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium webkit
+      - name: Run the end-to-end suite
+        working-directory: e2e
+        run: npx playwright test
+      - name: Keep the report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/
+          retention-days: 7

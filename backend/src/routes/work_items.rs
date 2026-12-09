@@ -20,12 +20,12 @@ use crate::entities::{
     site_photo, timeline_event_record, work_item,
 };
 use crate::error::{AppError, AppResult};
-use crate::services::{all_areas, log_timeline, media, progress, subtree_ids};
+use crate::services::{all_areas, financial_links as links, log_timeline, media, progress, subtree_ids};
 use crate::state::{AppState, CurrentUser};
 
 /// `GET /api/work-items`
 pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(view): Query<DomainView>) -> AppResult<Json<Vec<WorkItem>>> {
-    let mut items: Vec<WorkItem> = WorkItems::find().all(&state.db).await?.into_iter().map(convert::work_item).collect();
+    let mut items: Vec<WorkItem> = WorkItems::find().all(&state.db).await?.into_iter().filter_map(convert::work_item).collect();
     items.retain(|w| user.0.sees_domain(w.domain) && Domain::in_view(view.domain, w.domain));
     items.sort_by(|a, b| a.current_target_deadline.cmp(&b.current_target_deadline).then(a.title.cmp(&b.title)));
     Ok(Json(items))
@@ -37,10 +37,12 @@ pub async fn detail(
     user: CurrentUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<WorkItemDetail>> {
-    let item = WorkItems::find_by_id(id).one(&state.db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
+    let item = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    let item = convert::work_item(item).ok_or_else(|| convert::unreadable("project"))?;
     user.require_domain(item.domain)?;
     let areas = all_areas(&state.db).await?;
-    let area = areas.iter().find(|a| a.id == item.area_id).cloned().ok_or_else(|| AppError::not_found("zone"))?;
+    // The project's zone exists (foreign key), so one missing here is a zone `all_areas` couldn't read.
+    let area = areas.iter().find(|a| a.id == item.area_id).cloned().ok_or_else(|| convert::unreadable("zone"))?;
     let phases = ProjectPhases::find()
         .filter(project_phase::Column::WorkItemId.eq(id))
         .order_by_asc(project_phase::Column::OrderIndex)
@@ -63,7 +65,7 @@ pub async fn detail(
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::timeline)
+        .filter_map(convert::timeline)
         .collect();
 
     let photo_rows: Vec<SitePhoto> = SitePhotos::find()
@@ -83,7 +85,7 @@ pub async fn detail(
             .all(&state.db)
             .await?
             .into_iter()
-            .map(convert::callout)
+            .filter_map(convert::callout)
         {
             callouts.entry(c.photo_id).or_default().push(c);
         }
@@ -102,7 +104,7 @@ pub async fn detail(
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::decision)
+        .filter_map(convert::decision)
         .collect();
     decisions.retain(|d| shared::access::can_see_report(&user.0, d));
 
@@ -111,7 +113,7 @@ pub async fn detail(
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::asset)
+        .filter_map(convert::asset)
         .filter(|a| zone.contains(&a.current_area_id) && !a.is_retired)
         .collect();
     let handover = ExecutiveHandoverReports::find()
@@ -120,7 +122,25 @@ pub async fn detail(
         .await?
         .map(convert::handover);
 
-    Ok(Json(WorkItemDetail { item, area, phases, ledger, timeline, photos, decisions, zone_assets, handover }))
+    // Only for someone with Financial View, and only while the Workspaces module is on (Financial is closed to everyone
+    // otherwise); everyone else gets `None`, so nothing shows that a link exists (D-95).
+    let financial = if crate::services::load_settings(&state.db).await?.workspaces_enabled { links::work_link(&state.db, &user, id).await? } else { None };
+    Ok(Json(WorkItemDetail { item, area, phases, ledger, timeline, photos, decisions, zone_assets, handover, financial }))
+}
+
+/// `PUT /api/work-items/{id}/financial-link` (Phase 17): names the Financial project this one is about, or `null` to unlink.
+/// A reference only; it never changes a figure. The rights of both sides are checked in `financial_links::link_work`.
+pub async fn financial_link(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<shared::financial::WorkLinkRequest>) -> AppResult<axum::http::StatusCode> {
+    user.require(Permission::ManageProjects)?;
+    // The Financial gate's rule: with the Workspaces module off, nobody reaches Financial, so nobody links to it.
+    if !crate::services::load_settings(&state.db).await?.workspaces_enabled {
+        return Err(AppError::forbidden("The Workspaces module is switched off (Access > Modules)."));
+    }
+    let txn = state.db.begin().await?;
+    links::link_work(&txn, &user, id, req.project_id).await?;
+    txn.commit().await?;
+    state.hub.changed(&[DataScope::WorkItems, DataScope::Financial]).await;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/phases/{id}/complete`
@@ -182,7 +202,7 @@ pub async fn log_delay(
     };
     let txn = state.db.begin().await?;
     let row = WorkItems::find_by_id(id).one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
-    if !convert::work_item(row.clone()).status.is_active() {
+    if !convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?.status.is_active() {
         return Err(AppError::bad("This project is finished, so its date can't move."));
     }
     let target = row.current_target_deadline + Duration::days(req.days as i64);
@@ -204,7 +224,7 @@ pub async fn log_delay(
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    Ok(Json(convert::work_item(saved)))
+    Ok(Json(convert::work_item(saved).ok_or_else(|| convert::unreadable("project"))?))
 }
 
 /// `POST /api/work-items/{id}/cancel` — stops a project for good. It stays in
@@ -223,7 +243,7 @@ pub async fn cancel(
     }
     let txn = state.db.begin().await?;
     let row = WorkItems::find_by_id(id).one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
-    if !convert::work_item(row.clone()).status.is_active() {
+    if !convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?.status.is_active() {
         return Err(AppError::bad("Only an ongoing project can be cancelled."));
     }
     let mut a = row.into_active_model();
@@ -239,7 +259,7 @@ pub async fn cancel(
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    Ok(Json(convert::work_item(saved)))
+    Ok(Json(convert::work_item(saved).ok_or_else(|| convert::unreadable("project"))?))
 }
 
 /// `DELETE /api/work-items/{id}` — only for a project created by mistake:
@@ -312,6 +332,9 @@ pub fn check_phases(phases: &[PhaseInput]) -> Result<(), AppError> {
 
 /// Validates the shared parts of the project form; returns the trimmed title.
 async fn check_form(state: &AppState, req: &SaveWorkItemRequest) -> AppResult<String> {
+    if req.domain == Some(Domain::Financial) {
+        return Err(AppError::bad("Estate work belongs to Construction or Maintenance. Financial projects are kept separately."));
+    }
     let title = req.title.trim().to_string();
     if title.is_empty() || title.chars().count() > 120 {
         return Err(AppError::bad("Please enter a project name (up to 120 characters)."));
@@ -348,9 +371,9 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
         check_phases(&req.phases)?;
     }
     let domain = Domain::for_stream(req.stream).or(req.domain);
-    if let Some(d) = domain {
-        user.require(d.permission())?;
-    }
+    // Its workspace (or, for a repair not yet classified, any workspace) and a zone of this person's.
+    user.require_workspace(domain)?;
+    user.require_zone(&state.db, req.area_id).await?;
     let domain = domain.map(|d| d.as_str().to_string());
     let id = Uuid::new_v4();
     let txn = state.db.begin().await?;
@@ -417,7 +440,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    Ok(Json(convert::work_item(saved)))
+    Ok(Json(convert::work_item(saved).ok_or_else(|| convert::unreadable("project"))?))
 }
 
 /// `PUT /api/work-items/{id}` — edit details, deadline, status and phases (Office Admin).
@@ -430,8 +453,11 @@ pub async fn update(
     user.require(Permission::ManageProjects)?;
     user.require_job(&state.db, id).await?;
     let row = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    let current = convert::work_item(row.clone());
+    let current = convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?;
     let title = check_form(&state, &req).await?;
+    if req.area_id != current.area_id {
+        user.require_zone(&state.db, req.area_id).await?;
+    }
     if req.stream != current.stream {
         return Err(AppError::bad("A project's type can't be changed after it's created."));
     }
@@ -551,7 +577,7 @@ pub async fn update(
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    Ok(Json(convert::work_item(saved)))
+    Ok(Json(convert::work_item(saved).ok_or_else(|| convert::unreadable("project"))?))
 }
 
 #[cfg(test)]

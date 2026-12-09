@@ -15,7 +15,7 @@ use crate::api;
 use crate::components::ui::{EmptyState, Icon, Spinner, PAGE_TABS};
 use crate::state::use_app;
 use crate::util;
-use crate::views::personnel::{extra_value, Bulk, BulkModal, FilterSelect, StartDayModal, WorkerModal, ARCHIVE_CATEGORIES, REFRESH};
+use crate::views::personnel::{extra_value, Bulk, BulkModal, FilterSelect, StartDayModal, WorkerModal, ARCHIVE_CATEGORIES};
 use crate::views::workforce_ops::{s, today, ReassignModal, StatusButtons, WorkerPhoto};
 use crate::views::workforce_ops::s5print;
 use crate::views::workforce_print::PRINT_REQUEST;
@@ -90,10 +90,7 @@ pub fn AssignmentsView(#[props(default = "active")] initial_status: &'static str
     let nav = use_navigator();
     let can_edit = app.can(Permission::ManageWorkforce);
     let clinic = app.can(Permission::ManageClinic);
-    let workers = use_resource(|| async {
-        let _ = REFRESH();
-        api::get::<Vec<Worker>>("/workers").await
-    });
+    let workers = use_resource(move || async move { crate::views::workforce_ops::workers_list(app).await });
     let mut day = use_signal(today);
     let log = use_resource(move || async move {
         if day() == today() { vec![] } else { api::get::<Vec<Value>>("/workforce/records/attendance_log").await.unwrap_or_default() }

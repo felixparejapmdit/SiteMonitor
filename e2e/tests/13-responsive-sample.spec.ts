@@ -5,7 +5,8 @@
  * that is linked to the sample estate.
  */
 import { Page } from "@playwright/test";
-import { Role, expect, openAs, resetDatabase, signInPage, test, workItemByTitle, setClinic } from "./helpers";
+import { request as pwRequest } from "@playwright/test";
+import { BASE_URL, Role, expect, openAs, resetDatabase, signInPage, test, userFor, workItemByTitle, setClinic } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(10 * 60_000);
@@ -73,8 +74,21 @@ test("phone: the slide-out menu has the sidebar's categories and tabs, and close
     await expect(drawer.getByTestId("nav-group").filter({ hasText: g })).toBeVisible();
   }
   await page.screenshot({ path: "test-results/phone-drawer.png" });
+  // D-110: Tab stays inside the drawer (the topmost dialog) and Escape returns focus to the menu button.
+  const inDrawer = () => page.evaluate(() => {
+    const all = document.querySelectorAll("[role=dialog]");
+    const d = all[all.length - 1];
+    const n = d.querySelectorAll("a[href], button, input, select, textarea").length;
+    return { inside: d.contains(document.activeElement), n };
+  });
+  const { n } = await inDrawer();
+  for (let i = 0; i < n + 2; i++) {
+    await page.keyboard.press("Tab");
+    expect((await inDrawer()).inside, `Tab ${i + 1} stays inside the drawer`).toBe(true);
+  }
   await page.keyboard.press("Escape");
   await expect(drawer).toHaveCount(0);
+  await expect(page.getByTestId("menu-open"), "Escape returns focus to the menu button").toBeFocused();
 
   await page.getByTestId("menu-open").click();
   await drawer.getByRole("link", { name: "Personnel" }).click();
@@ -115,6 +129,105 @@ test("phone: the bottom bar ends with More, which lists every page by category",
   await ctx.close();
 });
 
+// D-112: Financial and Residential on a phone. The account is set up as spec 36 does (Marco, the Office Admin).
+const MAINT = [
+  "ViewMaintenance", "AssignMonitors", "ManageInspectionTemplates", "IssueForms", "EncodeInspections", "ReviewInspections", "ManageIssues",
+  "AssignWork", "LogWork", "VerifyWork", "ManagePlans", "RecordReadings", "ViewIncidents", "ManageIncidents",
+];
+const ids = { project: "", order: "", replacement: "" };
+
+async function noSideways(page: Page, what: string) {
+  const w = await page.evaluate(() => ({ doc: document.scrollingElement!.scrollWidth, main: document.querySelector("main")!.scrollWidth, view: window.innerWidth }));
+  expect(w.doc, `${what}: the page scrolls sideways`).toBeLessThanOrEqual(w.view + 1);
+  expect(w.main, `${what}: the main area scrolls sideways`).toBeLessThanOrEqual(w.view + 1);
+}
+
+test.describe("phone: Financial and Residential (D-112)", () => {
+  let workspacesWere = false;
+  test.afterAll(async () => {
+    const office = await userFor(undefined as never, "OfficeAdmin");
+    const ctx = await pwRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${office.token}` } });
+    const settings = await (await ctx.get("/api/settings")).json();
+    await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: workspacesWere } });
+    await ctx.dispose();
+  });
+  test.beforeAll(async () => {
+    const office = await userFor(undefined as never, "OfficeAdmin");
+    const ctx = await pwRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${office.token}` } });
+    // The Maintenance workspace is off by default; spec 36 turns it on the same way, and afterAll puts it back.
+    const settings = await (await ctx.get("/api/settings")).json();
+    workspacesWere = settings.workspaces_enabled;
+    await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
+    const users = await (await ctx.get("/api/users")).json();
+    const marco = users.find((u: { username: string }) => u.username === "marco").id;
+    const grant = await ctx.put("/api/access", { data: { changes: [{ user_id: marco, access: { granted: [...MAINT, "AccessFinancial", "ViewFinancial", "EditFinancial", "ApproveFinancial", "ViewResidential", "ManageResidential", "WorkResidential", "ManageResidentialAlerts"], revoked: [] } }] } });
+    expect(grant.ok(), `access grant → ${grant.status()} ${await grant.text()}`).toBeTruthy();
+    const res = await ctx.get("/api/maintenance/residential/overview");
+    expect(res.ok(), `residential overview → ${res.status()} ${await res.text()}`).toBeTruthy();
+    const overview = await res.json();
+    const zone = overview.zones.find((z: { id: string | null }) => z.id).id;
+    ids.order = (await (await ctx.post("/api/maintenance/residential/work-orders", { data: { zone_id: zone, task_labels: ["Synthetic check"] } })).json()).id;
+    const equipment = (await (await ctx.get("/api/maintenance/residential/equipment?retired=false&limit=1")).json()).items[0];
+    ids.replacement = (await (await ctx.post("/api/maintenance/residential/replacements", { data: { device_id: equipment.id, scope: "Whole", reason: "Synthetic check" } })).json()).id;
+    ids.project = (await (await ctx.get("/api/financial/projects")).json()).items[0].id;
+    await ctx.dispose();
+  });
+
+  // `tab` opens a page tab first; `dialog` is the test id of a button that opens a dialog this role is offered.
+  const cases: { name: string; path: () => string; tab?: string; dialog?: string }[] = [
+    { name: "Financial list", path: () => "/financial", dialog: "fin-new-project" },
+    { name: "Financial project", path: () => `/financial/projects/${ids.project}` },
+    { name: "Financial project, Purchases tab", path: () => `/financial/projects/${ids.project}`, tab: "Purchases", dialog: "fin-pur-add" },
+    { name: "Financial review", path: () => "/financial/review" },
+    { name: "Residential overview", path: () => "/maintenance/residential" },
+    { name: "Residential work orders", path: () => "/maintenance/residential/work", dialog: "res-new-order" },
+    { name: "Residential work order", path: () => `/maintenance/residential/work/${ids.order}` },
+    { name: "Residential replacement", path: () => `/maintenance/residential/replacements/${ids.replacement}` },
+  ];
+  for (const c of cases) {
+    test(`phone: ${c.name} has no sideways scroll, reachable tabs and dialogs that fit`, async ({ browser }) => {
+      const ctx = await browser.newContext({ viewport: SIZES.phone });
+      const page = await ctx.newPage();
+      const problems = watch(page);
+      await openAs(page, "OfficeAdmin", c.path());
+      await page.waitForLoadState("networkidle").catch(() => {});
+      await expect(page.getByText(/Something went wrong|Couldn.t load/)).toHaveCount(0);
+      await noSideways(page, c.name);
+      // Every page tab can be scrolled into view and clicked.
+      const tabs = page.locator("main [role=tablist] [role=tab]");
+      const n = await tabs.count();
+      for (let i = 0; i < n; i++) {
+        const tab = tabs.nth(i);
+        const label = (await tab.textContent())?.trim();
+        await tab.scrollIntoViewIfNeeded();
+        await tab.click();
+        await expect(tab, `tab ${label} opens`).toHaveAttribute("aria-selected", "true");
+        await noSideways(page, `${c.name}, tab ${label}`);
+      }
+      if (c.tab) {
+        await page.getByTestId(`tab-${c.tab}`).click();
+        await noSideways(page, `${c.name}, tab ${c.tab}`);
+      }
+      if (c.dialog) {
+        await page.getByTestId(c.dialog).click();
+        const dialog = page.locator("[role=dialog]").last();
+        await expect(dialog).toBeVisible();
+        await page.waitForTimeout(400); // the dialog's entrance animation
+        const box = (await dialog.boundingBox())!;
+        expect(box.x, `${c.name}: dialog left edge`).toBeGreaterThanOrEqual(-1);
+        expect(box.x + box.width, `${c.name}: dialog right edge`).toBeLessThanOrEqual(SIZES.phone.width + 1);
+        // The panel inside it (the dialog itself is the full-screen frame) fits too, with nothing sideways.
+        const panel = (await dialog.locator("> div.relative").boundingBox())!;
+        expect(panel.x, `${c.name}: dialog panel left edge`).toBeGreaterThanOrEqual(-1);
+        expect(panel.x + panel.width, `${c.name}: dialog panel right edge`).toBeLessThanOrEqual(SIZES.phone.width + 1);
+        expect(await dialog.locator("> div.relative").evaluate((e) => e.scrollWidth - e.clientWidth), `${c.name}: dialog scrolls sideways`).toBeLessThanOrEqual(1);
+      }
+      expect(problems, problems.join("\n")).toEqual([]);
+      await ctx.close();
+    });
+  }
+});
+
 test("Load sample data brings a workforce linked to the sample estate", async ({ page, request }) => {
   await openAs(page, "OfficeAdmin", "/settings");
   await page.getByTestId("tab-Estate data").click();
@@ -145,6 +258,6 @@ test("Load sample data brings a workforce linked to the sample estate", async ({
   // Every screen tells the same story: the Crew page shows the linked group's roster.
   await page.goto("/crew");
   await expect(page.getByTestId("crew-row").filter({ hasText: "Parking Conversion" }).getByTestId("crew-roster")).toContainText("present");
-  await page.goto("/workforce");
+  await page.goto("/workforce/dashboard");
   await expect(page.getByTestId("wf-stale")).toContainText("days");
 });

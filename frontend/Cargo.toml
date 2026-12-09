@@ -25,6 +25,6 @@ web-sys = { version = "0.3", features = [
     "File", "FileList", "Blob", "Url", "FileReader",
     "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction",
     "IdbTransactionMode", "IdbObjectStore", "IdbObjectStoreParameters", "IdbVersionChangeEvent",
-    "IdbCursorWithValue", "IdbKeyRange", "Event", "EventTarget", "CustomEvent",
+    "IdbCursorWithValue", "IdbKeyRange", "Event", "EventTarget", "CustomEvent", "DragEvent", "DataTransfer",
     "ServiceWorkerContainer", "MediaQueryList", "ScrollIntoViewOptions", "ScrollBehavior", "ScrollLogicalPosition", "DomTokenList",
 ] }

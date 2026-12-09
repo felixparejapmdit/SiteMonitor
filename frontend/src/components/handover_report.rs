@@ -28,7 +28,7 @@ pub fn BeforeAfterSlider(before: String, after: String) -> Element {
                 style: "clip-path: inset(0 {clip}% 0 0);",
                 draggable: "false",
             }
-            div { class: "absolute inset-y-0 w-0.5 bg-surface shadow-[0_0_0_1px_rgba(0,0,0,.08)] pointer-events-none", style: "left:{p}%;",
+            div { class: "absolute inset-y-0 w-0.5 bg-surface compare-line pointer-events-none", style: "left:{p}%;",
                 div { class: "absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-surface shadow-pop flex items-center justify-center text-ink",
                     Icon { name: "chevron-left", size: 14 }
                     Icon { name: "chevron-right", size: 14 }

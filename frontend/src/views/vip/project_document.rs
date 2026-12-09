@@ -112,10 +112,10 @@ pub fn TimelineBlock(mut entries: Vec<TimelineEntry>) -> Element {
                 li { key: "{i}", class: "relative pb-5 last:pb-0",
                     span {
                         class: match e.kind {
-                            EntryKind::Milestone => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-green-bg text-tag-green-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Delay(..) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-amber-bg text-tag-amber-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Crew(_) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-blue-bg text-tag-blue-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Note => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-hover text-muted flex items-center justify-center ring-4 ring-white",
+                            EntryKind::Milestone => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-green-bg text-tag-green-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Delay(..) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-amber-bg text-tag-amber-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Crew(_) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-blue-bg text-tag-blue-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Note => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-hover text-muted flex items-center justify-center ring-4 ring-surface",
                         },
                         Icon {
                             name: match e.kind {
@@ -815,7 +815,7 @@ pub fn ProjectPage(id: Uuid) -> Element {
                                         onclick: move |_| photo_index.set(i),
                                         img { src: "{p.photo.image_url}", alt: "", class: "w-full h-full object-cover", loading: "lazy" }
                                         if p.callouts.iter().any(|c| c.status != CallOutStatus::Resolved) {
-                                            span { class: "absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-pin-amber ring-2 ring-white" }
+                                            span { class: "absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-pin-amber ring-2 pin-ring" }
                                         }
                                     }
                                 }

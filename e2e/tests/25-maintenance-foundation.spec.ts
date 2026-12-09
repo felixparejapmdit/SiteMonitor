@@ -7,7 +7,7 @@
  * their own zones.
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
@@ -56,7 +56,7 @@ test.beforeAll(async ({ playwright }) => {
   const admin = await userFor(undefined as unknown as APIRequestContext, "OfficeAdmin");
   const ctx = await playwright.request.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${admin.token}` } });
   // The sample estate with its workforce (people to assign as monitors).
-  const sample = await ctx.post("/api/settings/sample-data");
+  const sample = await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData });
   if (!sample.ok()) throw new Error(`sample data: ${await sample.text()}`);
   areas = flatten((await (await ctx.get("/api/estate/map")).json()).areas);
   workers = await (await ctx.get("/api/workers")).json();

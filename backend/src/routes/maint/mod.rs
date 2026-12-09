@@ -23,16 +23,25 @@ use crate::services::{all_areas, workforce_zones};
 use crate::state::{AppState, CurrentUser};
 
 pub mod alerts;
+pub mod classification;
 pub mod concerns;
 pub mod consolidation;
 pub mod foundation;
 pub mod incidents;
 pub mod inspections;
 pub mod assets;
+pub mod residential;
+pub mod residential_access;
+pub mod residential_assets;
+pub mod residential_orders;
+pub mod residential_replace;
+pub mod residential_reports;
+pub mod residential_watch;
+pub mod residential_work;
 pub mod work;
 
 pub fn routes() -> Router<AppState> {
-    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes()).merge(alerts::routes()).merge(consolidation::routes())
+    foundation::routes().merge(concerns::routes()).merge(inspections::routes()).merge(work::routes()).merge(assets::routes()).merge(incidents::routes()).merge(alerts::routes()).merge(consolidation::routes()).merge(classification::routes()).merge(residential::routes()).merge(residential_work::routes()).merge(residential_watch::routes()).merge(residential_reports::routes()).merge(residential_orders::routes()).merge(residential_assets::routes()).merge(residential_access::routes()).merge(residential_replace::routes())
 }
 
 // ------------------------------------------------------------------ SQL helpers
@@ -59,6 +68,11 @@ pub(crate) async fn row<T: DeserializeOwned>(db: &impl ConnectionTrait, sql: &st
     Ok(rows(db, sql, v).await?.into_iter().next())
 }
 
+/// A status filter as the text the database stores (the enum's serde name), or NULL.
+pub(crate) fn text_of<T: Serialize>(v: Option<T>) -> sea_orm::Value {
+    v.and_then(|v| serde_json::to_value(v).ok()).and_then(|v| v.as_str().map(str::to_owned)).into()
+}
+
 pub(crate) async fn count(db: &impl ConnectionTrait, sql: &str, v: Vec<sea_orm::Value>) -> AppResult<i64> {
     Ok(match db.query_one(st(sql, v)).await? {
         Some(r) => r.try_get::<i64>("", "n")?,
@@ -69,7 +83,8 @@ pub(crate) async fn count(db: &impl ConnectionTrait, sql: &str, v: Vec<sea_orm::
 /// Inserts a record whose fields are exactly the table's columns.
 pub(crate) async fn insert<T: Serialize>(db: &impl ConnectionTrait, table: &str, v: &T) -> AppResult<()> {
     let j = serde_json::to_value(v).map_err(internal)?;
-    db.execute(st(&format!("INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, $1)"), vec![j.into()])).await?;
+    db.execute(st(&format!("INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, $1)"), vec![j.clone().into()])).await?;
+    classification::register(db, table, &j).await?;
     Ok(())
 }
 
@@ -145,6 +160,15 @@ pub(crate) fn need_any(u: &CurrentUser, ps: &[Permission]) -> AppResult<()> {
 /// workspace. Each handler then checks its own permission and the zones.
 pub(crate) async fn gate(axum::extract::State(state): axum::extract::State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
+    #[derive(serde::Deserialize)]
+    struct CategoryQuery { category: Option<shared::maintenance::MaintenanceCategory> }
+    let category = match axum::extract::Query::<CategoryQuery>::try_from_uri(req.uri()) {
+        Ok(q) => q.category.unwrap_or_default(),
+        Err(_) => return AppError::bad("Choose General or Residential Maintenance.").into_response(),
+    };
+    if category != shared::maintenance::MaintenanceCategory::General {
+        return AppError::forbidden("Residential Maintenance is not available yet.").into_response();
+    }
     let on = crate::services::load_settings(&state.db).await.map(|s| s.workspaces_enabled).unwrap_or(false);
     if !on {
         return AppError::forbidden("The Maintenance workspace is switched off (Access > Modules).").into_response();
@@ -164,7 +188,7 @@ pub(crate) async fn notify(state: &AppState) {
 }
 
 /// The zones this person may see: all for the office, their assigned zones (and
-/// everything inside them) for Site Monitors.
+/// everything inside them) for Site Monitors and Office Staff.
 pub(crate) struct Scope {
     pub areas: Vec<SpatialArea>,
     pub allowed: Option<HashSet<Uuid>>,
@@ -173,7 +197,7 @@ pub(crate) struct Scope {
 impl Scope {
     pub async fn load(db: &impl ConnectionTrait, user: &CurrentUser) -> AppResult<Scope> {
         let areas = all_areas(db).await?;
-        let allowed = (user.0.role == UserRole::SiteMonitor).then(|| {
+        let allowed = user.0.role.zone_scoped().then(|| {
             let parents: HashMap<Uuid, Option<Uuid>> = areas.iter().map(|a| (a.id, a.parent_id)).collect();
             areas.iter().filter(|a| works_in(&user.0, a.id, |z| parents.get(&z).copied().flatten())).map(|a| a.id).collect()
         });
@@ -181,6 +205,11 @@ impl Scope {
     }
     pub fn sees(&self, area: Uuid) -> bool {
         self.allowed.as_ref().map_or(true, |s| s.contains(&area))
+    }
+    /// The same zones for SQL, NULL for everything:
+    /// `($n::jsonb IS NULL OR area_id IN (SELECT jsonb_array_elements_text($n::jsonb)::uuid))`.
+    pub fn sql(&self) -> sea_orm::Value {
+        self.allowed.as_ref().map(|s| serde_json::json!(s)).into()
     }
     /// For writes: the zone must exist, be live (not archived) and be within reach.
     pub fn writable(&self, area: Uuid) -> AppResult<&SpatialArea> {

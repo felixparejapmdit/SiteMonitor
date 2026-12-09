@@ -20,15 +20,22 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 | **Office Admin** | Office | Everything, including People, Access and Settings |
 | **Site Monitor** | Field staff | Today, Report, Schedule, Equipment, History, Crew, plus whatever Workforce tabs they're granted |
 
-- **Access matrix:** 27 permissions × people.
+- **Access matrix:** 52 permissions × people.
   - Each role has defaults; the admin can add or remove single permissions per person, with a review step before saving and a change log.
   - The server checks the matrix on every action. Nobody can remove their own "Change access", and at least one active person always keeps it.
-- **The 27 permissions:**
-  - **Projects and photos:** ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos.
+- **The 52 permissions** (`shared/src/access.rs`, `Permission::ALL`):
+  - **Projects:** ManageProjects, UpdateProgress, SignOffProjects.
+  - **Site photos:** UploadPhotos, ManagePhotoNotes, CommentOnPhotos.
   - **Crew and equipment:** ManageCrew, OperateEquipment, ManageEquipment.
-  - **Workforce:** ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories, PrintWorkforce, BackupWorkforce.
-  - **Issues and schedule:** RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays.
-  - **Admin:** ManageMap, ManagePeople, ManageAccess, ManageSettings.
+  - **Workforce:** ManageWorkforce, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations, ManageSignatories, PrintWorkforce, ApproveJobOrders, BackupWorkforce, ManageClinic.
+  - **Issues and decisions:** RaiseIssues, PublishDecisions, AnswerDecisions.
+  - **Schedule:** ManageSchedule, BookQuietDays.
+  - **Estate map:** ManageMap.
+  - **Administration:** ManagePeople, ManageAccess, ManageSettings.
+  - **Workspaces:** AccessConstruction, AccessMaintenance, AccessFinancial.
+  - **Maintenance:** ViewMaintenance, AssignMonitors, ManageInspectionTemplates, IssueForms, EncodeInspections, ReviewInspections, ManageIssues, AssignWork, LogWork, VerifyWork, ManagePlans, RecordReadings, ViewIncidents, ManageIncidents.
+  - **Residential:** ViewResidential, ManageResidential, WorkResidential, ManageResidentialAlerts.
+  - **Financial:** ViewFinancial, EditFinancial, ApproveFinancial.
 - **Modules:** the Clinic module can be switched on or off for everyone (**off by default**). Switching it off hides it but keeps its data and each person's clinic permission.
 
 ## 2. Sign-in and accounts
@@ -83,7 +90,6 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 - **Crew:**
   - Morning roster with −5 / −1 / +1 / +5 steppers.
   - Mid-day reallocation of crew between jobs.
-  - Zone suggestions come from the map.
 - **Schedule:** a staff view of the same calendar.
 - **Notifications** and **real-time updates** over WebSocket: changes show on every open screen.
 
@@ -98,7 +104,7 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 - **Print & export:** family roster (cards or table), table, CV / biodata.
 
 ### Workforce records tabs
-- **Dashboard:**
+- **Dashboard** (its own page since 2026-12-08: "Dashboard" right after Overview in Construction's sidebar, "Workforce dashboard" in Shared services elsewhere):
   - Total active, present on site, absent and on pass.
   - Birthday Celebrants of the next 7 days, in one row with photos.
   - Frequent Absentees (with contacts and leaders) beside **Tonight's Duty Roster** (2 columns, previous / today / next night).
@@ -129,7 +135,7 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
   - Slip bar: Previous slip (Alt+←), Slip X of Y, Save & next slip (Ctrl+Enter). ↑/↓ move between people's tasks; Ctrl+Shift+S saves what's typed.
   - Job-order printing (this group, all groups, all by signatory), under the print approval rule below.
 - **Monthly Attendance**
-- **OT Calculator** and **OT Entries:** Service 5's own screens. OT can also be logged by pasting a list of names.
+- **OT Calculator** and **OT Entries:** Service 5's own screens.
 - **Org Chart:** rebuilt; edit trade group and role; print job orders.
 - **History Log:** snapshots and the change history.
 - **Dependability:** reliability and versatility ranking, reliability badges, worker dossier.
@@ -224,6 +230,26 @@ Switched on in **Access > Modules** (off by default; while off, everything above
 - **Automations:** while the module is on, an alert check every 5 minutes and maintenance snapshots at 06:00 and 18:00 (plus weekly on Mondays and monthly on the 1st). The jobs in section 8 are unchanged.
 - **Tests:** specs 24 to 34 (workspaces, each maintenance phase, an authorization sweep over every maintenance endpoint, a backup and restore drill, the readiness audit fixes, and every Maintenance page and tab opened from the sidebar by the Office Admin, a Site Monitor and the owner); spec 35 for first-time setup, the administrator boundary, restore without sign-in and private-file caching; spec 36 for both interface designs on every route; 76 Rust unit tests.
 - **Operating it:** [maintenance/RUNBOOK.md](maintenance/RUNBOOK.md) (grants, upgrade, rollback, backups, pilot, open decisions). Progress and verification: [maintenance/PROGRESS.md](maintenance/PROGRESS.md).
+
+## 12. Infractions & discipline (added 2026-12-08)
+
+"Infractions" in the sidebar (Shared services, every workspace) for anyone with View infractions. Online only; nothing is queued offline. No AI or OCR: statements are typed by people.
+
+| Page | What it does |
+|---|---|
+| Cases | Search by reference, location or person; filter by status, category, severity, dates, archived; paged. New case: date of the incident and of the report, location, category, severity (Light, Less grave, Grave, Very grave), reporter, description, remarks; reference IDM-year-number |
+| Case detail | Tag many people from Personnel with a role (Respondent, Witness, Reporter, Other). Each respondent has their own finding (Pending, Confirmed, Cleared, Dismissed, Overturned, reasons required) and their own disciplinary actions (proposed, approved or rejected by a second person, implemented, completed, with dates). Status moves follow the lifecycle Reported → Investigation → Findings → Action approval → Implementation → Closed, with dismissal and reopening by reason. Archive when closed. History of every change |
+| Statements | Upload the handwritten original (PDF, JPEG, PNG or WebP, up to 25 MB, checked by its bytes); show it on demand beside the typed transcription, with zoom for pictures and the browser's page controls for PDFs. Insert [unreadable] marks; every save is a revision kept for good; a second person verifies; an edit makes it a draft again |
+| Person history | Every case a person was tagged in, any role, with their finding and actions; with View repeat infractions, the 30/90/180/365-day counts and threshold alerts. Linked from the personnel profile |
+| Repeat | People by confirmed cases in the chosen window, with a drill-down to exactly the counted cases |
+| Settings | Categories (with a default severity), action types and repeat thresholds; deactivate rather than delete |
+| Print | Case summary, person history and statement (marked NOT VERIFIED while a draft), each with Confidential, who printed and when |
+
+- **Permissions:** 10 more (62 in all), group "Infractions & discipline", off for every role: View, Record, Decide findings, Approve discipline, Manage settings, View evidence, Transcribe, Verify, Print, View repeat infractions. The owner may hold only the four reading ones; a Maytungkulin none.
+- **Privacy:** descriptions, reasons and transcriptions are sealed with the personnel key, and so is every uploaded original on disk; originals are served only through an authorized, logged route; threshold notifications carry no name or case detail.
+- **Nightly:** at the roster reset time, repeat-threshold marks are re-checked so a count that ages out of its window clears.
+- **Tests:** 18 Rust tests (permission matrix of 35 routes × 5 roles, independent findings, repeat counts against the shared rule, transcription revisions, file checks, the backup round trip); specs 70 (the whole journey, and the encrypted backup, Clear data and restore of cases, audit and original files) and 71 (access, and both designs at 375 px and desktop).
+- **Progress and evidence:** [merge/infraction-management/PROGRESS.md](merge/infraction-management/PROGRESS.md).
 
 ---
 

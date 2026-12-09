@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 use shared::Tone;
 
+use crate::components::dialog_focus::{trap_tab, use_dialog_focus};
 use crate::services::media_canvas;
 use crate::state::use_app;
 
@@ -71,6 +72,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "zoom-out" => &["M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z", "M20 20l-4-4", "M8 11h6"],
         "maximize" => &["M4 9V4h5", "M20 9V4h-5", "M4 15v5h5", "M20 15v5h-5"],
         "layers" => &["M12 3 3 8l9 5 9-5-9-5z", "M3 13l9 5 9-5"],
+        "landmark" => &["M3 21h18", "M4 9h16", "M12 3 20 8H4z", "M6 9v9", "M10 9v9", "M14 9v9", "M18 9v9"],
         "pin" => &["M12 21s-6-5.5-6-11a6 6 0 0 1 12 0c0 5.5-6 11-6 11z", "M12 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"],
         "clock" => &["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M12 7v5l3 2"],
         "wrench" => &["M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.5-7.5", "M14.5 6.5 17 4l3 3-2.5 2.5"],
@@ -133,9 +135,9 @@ pub fn Pill(tone: Tone, #[props(into)] text: String, #[props(default)] dot: bool
 #[component]
 pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(default)] live: bool) -> Element {
     let color = match tone {
-        Some(Tone::Amber) => "background:#d97706",
-        Some(Tone::Green) => "background:#346538",
-        Some(Tone::Red) => "background:#9e2a2b",
+        Some(Tone::Amber) => " progress-amber",
+        Some(Tone::Green) => " progress-green",
+        Some(Tone::Red) => " progress-red",
         _ => "",
     };
     rsx! {
@@ -145,7 +147,7 @@ pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(defa
             "aria-valuenow": "{value}",
             "aria-valuemin": "0",
             "aria-valuemax": "100",
-            div { class: if live { "progress-fill progress-live" } else { "progress-fill" }, style: "width:{value}%;{color}" }
+            div { class: if live { "progress-fill progress-live{color}" } else { "progress-fill{color}" }, style: "width:{value}%" }
         }
     }
 }
@@ -153,6 +155,7 @@ pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(defa
 /// Centered dialog with a soft backdrop.
 #[component]
 pub fn Modal(#[props(into)] title: String, on_close: EventHandler<()>, children: Element, #[props(default)] wide: bool) -> Element {
+    use_dialog_focus();
     let width = if wide { "max-w-2xl" } else { "max-w-lg" };
     rsx! {
         div {
@@ -171,9 +174,10 @@ pub fn Modal(#[props(into)] title: String, on_close: EventHandler<()>, children:
                 if e.key() == Key::Escape {
                     on_close.call(());
                 }
+                trap_tab(&e);
             },
             div {
-                class: "absolute inset-0 bg-[#0f0f0f]/30 fade-in",
+                class: "absolute inset-0 bg-scrim/30 fade-in",
                 onclick: move |_| on_close.call(()),
             }
             div { class: "relative w-full {width} max-h-[92vh] overflow-y-auto bg-surface rounded-t-2xl sm:rounded-xl shadow-pop scale-in safe-bottom",
@@ -313,14 +317,14 @@ pub fn Avatar(#[props(into)] name: String, #[props(default = 28)] size: u32) -> 
     let font = size as f32 * 0.4;
     // Everyone gets their own colour, the same on every page.
     const TINTS: [&str; 8] = [
-        "bg-emerald-100 text-emerald-800",
-        "bg-sky-100 text-sky-800",
-        "bg-amber-100 text-amber-800",
-        "bg-rose-100 text-rose-800",
-        "bg-violet-100 text-violet-800",
-        "bg-teal-100 text-teal-800",
-        "bg-indigo-100 text-indigo-800",
-        "bg-orange-100 text-orange-800",
+        "avatar-tint-0",
+        "avatar-tint-1",
+        "avatar-tint-2",
+        "avatar-tint-3",
+        "avatar-tint-4",
+        "avatar-tint-5",
+        "avatar-tint-6",
+        "avatar-tint-7",
     ];
     let tint = TINTS[name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % TINTS.len()];
     rsx! {

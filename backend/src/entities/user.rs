@@ -20,6 +20,8 @@ pub struct Model {
     pub last_workspace: Option<String>,
     /// Settings -> Appearance (design, colour, window); `{}` = the defaults.
     pub appearance: Json,
+    /// A Maytungkulin's own worker record (migration 24); no foreign key, see the migration.
+    pub worker_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

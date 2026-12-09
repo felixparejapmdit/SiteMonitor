@@ -50,15 +50,20 @@ test("a module permission opens just that module, and the server holds to it", a
 
 test("switching the clinic on from Access brings it back for admins; off again keeps the records", async ({ page, request }) => {
   await openAs(page, "OfficeAdmin", "/access");
+  // Switching never reloads the app (audit p03#10): this mark lives only as long as the page.
+  const stillHere = () => page.evaluate(() => (window as unknown as { notReloaded?: boolean }).notReloaded === true);
+  await page.evaluate(() => ((window as unknown as { notReloaded?: boolean }).notReloaded = true));
   await page.getByTestId("module-clinic").click();
   await expect(page.getByTestId("module-clinic")).toHaveAttribute("aria-checked", "true", { timeout: 15_000 });
   await expect(page.getByTestId("sidebar")).toContainText("Clinic ledger");
+  expect(await stillHere(), "switching on doesn't reload the page").toBe(true);
   const admin = await userFor(request, "OfficeAdmin");
   expect((await request.put("/api/workforce/records/health_events/he-test", { ...auth(admin.token), data: { workerId: "1", diagnosis: "Test", status: "active" } })).ok()).toBeTruthy();
 
   await page.getByTestId("module-clinic").click();
   await expect(page.getByTestId("module-clinic")).toHaveAttribute("aria-checked", "false", { timeout: 15_000 });
   await expect(page.getByTestId("sidebar")).not.toContainText("Clinic ledger");
+  expect(await stillHere(), "nor does switching off").toBe(true);
   expect((await request.get("/api/workforce/records/health_events", auth(admin.token))).status()).toBe(403);
 
   // Saving access while the module is off must not strip anyone's clinic permission.

@@ -5,7 +5,7 @@
  * records are restricted to the incident permissions.
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
@@ -39,7 +39,7 @@ test.beforeAll(async () => {
   const ctx = await admin();
   const settings = await (await ctx.get("/api/settings")).json();
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
-  expect((await ctx.post("/api/settings/sample-data")).ok()).toBeTruthy();
+  expect((await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData })).ok()).toBeTruthy();
   const users: { id: string; username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
   const id = (u: string) => users.find((x) => x.username === u)!.id;
   const grant = await ctx.put("/api/access", {
@@ -136,11 +136,11 @@ test("an incident opens one linked concern; the turnover lists open incidents an
   expect((await request.post(`/api/maintenance/incidents/${open.id}/concern`, repair)).status()).toBe(409);
 
   expect((await request.post("/api/maintenance/turnovers", { data: { outgoing_name: "", incoming_name: "Day duty" } })).status()).toBe(400);
-  const t = await (await request.post("/api/maintenance/turnovers", { data: { outgoing_name: "Night duty", incoming_name: "Day duty", pending_actions: "Plumber at 08:00" } })).json();
+  const ana = await userFor(request, "SiteMonitor", "Ana");
+  const t = await (await request.post("/api/maintenance/turnovers", { data: { area_id: area, outgoing_name: "Night duty", incoming_user_id: ana.id, pending_actions: "Plumber at 08:00" } })).json();
   expect(t.open_incidents, "every incident still open is handed over").toContain(open.id);
   expect(t.open_incidents, "closed ones are not").not.toContain(late.id);
   expect((await request.post(`/api/maintenance/turnovers/${t.id}/acknowledge`)).status(), "not by the writer").toBe(403);
-  const ana = await userFor(request, "SiteMonitor", "Ana");
   const ack = await request.post(`/api/maintenance/turnovers/${t.id}/acknowledge`, auth(ana.token));
   expect(ack.ok(), await ack.text()).toBeTruthy();
   expect((await request.post(`/api/maintenance/turnovers/${t.id}/acknowledge`, auth(ana.token))).status()).toBe(409);

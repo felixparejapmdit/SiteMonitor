@@ -32,7 +32,7 @@ The values come from the Golden Gate design system's tokens, which are Apple's p
 | `--c-sidebar` | window background | `#ececec` | `#323232` |
 | `--c-hover` | fill (black 5 % / white 6 %) | `#f2f2f2` | `#2c2c2c` |
 | `--c-ink` | label (85 %) | `#262626` | `#dddddd` |
-| `--c-muted` | secondary label (50 % / 55 %) | `#808080` | `#9a9a9a` |
+| `--c-muted` | secondary label (50 % / 55 %), darkened in light (D-111) | `#686868` | `#9a9a9a` |
 | `--c-line` | separator (10 %) | `#e6e6e6` | `#383838` |
 | `--c-accent` | system blue (default accent) | `#007aff` | `#0a84ff` |
 | `--c-accent-soft` | system blue at 15–20 % | `#d9ebff` | `#1a324b` |
@@ -50,6 +50,7 @@ The values come from the Golden Gate design system's tokens, which are Apple's p
 - **Liquid Glass only on floating controls** (`.glass`, over maps). Sidebars, headers and lists use solid window and content colours, so scrolling, typing and the map stay smooth on integrated graphics. With `prefers-reduced-transparency` the glass becomes solid.
 - **Desktop-style window**: an original CSS gradient wallpaper; no photographs are bundled. The traffic lights are decoration (the browser keeps its own window controls). Only Golden Gate on screens at least 1,024 px wide; phones, tablets and Classic always use the full screen.
 - **Maps:** zone status keeps its meaning in Golden Gate's system colours: optimal green, active blue, attention orange, critical red, archived gray. Map Studio's editing layers, selection and handles follow the accent, and the map background is the neutral window colour. Photo call-out pins and chart legend swatches keep their status colours in both designs.
+- **Muted text is darker than macOS's secondary label in light** (`#686868`, not `#808080`; D-111). The system value is about 3.9 : 1 on white and 3.2 : 1 on the sidebar, below WCAG AA for body text; `#686868` reaches 4.5 : 1 on every light background, tags included. Classic's muted moved the same way (`#6b6a67`, was `#787774`), which also reaches 4.5 : 1 on the map background.
 - **Print is always on white paper**, in every design and appearance.
 - **Embedded Service 5 pages** (the workforce print and parity pages shown in frames) are reproductions of Service 5's paper forms and keep Service 5's look in both designs.
 - **Classic stays light.** Light, Dark and Auto apply to Golden Gate; with Classic selected the choice is kept for later and the screen says so.
@@ -60,7 +61,12 @@ The reference repository ([huesagi/macos-golden-gate-hig](https://github.com/hue
 
 ## Conventions for every new page and component
 
-1. **Use the tokens, never raw colours.** Write `bg-surface`, `bg-page`, `bg-sidebar`, `text-ink`, `text-muted`, `border-line`, `bg-accent`, `text-accent-ink`, `bg-accent-soft`, `accent-accent` and the `tag-*` pairs. Don't use `bg-white`, `text-gray-*`, hex values or `[#…]` arbitrary colours for interface chrome. The only exceptions are paper (print previews), photos and the meaning-carrying status colours on maps.
+1. **Use the tokens, never raw colours.** Write `bg-surface`, `bg-page`, `bg-sidebar`, `text-ink`, `text-muted`, `border-line`, `bg-accent`, `text-accent-ink`, `bg-accent-soft`, `accent-accent` and the `tag-*` pairs. Don't use `bg-white`, `text-gray-*`, hex values or `[#…]` arbitrary colours for interface chrome. A fill that needs a fixed colour (like the danger button) gets a shared class in `styles/input.css`, with its Golden Gate value in the scoped block. The only raw colours allowed are these (D-108):
+   - **paper:** print and report templates, and the white frames that show paper or embedded Service 5 pages;
+   - **photos:** overlays drawn on a photo (the live feed caption, photo markup);
+   - **maps:** zone status colours, the map pins and Map Studio's dimming outside a zone;
+   - **the Appearance previews,** which draw each design's own colours;
+   - **colours people choose as data** (for example a zone's colour).
 2. **Use the shared classes.** Use `.btn-primary`, `.btn-secondary`, `.btn-ghost`, `.btn-danger`, `.card`, `.field`, `.label`, `.hint`, `.pill`, `.glass`, `PageTabs`, `Modal`, `EmptyState`. Both designs style them; a hand-rolled button won't change with the design.
 3. **No per-design branches in Rust.** Pages never check which design is active. If a component needs a different shape in Golden Gate, add a rule to the scoped Golden Gate block in `styles/input.css`.
 4. **Floating controls over a map get `.glass`**; nothing else gets blur.
@@ -71,7 +77,7 @@ The reference repository ([huesagi/macos-golden-gate-hig](https://github.com/hue
 
 `e2e/tests/36-design-system.spec.ts` covers the following and writes screenshots and a results file to `data/design-verification/` (gitignored):
 
-- all 27 routes in Classic, Golden Gate light and Golden Gate dark, every page tab in Golden Gate dark, and the sign-in and first-time setup screens;
+- every route in Classic, Golden Gate light and Golden Gate dark (the spec's route list holds them all and asserts its length), every page tab in Golden Gate dark, and the sign-in and first-time setup screens;
 - phone layouts;
 - Auto following the device;
 - the desktop window;

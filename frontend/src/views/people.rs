@@ -76,7 +76,7 @@ pub fn PeopleView() -> Element {
 }
 
 fn zone_names(flat: &[util::FlatArea], u: &User) -> String {
-    if u.role == UserRole::SiteMonitor && u.assigned_area_ids.is_empty() {
+    if u.role.zone_scoped() && u.assigned_area_ids.is_empty() {
         return "⚠ No zones yet — can't update any job until you assign some".into();
     }
     u.assigned_area_ids.iter().map(|a| util::area_name(flat, *a)).collect::<Vec<_>>().join(", ")
@@ -109,27 +109,40 @@ fn PersonRow(user: User, zones: String, is_me: bool, on_edit: EventHandler<User>
     }
 }
 
+/// Mirrors the server's own_zone_change: you can't change your own zones without "Change access".
+fn own_zones_locked(is_me: bool, can_manage_access: bool) -> bool {
+    is_me && !can_manage_access
+}
+
 #[component]
 fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
     let app = use_app();
     let (id, start) = match &editing {
-        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default() }),
+        Editing::New => (None, User { id: Uuid::nil(), name: String::new(), role: UserRole::SiteMonitor, phone: String::new(), username: String::new(), assigned_area_ids: vec![], is_active: true, access: Default::default(), permissions: vec![], must_change_password: false, last_sign_in_at: None, last_workspace: None, appearance: Default::default(), worker_id: None }),
         Editing::Existing(u) => (Some(u.id), u.clone()),
     };
     let is_me = id.is_some() && id == app.user_id();
+    // Maytungkulin accounts need "Change access" or the workforce permission (the server's rule).
+    let manages_workers = app.can(Permission::ManageAccess) || app.can(Permission::ManageWorkforce);
     let mut name = use_signal(|| start.name.clone());
     let mut role = use_signal(|| start.role);
+    let locked = !manages_workers && (start.role == UserRole::Maytungkulin || role() == UserRole::Maytungkulin);
     let mut phone = use_signal(|| start.phone.clone());
     let mut username = use_signal(|| start.username.clone());
     let mut zones = use_signal(|| start.assigned_area_ids.clone());
+    let mut worker = use_signal(|| start.worker_id);
     let mut active = use_signal(|| start.is_active);
     let mut first_password = use_signal(String::new);
     let mut temp_password = use_signal(|| None::<String>);
     let mut confirm_reset = use_signal(|| false);
     let mut busy = use_signal(|| false);
+    let zones_locked = own_zones_locked(is_me, app.can(Permission::ManageAccess));
+    // The server's zones_out_of_reach: without "Change access", only zones you work in (or the account already has).
+    let held = start.assigned_area_ids.clone();
+    let may_give = move |aid: Uuid| app.can(Permission::ManageAccess) || held.contains(&aid) || app.can_work_in(aid);
     let password_issue = if id.is_none() && !first_password().is_empty() { shared::access::password_problem(&first_password(), &username()) } else { None };
     let areas: Vec<util::FlatArea> = app.flat_areas().into_iter().filter(|a| !a.area.is_archived).collect();
-    let can_save = !name().trim().is_empty() && !username().trim().is_empty() && !busy()
+    let can_save = !locked && !name().trim().is_empty() && !username().trim().is_empty() && !busy()
         && (id.is_some() || (!first_password().is_empty() && password_issue.is_none()));
     let title = if id.is_some() { format!("Edit {}", start.name) } else { "Add a person".to_string() };
 
@@ -143,6 +156,7 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
             assigned_area_ids: zones(),
             is_active: active(),
             initial_password: id.is_none().then(|| first_password()),
+            worker_id: if role() == UserRole::Maytungkulin { worker() } else { None },
         };
         let result: Result<User, _> = match id {
             Some(id) => api::put(&format!("/users/{id}"), &req).await,
@@ -168,10 +182,15 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                 }
                 div {
                     label { class: "label", r#for: "person-role", "Role" }
-                    select { id: "person-role", class: "field", "data-testid": "person-role", disabled: is_me,
+                    select { id: "person-role", class: "field", "data-testid": "person-role", disabled: is_me || locked,
                         onchange: move |e| if let Some(r) = UserRole::ALL.iter().find(|r| format!("{r:?}") == e.value()) { role.set(*r) },
-                        for r in UserRole::ALL {
+                        for r in UserRole::ALL.into_iter().filter(|r| manages_workers || *r != UserRole::Maytungkulin || start.role == *r) {
                             option { key: "{r:?}", value: "{r:?}", selected: role() == r, "{r.label()}" }
+                        }
+                    }
+                    if locked {
+                        p { class: "hint", "data-testid": "worker-account-locked",
+                            "Only someone with “Change access” or “Assignments, personnel & project groups” can change a Maytungkulin account."
                         }
                     }
                     p { class: "hint",
@@ -179,6 +198,8 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                             UserRole::VipClient => "Sees the calm owner portal: decisions, photos, agenda and sign-offs.",
                             UserRole::OfficeAdmin => "Runs the office: reviews reports, publishes decisions, edits the map and manages people.",
                             UserRole::SiteMonitor => "Works in the field: crew, equipment, progress photos and issue reports.",
+                            UserRole::OfficeStaff => "Office work, starting with no access: grant exactly what they need on the Access page, and choose their zones below.",
+                            UserRole::Maytungkulin => "A worker's own account: their job orders and profile only. Nothing else can be granted.",
                         }
                         " Fine-tune exactly what they can do on the Access page."
                     }
@@ -193,9 +214,19 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                         input { id: "person-phone", r#type: "tel", class: "field", "data-testid": "person-phone", placeholder: "+63 917 555 0000", value: "{phone}", oninput: move |e| phone.set(e.value()) }
                     }
                 }
-                if role() == UserRole::SiteMonitor {
+                if role() == UserRole::Maytungkulin {
+                    if app.can(Permission::ManageWorkforce) {
+                        WorkerLink { value: worker(), on_change: move |w| worker.set(w) }
+                    } else {
+                        p { class: "hint", "Someone with workforce access links this account to the person's worker record." }
+                    }
+                }
+                if role().zone_scoped() {
                     div {
                         p { class: "label", "Zones they look after" }
+                        if zones_locked {
+                            p { class: "hint", "Ask someone with Access rights to change your own zones." }
+                        }
                         div { class: "max-h-48 overflow-y-auto rounded-md border border-line divide-y divide-line",
                             for a in areas.iter() {
                                 {
@@ -203,7 +234,7 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                                     rsx! {
                                         label { key: "{aid}", class: "flex items-center gap-3 pr-3 h-10 text-sm cursor-pointer hover:bg-hover",
                                             style: "padding-left:{0.75 + a.depth as f32}rem",
-                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", checked: zones().contains(&aid),
+                                            input { r#type: "checkbox", class: "w-4 h-4 accent-accent", checked: zones().contains(&aid), disabled: zones_locked || !may_give(aid),
                                                 onchange: move |e| {
                                                     let mut z = zones();
                                                     if e.checked() { if !z.contains(&aid) { z.push(aid) } } else { z.retain(|x| *x != aid) }
@@ -238,7 +269,7 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                                 }
                             }
                             if temp_password().is_none() {
-                                button { class: "btn-secondary h-9", "data-testid": "reset-password", disabled: busy(),
+                                button { class: "btn-secondary h-9", "data-testid": "reset-password", disabled: busy() || locked,
                                     onclick: move |_| confirm_reset.set(true), Icon { name: "key" } "Reset password" }
                             }
                         }
@@ -290,5 +321,40 @@ fn PersonModal(editing: Editing, on_close: EventHandler<()>) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Which worker record a Maytungkulin account belongs to (D-02).
+#[component]
+fn WorkerLink(value: Option<Uuid>, on_change: EventHandler<Option<Uuid>>) -> Element {
+    let workers = crate::views::workforce_ops::use_workers();
+    let mut list: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived || Some(w.id) == value).collect();
+    list.sort_by_key(|w| w.name.to_lowercase());
+    rsx! {
+        div {
+            label { class: "label", r#for: "person-worker", "Their worker record" }
+            select { id: "person-worker", class: "field", "data-testid": "person-worker",
+                onchange: move |e| on_change.call(Uuid::parse_str(&e.value()).ok()),
+                option { value: "", selected: value.is_none(), "Not linked yet" }
+                for w in list {
+                    option { key: "{w.id}", value: "{w.id}", selected: value == Some(w.id),
+                        if w.a_number.is_empty() { "{w.name}" } else { "{w.name} \u{b7} {w.a_number}" }
+                    }
+                }
+            }
+            p { class: "hint", "They see only this record's job orders and profile. Until it's linked, their portal stays empty." }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_zones_locked;
+
+    #[test]
+    fn own_zones_need_change_access() {
+        assert!(own_zones_locked(true, false));
+        assert!(!own_zones_locked(true, true));
+        assert!(!own_zones_locked(false, false));
     }
 }

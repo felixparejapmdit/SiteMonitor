@@ -17,7 +17,7 @@ use shared::Permission;
 use uuid::Uuid;
 
 use super::foundation::READERS;
-use super::{count, exists, insert, need, need_any, notify, row, rows, st, Scope};
+use super::{count, exists, insert, need, need_any, notify, row, rows, st, text_of, Scope};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, CurrentUser};
 
@@ -159,21 +159,52 @@ pub(crate) async fn create_concern(db: &impl ConnectionTrait, scope: &Scope, req
 #[derive(Deserialize, Default)]
 struct ListQuery {
     status: Option<ConcernStatus>,
+    /// true: every active concern. false: closed and cancelled ones, newest
+    /// first, a page of `HISTORY_PAGE` at a time. Unset: all of them.
+    active: Option<bool>,
+    /// History paging: `<created_at>,<id>` of the last concern on the page before.
+    before: Option<String>,
+}
+
+const HISTORY_PAGE: i64 = 200;
+
+/// `<created_at>,<id>`, as the previous page's last concern has them.
+fn cursor(s: &str) -> Option<(DateTime<Utc>, Uuid)> {
+    let (at, id) = s.rsplit_once(',')?;
+    Some((at.trim().parse().ok()?, id.trim().parse().ok()?))
 }
 
 async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Concern>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let mut out: Vec<Concern> = rows::<Raw>(&state.db, SELECT, vec![])
+    Ok(Json(page(&state.db, &scope, &q).await?))
+}
+
+/// The status, the person's zones and the history cursor apply in SQL.
+async fn page(db: &impl ConnectionTrait, scope: &Scope, q: &ListQuery) -> AppResult<Vec<Concern>> {
+    let history = q.active == Some(false);
+    let before = match q.before.as_deref() {
+        None => None,
+        Some(_) if !history => return Err(AppError::bad("Only the closed concerns (active=false) come a page at a time.")),
+        Some(c) => Some(cursor(c).ok_or_else(|| AppError::bad("`before` is the last concern's created_at and id, separated by a comma."))?),
+    };
+    let sql = format!(
+        "{SELECT} AND ($1::text IS NULL OR c.status = $1) AND ($2::boolean IS NULL OR (c.status NOT IN ('Closed', 'Cancelled')) = $2) \
+         AND ($3::jsonb IS NULL OR d.area_id IN (SELECT jsonb_array_elements_text($3::jsonb)::uuid)) \
+         AND ($4::timestamptz IS NULL OR (d.created_at, d.id) < ($4::timestamptz, $5::uuid)) {}",
+        if history { format!("ORDER BY d.created_at DESC, d.id DESC LIMIT {HISTORY_PAGE}") } else { String::new() }
+    );
+    let mut out: Vec<Concern> = rows::<Raw>(db, &sql, vec![text_of(q.status), q.active.into(), scope.sql(), before.map(|b| b.0).into(), before.map(|b| b.1).into()])
         .await?
         .into_iter()
-        .filter(|r| scope.sees(r.area_id) && q.status.map_or(true, |s| s == r.detail.status))
-        .map(|r| concern(&scope, r))
+        .map(|r| concern(scope, r))
         .collect();
-    out.sort_by(|a, b| {
-        (!a.detail.status.is_active(), a.detail.priority, std::cmp::Reverse(a.created_at)).cmp(&(!b.detail.status.is_active(), b.detail.priority, std::cmp::Reverse(b.created_at)))
-    });
-    Ok(Json(out))
+    if !history {
+        out.sort_by(|a, b| {
+            (!a.detail.status.is_active(), a.detail.priority, std::cmp::Reverse(a.created_at)).cmp(&(!b.detail.status.is_active(), b.detail.priority, std::cmp::Reverse(b.created_at)))
+        });
+    }
+    Ok(out)
 }
 
 /// Encodes an SM-F02 slip (or a concern the office records itself).
@@ -199,22 +230,16 @@ struct SuggestQuery {
 async fn suggest(State(state): State<AppState>, user: CurrentUser, Query(q): Query<SuggestQuery>) -> AppResult<Json<Vec<Concern>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let near: std::collections::HashSet<Uuid> = {
-        let mut s = std::collections::HashSet::from([q.area_id]);
-        if let Some(p) = scope.parent(q.area_id) {
-            s.insert(p);
-        }
-        s
-    };
-    Ok(Json(
-        rows::<Raw>(&state.db, SELECT, vec![])
-            .await?
-            .into_iter()
-            .filter(|r| scope.sees(r.area_id) && r.detail.status.is_active())
-            .filter(|r| near.contains(&r.area_id) || (q.asset_id.is_some() && r.detail.asset_id == q.asset_id))
-            .map(|r| concern(&scope, r))
-            .collect(),
-    ))
+    let mut near = vec![q.area_id];
+    near.extend(scope.parent(q.area_id));
+    // Newest first; a person reads a few, so the list stops at 50.
+    let sql = format!(
+        "{SELECT} AND c.status NOT IN ('Closed', 'Cancelled') \
+         AND ($1::jsonb IS NULL OR d.area_id IN (SELECT jsonb_array_elements_text($1::jsonb)::uuid)) \
+         AND (d.area_id IN (SELECT jsonb_array_elements_text($2::jsonb)::uuid) OR ($3::uuid IS NOT NULL AND c.asset_id = $3)) \
+         ORDER BY d.created_at DESC, d.id DESC LIMIT 50"
+    );
+    Ok(Json(rows::<Raw>(&state.db, &sql, vec![scope.sql(), json!(near).into(), q.asset_id.into()]).await?.into_iter().map(|r| concern(&scope, r)).collect()))
 }
 
 async fn detail(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<ConcernFull>> {
@@ -387,4 +412,56 @@ async fn close(State(state): State<AppState>, user: CurrentUser, Path(id): Path<
     txn.commit().await?;
     notify(&state).await;
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_history_cursor_is_the_last_concerns_time_and_id() {
+        let id = Uuid::new_v4();
+        let at: DateTime<Utc> = "2026-12-05T20:42:20.343941Z".parse().unwrap();
+        assert_eq!(cursor(&format!("2026-12-05T20:42:20.343941Z,{id}")), Some((at, id)));
+        assert_eq!(cursor(&format!("2026-12-06T04:42:20.343941+08:00,{id}")), Some((at, id)));
+        assert_eq!(cursor("yesterday"), None);
+        assert_eq!(cursor(&format!("yesterday,{id}")), None);
+        assert_eq!(cursor("2026-12-05T20:42:20Z,not-an-id"), None);
+    }
+
+    /// Every active concern at once; the closed ones newest first, a page at a
+    /// time, the cursor keeping concerns that share a timestamp apart by id.
+    #[tokio::test]
+    async fn closed_concerns_page_by_time_then_id() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let (map, area) = (Uuid::new_v4(), Uuid::new_v4());
+        let (open, a, b, older) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut sql = format!(
+            "INSERT INTO base_map_versions (id, version_name, orthographic_image_url) VALUES ('{map}', 'Test map', '');
+             INSERT INTO spatial_areas (id, base_map_id, name, zone_class) VALUES ('{area}', '{map}', 'Test zone', 'Recreational');"
+        );
+        for (id, status, at) in [(open, "Open", "now()"), (a, "Closed", "'2026-01-02T03:04:05Z'"), (b, "Cancelled", "'2026-01-02T03:04:05Z'"), (older, "Closed", "'2026-01-01T00:00:00Z'")] {
+            sql.push_str(&format!(
+                "INSERT INTO decision_alerts (id, area_id, urgency, category, title, issue_description, mitigation_action_taken, status, created_at, domain, origin)
+                     VALUES ('{id}', '{area}', 'Standard', 'RoutineUpdate', 'Test concern', '', '', 'OfficeApproved', {at}, 'Maintenance', 'Paper');
+                 INSERT INTO maint_concern_details (issue_id, priority, status) VALUES ('{id}', 'P3', '{status}');"
+            ));
+        }
+        txn.execute_unprepared(&sql).await.unwrap();
+        let scope = Scope { areas: vec![], allowed: Some([area].into()) };
+        let ids = |list: Vec<Concern>| list.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let q = |active: Option<bool>, before: Option<String>| ListQuery { status: None, active, before };
+        assert_eq!(ids(page(&txn, &scope, &q(Some(true), None)).await.unwrap()), vec![open]);
+        assert_eq!(ids(page(&txn, &scope, &q(None, None)).await.unwrap()).len(), 4);
+        let (first, second) = if a > b { (a, b) } else { (b, a) };
+        assert_eq!(ids(page(&txn, &scope, &q(Some(false), None)).await.unwrap()), vec![first, second, older]);
+        let after_first = Some(format!("2026-01-02T03:04:05Z,{first}"));
+        assert_eq!(ids(page(&txn, &scope, &q(Some(false), after_first)).await.unwrap()), vec![second, older], "same time, smaller id");
+        let after_older = Some(format!("2026-01-01T00:00:00Z,{older}"));
+        assert!(page(&txn, &scope, &q(Some(false), after_older)).await.unwrap().is_empty());
+        assert!(page(&txn, &scope, &q(Some(false), Some("yesterday".into()))).await.is_err());
+        assert!(page(&txn, &scope, &q(Some(true), Some(format!("2026-01-01T00:00:00Z,{older}")))).await.is_err(), "only the history pages");
+        txn.rollback().await.unwrap();
+    }
 }

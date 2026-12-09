@@ -23,6 +23,20 @@ mod m20261209_000018_maintenance_fixes;
 mod m20261210_000019_first_time_setup;
 mod m20261211_000020_appearance;
 mod m20261212_000021_job_order_requests;
+mod m20261213_000022_enum_checks;
+mod m20261214_000023_idempotency_keys;
+mod m20261215_000024_roles_worker_link;
+mod m20261216_000025_profile_requests;
+mod m20261217_000026_job_order_status;
+mod m20261218_000027_maint_indexes;
+mod m20261219_000028_financial_workspace;
+mod m20261220_000029_general_maintenance;
+mod m20261221_000030_residential;
+mod m20261222_000031_residential_work;
+mod m20261223_000032_residential_assets;
+mod m20261224_000033_financial;
+mod m20261225_000034_financial_links;
+mod m20261226_000035_infractions;
 
 pub struct Migrator;
 
@@ -51,6 +65,20 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000019_first_time_setup::Migration),
             Box::new(m20261211_000020_appearance::Migration),
             Box::new(m20261212_000021_job_order_requests::Migration),
+            Box::new(m20261213_000022_enum_checks::Migration),
+            Box::new(m20261214_000023_idempotency_keys::Migration),
+            Box::new(m20261215_000024_roles_worker_link::Migration),
+            Box::new(m20261216_000025_profile_requests::Migration),
+            Box::new(m20261217_000026_job_order_status::Migration),
+            Box::new(m20261218_000027_maint_indexes::Migration),
+            Box::new(m20261219_000028_financial_workspace::Migration),
+            Box::new(m20261220_000029_general_maintenance::Migration),
+            Box::new(m20261221_000030_residential::Migration),
+            Box::new(m20261222_000031_residential_work::Migration),
+            Box::new(m20261223_000032_residential_assets::Migration),
+            Box::new(m20261224_000033_financial::Migration),
+            Box::new(m20261225_000034_financial_links::Migration),
+            Box::new(m20261226_000035_infractions::Migration),
         ]
     }
 }

@@ -13,6 +13,9 @@ use crate::components::ui::{EmptyState, Icon, Modal, Spinner};
 use crate::state::use_app;
 use crate::views::workforce_ops::use_workers;
 
+/// Closed concerns per page (the server's history page).
+const HISTORY_PAGE: usize = 200;
+
 #[component]
 pub fn ConcernsPage() -> Element {
     rsx! { MaintGate { ConcernsView {} } }
@@ -28,10 +31,52 @@ fn ConcernsView() -> Element {
     let mut open = use_signal(|| super::take_open("concerns"));
     let mut active_only = use_signal(|| true);
     let mut zone = use_signal(super::take_zone);
+    // Every active concern. With "Active only" off, the closed and cancelled
+    // ones follow, newest first, a page at a time ("Show older").
     let list = use_resource(move || async move {
         let _ = (EPOCH(), reload());
-        api::get::<Vec<Concern>>("/maintenance/concerns").await.ok()
+        api::get::<Vec<Concern>>("/maintenance/concerns?active=true").await.ok()
     });
+    let history = use_resource(move || async move {
+        let _ = (EPOCH(), reload());
+        if active_only() {
+            Some(vec![])
+        } else {
+            api::get::<Vec<Concern>>("/maintenance/concerns?active=false").await.ok()
+        }
+    });
+    let mut older = use_signal(Vec::<Vec<Concern>>::new);
+    let mut fetching = use_signal(|| false);
+    // Counts first pages, so a page asked for before a refresh isn't appended after it.
+    let mut generation = use_signal(|| 0u32);
+    // A fresh first page replaces the older pages read after it.
+    use_effect(move || {
+        let _ = history.read();
+        older.set(vec![]);
+        *generation.write() += 1;
+    });
+    let first_len = history().flatten().map_or(0, |h| h.len());
+    let more = !active_only() && older.read().last().map_or(first_len, |p| p.len()) == HISTORY_PAGE;
+    let closed: Vec<Concern> = if active_only() { vec![] } else { history().flatten().unwrap_or_default().into_iter().chain(older().into_iter().flatten()).collect() };
+    let show_older = move |_| async move {
+        let last = match older.peek().last() {
+            Some(page) => page.last().cloned(),
+            None => history.peek().as_ref().and_then(|h| h.as_ref()).and_then(|h| h.last().cloned()),
+        };
+        let Some(last) = last else { return };
+        let asked_at = *generation.peek();
+        fetching.set(true);
+        let cursor = format!("{},{}", last.created_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true), last.id);
+        let page = api::get::<Vec<Concern>>(&format!("/maintenance/concerns?active=false&before={cursor}")).await;
+        fetching.set(false);
+        if *generation.peek() != asked_at {
+            return;
+        }
+        match page {
+            Ok(page) => older.write().push(page),
+            Err(e) => app.error(e.message()),
+        }
+    };
     rsx! {
         div { class: "space-y-5 rise-in",
             header { class: "space-y-1",
@@ -41,7 +86,7 @@ fn ConcernsView() -> Element {
             section { class: "card p-4 space-y-3",
                 div { class: "flex flex-wrap items-center gap-3",
                     label { class: "flex items-center gap-2 text-sm",
-                        input { r#type: "checkbox", checked: active_only(), onchange: move |e| active_only.set(e.checked()) }
+                        input { r#type: "checkbox", "data-testid": "concerns-active-only", checked: active_only(), onchange: move |e| active_only.set(e.checked()) }
                         "Active only"
                     }
                     if let Some(z) = zone() {
@@ -57,10 +102,11 @@ fn ConcernsView() -> Element {
                 }
                 match list().flatten() {
                     None => rsx! { Spinner {} },
-                    Some(rows) => {
-                        let rows: Vec<Concern> = rows
+                    Some(active) => {
+                        let rows: Vec<Concern> = active
                             .into_iter()
-                            .filter(|c| (!active_only() || c.detail.status.is_active()) && zone.read().as_ref().is_none_or(|z| z.areas.contains(&c.area_id)))
+                            .chain(closed.iter().cloned())
+                            .filter(|c| zone.read().as_ref().is_none_or(|z| z.areas.contains(&c.area_id)))
                             .collect();
                         if rows.is_empty() {
                             rsx! { EmptyState { icon: "check", title: "No concerns", body: "Defects from inspections and SM-F02 slips appear here." } }
@@ -96,6 +142,17 @@ fn ConcernsView() -> Element {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                if !active_only() {
+                    if history().is_none() {
+                        Spinner {}
+                    } else if more {
+                        div { class: "flex justify-center",
+                            button { class: "btn-secondary", "data-testid": "concerns-show-older", disabled: fetching(), onclick: show_older,
+                                if fetching() { "Loading\u{2026}" } else { "Show older" }
                             }
                         }
                     }

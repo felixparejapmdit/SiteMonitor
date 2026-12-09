@@ -14,6 +14,7 @@ module.exports = {
         ink: v("ink"),
         muted: v("muted"),
         line: v("line"),
+        scrim: v("scrim"),
         // Signature emerald: `accent` fills buttons/active states, `accent-ink` is
         // the readable text/stroke tone of it on the current background.
         accent: { DEFAULT: v("accent"), ink: v("accent-ink"), soft: v("accent-soft") },

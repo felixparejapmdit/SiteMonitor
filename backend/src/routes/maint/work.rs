@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::alerts::local_start;
 use super::concerns::{concern_for, event as concern_event};
 use super::foundation::READERS;
-use super::{exists, insert, need, need_any, next_seq, notify, row, rows, st, update, update_where, Scope};
+use super::{exists, insert, need, need_any, next_seq, notify, row, rows, st, text_of, update, update_where, Scope};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, CurrentUser};
 
@@ -53,11 +53,20 @@ async fn ids(db: &impl ConnectionTrait, sql: &str, id: Uuid, col: &str) -> AppRe
 }
 
 async fn to_row(db: &impl ConnectionTrait, scope: &Scope, o: WorkOrder) -> AppResult<WorkOrderRow> {
-    let issue_ids = ids(db, "SELECT issue_id FROM maint_work_order_issues WHERE work_order_id = $1", o.id, "issue_id").await?;
-    let assignees = ids(db, "SELECT worker_id FROM maint_work_assignees WHERE work_order_id = $1", o.id, "worker_id").await?;
-    let mut contributors = ids(db, "SELECT DISTINCT worker_id FROM maint_work_logs WHERE work_order_id = $1", o.id, "worker_id").await?;
-    contributors.sort();
+    let issue_ids = ids(db, "SELECT issue_id FROM maint_work_order_issues WHERE work_order_id = $1 ORDER BY issue_id", o.id, "issue_id").await?;
+    let assignees = ids(db, "SELECT worker_id FROM maint_work_assignees WHERE work_order_id = $1 ORDER BY worker_id", o.id, "worker_id").await?;
+    let contributors = ids(db, "SELECT DISTINCT worker_id FROM maint_work_logs WHERE work_order_id = $1 ORDER BY worker_id", o.id, "worker_id").await?;
     Ok(WorkOrderRow { area_label: scope.label(o.area_id), order: o, issue_ids, assignees, contributors })
+}
+
+/// `to_row` for a whole list in one query: each order with its concerns,
+/// assignees and contributors, in the same (id) order.
+#[derive(Deserialize)]
+struct Linked {
+    order: WorkOrder,
+    issue_ids: Vec<Uuid>,
+    assignees: Vec<Uuid>,
+    contributors: Vec<Uuid>,
 }
 
 async fn work_event(db: &impl ConnectionTrait, wo: Uuid, kind: &str, detail: Value, reason: &str, actor: Uuid) -> AppResult<()> {
@@ -104,6 +113,9 @@ async fn sync_concerns(db: &impl ConnectionTrait, wo: Uuid, actor: Uuid, reopeni
 #[derive(Deserialize, Default)]
 struct ListQuery {
     status: Option<WorkStatus>,
+    /// Only orders that aren't closed or cancelled (the page's "Open").
+    #[serde(default)]
+    open: bool,
     worker: Option<Uuid>,
     area: Option<Uuid>,
     issue: Option<Uuid>,
@@ -115,41 +127,52 @@ struct ListQuery {
 
 /// Work orders, filtered by status, person (assigned, lead or contributed),
 /// area, concern, equipment, linked project and the dates they were raised.
-/// Equipment, project and dates are filtered before the cap, so history is found.
+/// Every filter and the person's zones apply in SQL before the cap, so
+/// history is found; each order's links come in the same query.
 async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<WorkOrderRow>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let all: Vec<WorkOrder> = rows(
-        &state.db,
-        "SELECT to_jsonb(x) AS j FROM maint_work_orders x \
-         WHERE ($1::uuid IS NULL OR asset_id = $1) AND ($2::uuid IS NULL OR work_item_id = $2) \
-         AND ($3::timestamptz IS NULL OR created_at >= $3) AND ($4::timestamptz IS NULL OR created_at < $4) \
-         ORDER BY created_at DESC LIMIT 2000",
-        vec![q.asset.into(), q.project.into(), q.from.map(local_start).into(), q.to.and_then(|t| t.succ_opt()).map(local_start).into()],
+    Ok(Json(list_rows(&state.db, &scope, &q, 2000).await?))
+}
+
+async fn list_rows(db: &impl ConnectionTrait, scope: &Scope, q: &ListQuery, cap: i64) -> AppResult<Vec<WorkOrderRow>> {
+    let within: sea_orm::Value = q.area.map(|a| json!(scope.subtree(a))).into();
+    let found: Vec<Linked> = rows(
+        db,
+        "SELECT jsonb_build_object('order', to_jsonb(x), \
+           'issue_ids', COALESCE((SELECT jsonb_agg(i.issue_id ORDER BY i.issue_id) FROM maint_work_order_issues i WHERE i.work_order_id = x.id), '[]'::jsonb), \
+           'assignees', COALESCE((SELECT jsonb_agg(a.worker_id ORDER BY a.worker_id) FROM maint_work_assignees a WHERE a.work_order_id = x.id), '[]'::jsonb), \
+           'contributors', COALESCE((SELECT jsonb_agg(DISTINCT l.worker_id ORDER BY l.worker_id) FROM maint_work_logs l WHERE l.work_order_id = x.id), '[]'::jsonb)) AS j \
+         FROM maint_work_orders x \
+         WHERE ($1::uuid IS NULL OR x.asset_id = $1) AND ($2::uuid IS NULL OR x.work_item_id = $2) \
+         AND ($3::timestamptz IS NULL OR x.created_at >= $3) AND ($4::timestamptz IS NULL OR x.created_at < $4) \
+         AND ($5::jsonb IS NULL OR x.area_id IN (SELECT jsonb_array_elements_text($5::jsonb)::uuid)) \
+         AND ($6::jsonb IS NULL OR x.area_id IN (SELECT jsonb_array_elements_text($6::jsonb)::uuid)) \
+         AND ($7::text IS NULL OR x.status = $7) AND (NOT $8 OR x.status NOT IN ('Closed', 'Cancelled')) \
+         AND ($9::uuid IS NULL OR x.lead_worker_id = $9 \
+              OR EXISTS (SELECT 1 FROM maint_work_assignees a WHERE a.work_order_id = x.id AND a.worker_id = $9) \
+              OR EXISTS (SELECT 1 FROM maint_work_logs l WHERE l.work_order_id = x.id AND l.worker_id = $9)) \
+         AND ($10::uuid IS NULL OR EXISTS (SELECT 1 FROM maint_work_order_issues i WHERE i.work_order_id = x.id AND i.issue_id = $10)) \
+         ORDER BY x.created_at DESC, x.id DESC LIMIT $11",
+        vec![
+            q.asset.into(),
+            q.project.into(),
+            q.from.map(local_start).into(),
+            q.to.and_then(|t| t.succ_opt()).map(local_start).into(),
+            scope.sql(),
+            within,
+            text_of(q.status),
+            q.open.into(),
+            q.worker.into(),
+            q.issue.into(),
+            cap.into(),
+        ],
     )
     .await?;
-    let within = q.area.map(|a| scope.subtree(a));
-    let day = |o: &WorkOrder| o.created_at.with_timezone(&Local).date_naive();
-    let mut out = vec![];
-    for o in all.into_iter().filter(|o| {
-        scope.sees(o.area_id)
-            && q.status.is_none_or(|s| s == o.status)
-            && within.as_ref().is_none_or(|w| w.contains(&o.area_id))
-            && q.asset.is_none_or(|a| o.asset_id == Some(a))
-            && q.project.is_none_or(|p| o.work_item_id == Some(p))
-            && q.from.is_none_or(|f| day(o) >= f)
-            && q.to.is_none_or(|t| day(o) <= t)
-    }) {
-        let r = to_row(&state.db, &scope, o).await?;
-        if q.worker.is_some_and(|w| !r.assignees.contains(&w) && !r.contributors.contains(&w) && r.order.lead_worker_id != Some(w)) {
-            continue;
-        }
-        if q.issue.is_some_and(|i| !r.issue_ids.contains(&i)) {
-            continue;
-        }
-        out.push(r);
-    }
-    Ok(Json(out))
+    Ok(found
+        .into_iter()
+        .map(|l| WorkOrderRow { area_label: scope.label(l.order.area_id), order: l.order, issue_ids: l.issue_ids, assignees: l.assignees, contributors: l.contributors })
+        .collect())
 }
 
 async fn full(db: &impl ConnectionTrait, scope: &Scope, o: WorkOrder) -> AppResult<WorkOrderFull> {
@@ -661,14 +684,67 @@ async fn work_logs(State(state): State<AppState>, user: CurrentUser, Query(q): Q
         .db
         .query_all(st(
             "SELECT jsonb_build_object('log', to_jsonb(l), 'work_order_id', w.id, 'wo_number', w.wo_number, 'title', w.title, 'status', w.status, 'area_id', w.area_id) AS j \
-             FROM maint_work_logs l JOIN maint_work_orders w ON w.id = l.work_order_id WHERE l.worker_id = $1 ORDER BY l.started_at DESC LIMIT 500",
-            vec![q.worker.into()],
+             FROM maint_work_logs l JOIN maint_work_orders w ON w.id = l.work_order_id \
+             WHERE l.worker_id = $1 AND ($2::jsonb IS NULL OR w.area_id IN (SELECT jsonb_array_elements_text($2::jsonb)::uuid)) \
+             ORDER BY l.started_at DESC LIMIT 500",
+            vec![q.worker.into(), scope.sql()],
         ))
         .await?;
-    Ok(Json(
-        list.into_iter()
-            .filter_map(|r| r.try_get::<Value>("", "j").ok())
-            .filter(|v| v["area_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).is_some_and(|a| scope.sees(a)))
-            .collect(),
-    ))
+    Ok(Json(list.into_iter().filter_map(|r| r.try_get::<Value>("", "j").ok()).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list's one query returns what `to_row` returns order by order, and
+    /// its filters apply before the cap, so an old order is still found.
+    #[tokio::test]
+    async fn batched_list_matches_one_order_at_a_time() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let (map, area, concern) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (old, open, closed) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (lead, crew, logger, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        txn.execute_unprepared(&format!(
+            "INSERT INTO base_map_versions (id, version_name, orthographic_image_url) VALUES ('{map}', 'Test map', '');
+             INSERT INTO spatial_areas (id, base_map_id, name, zone_class) VALUES ('{area}', '{map}', 'Test zone', 'Recreational');
+             INSERT INTO decision_alerts (id, area_id, urgency, category, title, issue_description, mitigation_action_taken, status, domain, origin)
+                 VALUES ('{concern}', '{area}', 'Standard', 'RoutineUpdate', 'Test concern', '', '', 'OfficeApproved', 'Maintenance', 'Paper');
+             INSERT INTO maint_work_orders (id, wo_number, title, priority, status, area_id, lead_worker_id, created_at) VALUES
+                 ('{old}', 'TEST-{old}', 'Old order', 'P3', 'InProgress', '{area}', '{lead}', now() - interval '400 days'),
+                 ('{open}', 'TEST-{open}', 'Open order', 'P2', 'Assigned', '{area}', NULL, now() - interval '1 day'),
+                 ('{closed}', 'TEST-{closed}', 'Closed order', 'P4', 'Closed', '{area}', NULL, now());
+             INSERT INTO maint_work_order_issues (work_order_id, issue_id) VALUES ('{old}', '{concern}');
+             INSERT INTO maint_work_assignees (work_order_id, worker_id) VALUES ('{old}', '{crew}'), ('{old}', '{lead}'), ('{closed}', '{other}');
+             INSERT INTO maint_work_logs (id, work_order_id, worker_id, task, started_at, ended_at) VALUES
+                 (gen_random_uuid(), '{old}', '{logger}', 'Fixed', now() - interval '399 days', now() - interval '399 days'),
+                 (gen_random_uuid(), '{old}', '{logger}', 'Checked', now() - interval '398 days', now() - interval '398 days'),
+                 (gen_random_uuid(), '{old}', '{crew}', 'Helped', now() - interval '398 days', now() - interval '398 days');"
+        ))
+        .await
+        .unwrap();
+        let scope = Scope { areas: vec![], allowed: None };
+        let here = |q: ListQuery| ListQuery { area: Some(area), ..q };
+        let ids = |list: &[WorkOrderRow]| list.iter().map(|r| r.order.id).collect::<Vec<_>>();
+        let all = list_rows(&txn, &scope, &here(ListQuery::default()), 2000).await.unwrap();
+        assert_eq!(ids(&all), vec![closed, open, old], "newest first");
+        for r in &all {
+            assert_eq!(*r, to_row(&txn, &scope, r.order.clone()).await.unwrap());
+        }
+        assert_eq!(all[2].issue_ids, vec![concern]);
+        assert_eq!(all[2].contributors.len(), 2, "each person once");
+        for (w, want) in [(lead, vec![old]), (crew, vec![old]), (logger, vec![old]), (other, vec![closed])] {
+            assert_eq!(ids(&list_rows(&txn, &scope, &here(ListQuery { worker: Some(w), ..Default::default() }), 2000).await.unwrap()), want);
+        }
+        assert_eq!(ids(&list_rows(&txn, &scope, &here(ListQuery::default()), 1).await.unwrap()), vec![closed], "the cap keeps the newest");
+        let older = here(ListQuery { worker: Some(logger), ..Default::default() });
+        assert_eq!(ids(&list_rows(&txn, &scope, &older, 1).await.unwrap()), vec![old], "a filter applies before the cap");
+        assert_eq!(ids(&list_rows(&txn, &scope, &here(ListQuery { issue: Some(concern), ..Default::default() }), 2000).await.unwrap()), vec![old]);
+        assert_eq!(ids(&list_rows(&txn, &scope, &here(ListQuery { status: Some(WorkStatus::Closed), ..Default::default() }), 2000).await.unwrap()), vec![closed]);
+        assert_eq!(ids(&list_rows(&txn, &scope, &here(ListQuery { open: true, ..Default::default() }), 2000).await.unwrap()), vec![open, old]);
+        let elsewhere = Scope { areas: vec![], allowed: Some([Uuid::new_v4()].into()) };
+        assert!(list_rows(&txn, &elsewhere, &here(ListQuery::default()), 2000).await.unwrap().is_empty(), "outside the person's zones");
+        txn.rollback().await.unwrap();
+    }
 }

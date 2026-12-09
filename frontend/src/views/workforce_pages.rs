@@ -64,7 +64,7 @@ pub fn DashboardCharts() -> Element {
     let mut roster = use_signal(|| None::<(String, Vec<Worker>)>);
     let people: Vec<Worker> = workers.read().clone().unwrap_or_default().into_iter().filter(|w| !w.archived).collect();
     let total = people.len().max(1) as f64;
-    let parts = [("Present", WorkerStatus::Present, "#16a34a"), ("Absent", WorkerStatus::Absent, "#dc2626"), ("On pass", WorkerStatus::OnPass, "#d97706")];
+    let parts = [("Present", WorkerStatus::Present, "status-present"), ("Absent", WorkerStatus::Absent, "status-absent"), ("On pass", WorkerStatus::OnPass, "status-pass")];
     let mut offset = 0.0;
     let arcs: Vec<(&str, WorkerStatus, &str, usize, f64, f64)> = parts
         .iter()
@@ -93,9 +93,9 @@ pub fn DashboardCharts() -> Element {
                 p { class: "font-semibold", "Today's status" }
                 div { class: "flex items-center gap-4",
                     svg { width: "120", height: "120", view_box: "0 0 42 42", role: "img", "aria-label": "Status of active people today",
-                        circle { cx: "21", cy: "21", r: "15.9155", fill: "none", stroke: "#eee", stroke_width: "6" }
+                        circle { cx: "21", cy: "21", r: "15.9155", fill: "none", class: "donut-track", stroke_width: "6" }
                         for (l, _, c, _, len, off) in arcs.iter().cloned() {
-                            circle { key: "{l}", cx: "21", cy: "21", r: "15.9155", fill: "none", stroke: "{c}", stroke_width: "6",
+                            circle { key: "{l}", cx: "21", cy: "21", r: "15.9155", fill: "none", class: "donut-arc {c}", stroke_width: "6",
                                 stroke_dasharray: "{len} {100.0 - len}", stroke_dashoffset: "{25.0 - off}" }
                         }
                         text { x: "21", y: "23", text_anchor: "middle", font_size: "7", font_weight: "600", fill: "currentColor", "{people.len()}" }
@@ -105,7 +105,7 @@ pub fn DashboardCharts() -> Element {
                             li { key: "{l}",
                                 button { class: "w-full flex items-center gap-2 rounded px-1.5 py-1 hover:bg-hover", "data-testid": "wf-donut-{l}",
                                     onclick: { let list: Vec<Worker> = people.iter().filter(|w| w.status == st).cloned().collect(); move |_| roster.set(Some((l.to_string(), list.clone()))) },
-                                    span { class: "w-2.5 h-2.5 rounded-full", style: "background: {c}" }
+                                    span { class: "w-2.5 h-2.5 rounded-full status-swatch {c}" }
                                     span { class: "flex-1 text-left", "{l}" }
                                     span { class: "tabular", "{n}" }
                                 }

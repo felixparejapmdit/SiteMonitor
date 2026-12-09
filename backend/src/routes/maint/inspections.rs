@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::concerns::{concern_for, create_concern, event};
 use super::foundation::READERS;
-use super::{exists, insert, need, need_any, notify, row, rows, st, update, Scope};
+use super::{exists, insert, need, need_any, notify, row, rows, st, text_of, update, Scope};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, CurrentUser};
 
@@ -82,28 +82,46 @@ async fn build_sheet(db: &impl ConnectionTrait, scope: &Scope, i: Inspection) ->
 #[derive(Deserialize, Default)]
 struct ListQuery {
     status: Option<InspectionStatus>,
+    /// Only each form's latest revision that still needs encoding (a draft,
+    /// or a return for correction not yet corrected): the page's "To encode".
+    #[serde(default)]
+    pending: bool,
 }
 
 async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<InspectionRow>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let all: Vec<Inspection> = rows(&state.db, "SELECT to_jsonb(x) AS j FROM maint_inspections x ORDER BY encoded_at DESC LIMIT 1000", vec![]).await?;
-    let serials: HashMap<Uuid, String> =
-        rows::<PaperForm>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_forms x", vec![]).await?.into_iter().map(|f| (f.id, f.serial)).collect();
-    let items: HashMap<Uuid, usize> =
-        rows::<ChecklistTemplate>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_templates x", vec![]).await?.into_iter().map(|t| (t.id, t.items.len())).collect();
-    let mut out = vec![];
-    for i in all.into_iter().filter(|i| scope.sees(i.area_id) && q.status.map_or(true, |s| s == i.status)) {
-        let a = answers(&state.db, i.id).await?;
-        out.push(InspectionRow {
-            serial: serials.get(&i.form_id).cloned().unwrap_or_default(),
-            area_label: scope.label(i.area_id),
-            defects: a.iter().filter(|x| x.result == Answer::Defect).count() as i64,
-            blanks: items.get(&i.template_id).copied().unwrap_or(0) as i64 - a.len() as i64,
-            inspection: i,
-        });
+    Ok(Json(list_rows(&state.db, &scope, &q, 1000).await?))
+}
+
+async fn list_rows(db: &impl ConnectionTrait, scope: &Scope, q: &ListQuery, cap: i64) -> AppResult<Vec<InspectionRow>> {
+    #[derive(Deserialize)]
+    struct Counted {
+        inspection: Inspection,
+        serial: String,
+        items: i64,
+        answers: i64,
+        defects: i64,
     }
-    Ok(Json(out))
+    // One query: the status, "pending" and the person's zones before the cap,
+    // then each encoding's serial and answer counts (blanks: template items not answered).
+    let found: Vec<Counted> = rows(
+        db,
+        "SELECT jsonb_build_object('inspection', to_jsonb(x), 'serial', COALESCE(f.serial, ''), 'items', COALESCE(jsonb_array_length(t.items), 0), \
+           'answers', COALESCE(n.answers, 0), 'defects', COALESCE(n.defects, 0)) AS j \
+         FROM maint_inspections x LEFT JOIN maint_forms f ON f.id = x.form_id LEFT JOIN maint_templates t ON t.id = x.template_id \
+         LEFT JOIN LATERAL (SELECT count(*) AS answers, count(*) FILTER (WHERE a.result = 'Defect') AS defects \
+                            FROM maint_inspection_answers a WHERE a.inspection_id = x.id) n ON TRUE \
+         WHERE ($1::text IS NULL OR x.status = $1) AND ($2::jsonb IS NULL OR x.area_id IN (SELECT jsonb_array_elements_text($2::jsonb)::uuid)) \
+         AND (NOT $3 OR (x.status IN ('Draft', 'ReturnedForCorrection') AND NOT EXISTS (SELECT 1 FROM maint_inspections s WHERE s.supersedes = x.id))) \
+         ORDER BY x.encoded_at DESC, x.id DESC LIMIT $4",
+        vec![text_of(q.status), scope.sql(), q.pending.into(), cap.into()],
+    )
+    .await?;
+    Ok(found
+        .into_iter()
+        .map(|c| InspectionRow { serial: c.serial, area_label: scope.label(c.inspection.area_id), defects: c.defects, blanks: c.items - c.answers, inspection: c.inspection })
+        .collect())
 }
 
 async fn sheet(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<InspectionSheet>> {
@@ -413,4 +431,47 @@ async fn review(State(state): State<AppState>, user: CurrentUser, Path(id): Path
     txn.commit().await?;
     notify(&state).await;
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "To encode" and "Review" apply in SQL before the cap: an old draft or an
+    /// uncorrected return is still found, a corrected return is not.
+    #[tokio::test]
+    async fn pending_and_submitted_apply_before_the_cap() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let (area, template) = (Uuid::new_v4(), Uuid::new_v4());
+        let forms: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let (corrected, resubmitted, returned, draft, accepted) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let form_rows: Vec<String> = forms.iter().map(|f| format!("('{f}', 'TEST-{f}', 'SM-F01', '{template}', '{area}', 'Encoded', now())")).collect();
+        txn.execute_unprepared(&format!(
+            "INSERT INTO maint_templates (id, slug, form_code, name, version, status) VALUES ('{template}', 'test-{template}', 'SM-F01', 'Test', 1, 'Published');
+             INSERT INTO maint_forms (id, serial, form_code, template_id, area_id, status, issued_at) VALUES {};
+             INSERT INTO maint_inspections (id, form_id, area_id, template_id, revision, supersedes, status, encoded_at) VALUES
+                 ('{corrected}', '{f0}', '{area}', '{template}', 1, NULL, 'ReturnedForCorrection', now() - interval '90 days'),
+                 ('{resubmitted}', '{f0}', '{area}', '{template}', 2, '{corrected}', 'Submitted', now() - interval '80 days'),
+                 ('{returned}', '{f1}', '{area}', '{template}', 1, NULL, 'ReturnedForCorrection', now() - interval '70 days'),
+                 ('{draft}', '{f2}', '{area}', '{template}', 1, NULL, 'Draft', now() - interval '60 days'),
+                 ('{accepted}', '{f3}', '{area}', '{template}', 1, NULL, 'Accepted', now());",
+            form_rows.join(", "),
+            f0 = forms[0],
+            f1 = forms[1],
+            f2 = forms[2],
+            f3 = forms[3],
+        ))
+        .await
+        .unwrap();
+        let scope = Scope { areas: vec![], allowed: Some([area].into()) };
+        let ids = |list: Vec<InspectionRow>| list.into_iter().map(|r| r.inspection.id).collect::<Vec<_>>();
+        let pending = ListQuery { pending: true, ..Default::default() };
+        assert_eq!(ids(list_rows(&txn, &scope, &ListQuery::default(), 1).await.unwrap()), vec![accepted], "the cap keeps the newest");
+        assert_eq!(ids(list_rows(&txn, &scope, &pending, 1000).await.unwrap()), vec![draft, returned], "a corrected return isn't pending");
+        assert_eq!(ids(list_rows(&txn, &scope, &pending, 1).await.unwrap()), vec![draft], "pending applies before the cap");
+        let submitted = ListQuery { status: Some(InspectionStatus::Submitted), ..Default::default() };
+        assert_eq!(ids(list_rows(&txn, &scope, &submitted, 1).await.unwrap()), vec![resubmitted], "a status applies before the cap");
+        txn.rollback().await.unwrap();
+    }
 }

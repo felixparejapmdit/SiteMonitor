@@ -4,8 +4,7 @@
  * with the estate, and restoring brings it back exactly (synthetic data only).
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes } from "node:crypto";
-import { BASE_URL, expect, resetDatabase, setClinic, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openPackage, resetDatabase, sealPackage, setClinic, test, userFor, workItemByTitle } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
@@ -32,7 +31,7 @@ test.beforeAll(async () => {
   const ctx = await admin();
   const settings = await (await ctx.get("/api/settings")).json();
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
-  expect((await ctx.post("/api/settings/sample-data")).ok()).toBeTruthy();
+  expect((await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData })).ok()).toBeTruthy();
   const users: { id: string; username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
   const marco = users.find((u) => u.username === "marco")!.id;
   expect((await ctx.put("/api/access", { data: { changes: [{ user_id: marco, access: { granted: ALL, revoked: [] } }] } })).ok()).toBeTruthy();
@@ -60,6 +59,8 @@ async function counts(request: APIRequestContext, asset: string) {
     incidents: (await j("/incidents")).length,
     turnovers: (await j("/turnovers")).length,
     alerts: (await j("/alerts?all=true")).length,
+    // The classification side table (D-58): pending category reviews must come back with the records.
+    reviews: (await j("/category-reviews")).length,
     // Manual weekly reports only: the scheduler may take its own reports during the run.
     snapshots: (await j("/snapshots")).filter((s: { kind: string }) => s.kind === "Weekly").length,
   };
@@ -72,7 +73,8 @@ test("maintenance records travel in the encrypted package, leave with Clear data
   const ok = async (p: Promise<{ ok(): boolean; text(): Promise<string>; json(): Promise<any> }>) => {
     const r = await p;
     expect(r.ok(), await r.text()).toBeTruthy();
-    return r.json();
+    // Classify answers 204 No Content.
+    return (await r.text()) ? r.json() : undefined;
   };
 
   const concern = await ok(request.post("/api/maintenance/concerns", { data: { area_id: area, title: "Drill: cracked tile", priority: "P3", reporter_name: "Drill" } }));
@@ -85,6 +87,9 @@ test("maintenance records travel in the encrypted package, leave with Clear data
   await ok(request.post("/api/maintenance/pm/generate", { data: { from: ymd(0), to: ymd(14) } }));
   await ok(request.post("/api/maintenance/incidents", { data: { occurred_at: hoursAgo(14), area_id: area, description: "Drill: tripped breaker", priority: "P2", reporter_name: "Drill guard" } }));
   await ok(request.post("/api/maintenance/turnovers", { data: { outgoing_name: "Night", incoming_name: "Day" } }));
+  // A legacy repair waiting for the Office Admin's category decision, so the review count is not zero.
+  const repair = await workItemByTitle(request, "Elevator 2 Repair");
+  await ok(request.post("/api/workspaces/classify", { data: { table_name: "work_items", record_id: repair.id, domain: "Maintenance", reason: "Maintenance contractor repair" } }));
   await ok(request.post("/api/maintenance/alerts/sweep"));
   await ok(request.post("/api/maintenance/snapshots", { data: { kind: "Weekly" } }));
   const before = await counts(request, asset);
@@ -95,12 +100,12 @@ test("maintenance records travel in the encrypted package, leave with Clear data
   const file = await res.text();
   for (const secret of ["Drill: cracked tile", "Drill: tripped breaker", "Drill operator"]) expect(file, "nothing readable in the package").not.toContain(secret);
 
-  expect((await request.post("/api/settings/clear-data")).ok()).toBeTruthy();
+  expect((await request.post("/api/settings/clear-data", { data: CONFIRM.clearData })).ok()).toBeTruthy();
   expect((await (await request.get("/api/maintenance/concerns")).json()).length).toBe(0);
   expect((await (await request.get("/api/maintenance/incidents")).json()).length).toBe(0);
   expect((await (await request.get("/api/maintenance/snapshots")).json()).filter((s: { kind: string }) => s.kind === "Weekly").length).toBe(0);
 
-  const upload = (pass: string) => request.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(pass) } });
+  const upload = (pass: string) => request.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(pass), ...CONFIRM.restore } });
   expect((await upload("wrong")).status()).toBe(400);
   expect((await (await request.get("/api/maintenance/concerns")).json()).length, "a failed restore changes nothing").toBe(0);
   const restored = await upload(PASS);
@@ -112,24 +117,6 @@ test("maintenance records travel in the encrypted package, leave with Clear data
 
 // The package format (PBKDF2-HMAC-SHA256, AES-256-GCM with the tag after the ciphertext), so the
 // test can turn a fresh package into one made by the previous build.
-type Envelope = { salt: string; iv: string; iterations: number; data: string };
-const openPackage = (env: Envelope, pass: string) => {
-  const key = pbkdf2Sync(pass, Buffer.from(env.salt, "base64"), env.iterations, 32, "sha256");
-  const data = Buffer.from(env.data, "base64");
-  const d = createDecipheriv("aes-256-gcm", key, Buffer.from(env.iv, "base64"));
-  d.setAuthTag(data.subarray(data.length - 16));
-  return JSON.parse(Buffer.concat([d.update(data.subarray(0, data.length - 16)), d.final()]).toString("utf8"));
-};
-const sealPackage = (pkg: unknown, pass: string) => {
-  const plain = Buffer.from(JSON.stringify(pkg), "utf8");
-  const [salt, iv, iterations] = [randomBytes(16), randomBytes(12), 1_000];
-  const c = createCipheriv("aes-256-gcm", pbkdf2Sync(pass, salt, iterations, 32, "sha256"), iv);
-  const data = Buffer.concat([c.update(plain), c.final(), c.getAuthTag()]);
-  return {
-    _isAgwcEncrypted: true, format: "agwcz", version: 1, algo: "AES-GCM", kdf: "PBKDF2-HMAC-SHA256", iterations,
-    salt: salt.toString("base64"), iv: iv.toString("base64"), sha256: createHash("sha256").update(plain).digest("hex"), data: data.toString("base64"),
-  };
-};
 // Columns added by 000018: a package from the previous build has none of them.
 const ADDED_IN_000018: Record<string, string[]> = {
   maint_concern_details: ["related_f01_serial", "reviewer_name", "disposition", "disposition_reason"],
@@ -157,7 +144,7 @@ test("a package taken before the upgrade (000017) restores into this build", asy
 
   const restored = await request.post("/api/settings/restore", {
     data: Buffer.from(JSON.stringify(sealPackage(pkg, PASS))),
-    headers: { "content-type": "application/octet-stream", ...hexPass(PASS) },
+    headers: { "content-type": "application/octet-stream", ...hexPass(PASS), ...CONFIRM.restore },
   });
   expect(restored.ok(), await restored.text()).toBeTruthy();
   expect(await counts(request, asset)).toEqual(before);

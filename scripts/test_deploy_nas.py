@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shlex
 import tarfile
 import tempfile
@@ -293,6 +294,68 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("release-a", launch)
         write.assert_not_called()
 
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def service_block(compose: str, name: str) -> str:
+    """The lines of one top-level compose service (indent 2), up to the next service or section."""
+    out, inside = [], False
+    for line in compose.splitlines():
+        if line == f"  {name}:":
+            inside = True
+        elif inside and line and not line.startswith("   "):
+            break
+        elif inside:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def hardening_gaps(compose: str) -> list[str]:
+    """What the app service lacks of D-124 (and the db's published port); empty when it is all there."""
+    app, db = service_block(compose, "app"), service_block(compose, "db")
+    if app == "\n":
+        return ["the app service is missing"]
+    checks = {
+        "read_only: true": r"^    read_only: true$",
+        "a /tmp tmpfs with noexec": r"^      - /tmp:\S*\bnoexec\b",
+        "cap_drop: ALL": r"^    cap_drop:\n      - ALL\n",
+        "cap_add exactly CHOWN, SETUID, SETGID": r"^    cap_add:\n      - CHOWN\n      - SETUID\n      - SETGID\n(?!      - )",
+        "security_opt no-new-privileges:true": r"^    security_opt:\n(?:      - .*\n)*?      - no-new-privileges:true\n",
+        "a healthcheck": r"^    healthcheck:$",
+        "the port bound to ${SITEMONITOR_BIND_IP:-127.0.0.1}": r'^      - "\$\{SITEMONITOR_BIND_IP:-127\.0\.0\.1\}:[^"]+:8737"$',
+    }
+    gaps = [what for what, pattern in checks.items() if not re.search(pattern, app, re.M)]
+    if re.search(r"^    ports:", db, re.M):
+        gaps.append("the db service must publish no port")
+    return gaps
+
+
+class ContainerHardeningTests(unittest.TestCase):
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+    def test_the_app_service_is_hardened_and_loopback_by_default(self):
+        self.assertEqual(hardening_gaps(self.compose), [])
+
+    def test_a_compose_without_read_only_is_caught(self):
+        weakened = self.compose.replace("    read_only: true\n", "")
+        self.assertNotEqual(weakened, self.compose)
+        self.assertEqual(hardening_gaps(weakened), ["read_only: true"])
+
+    def test_a_published_database_port_is_caught(self):
+        weakened = self.compose.replace("  db:\n", '  db:\n    ports:\n      - "5432:5432"\n', 1)
+        self.assertEqual(hardening_gaps(weakened), ["the db service must publish no port"])
+
+    def test_the_image_has_a_healthcheck_and_the_uid_10001_user_but_no_user_line(self):
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(dockerfile, r"(?m)^HEALTHCHECK ")
+        self.assertIn("groupadd --gid 10001 sitemonitor", dockerfile)
+        self.assertIn("useradd --uid 10001 --gid sitemonitor ", dockerfile)
+        self.assertNotRegex(dockerfile, r"(?m)^USER ", "the image starts as root only for the entrypoint to fix the data folder")
+
+    def test_the_entrypoint_drops_to_the_sitemonitor_user(self):
+        entrypoint = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('exec gosu sitemonitor "$@"', entrypoint)
 
 if __name__ == "__main__":
     unittest.main()

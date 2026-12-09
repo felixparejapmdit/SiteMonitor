@@ -28,7 +28,7 @@ use shared::{Permission, UserRole};
 use uuid::Uuid;
 
 use super::foundation::READERS;
-use super::{count, internal, need_any, notify, row, rows, st, today, update, Scope};
+use super::{count, internal, need, need_any, notify, row, rows, st, today, update, Scope};
 use crate::error::{AppError, AppResult};
 use crate::services::{all_areas, load_settings};
 use crate::state::{AppState, CurrentUser};
@@ -226,8 +226,7 @@ async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
     // Tonight's posts with fewer people than the duty area needs. Personnel
     // records are encrypted at rest, so they are read through the workforce service.
     let night = duty_night(Local::now().naive_local());
-    let night_key = night.to_string();
-    let schedule = crate::services::workforce::list_records(db, "duty_schedules").await?.into_iter().find(|s| s["dateStr"].as_str() == Some(night_key.as_str()));
+    let schedule = super::incidents::schedule_for(db, night).await?;
     let mut filled: HashMap<String, i64> = HashMap::new();
     for a in schedule.as_ref().and_then(|s| s["assignments"].as_array()).cloned().unwrap_or_default() {
         *filled.entry(a["areaId"].as_str().unwrap_or("").to_string()).or_default() += 1;
@@ -249,83 +248,145 @@ async fn detect(db: &impl ConnectionTrait) -> AppResult<Vec<Found>> {
 /// Rising to P1 cancels a snooze. Called by the scheduler and by "check now".
 pub async fn sweep(state: &AppState) -> AppResult<String> {
     let targets = load_settings(&state.db).await?.maint_alert_targets;
-    let now = Utc::now();
     let txn = state.db.begin().await?;
-    let found = detect(&txn).await?;
-    let mut keys = vec![];
-    let (mut fresh, mut woken) = (0u64, 0u64);
-    for f in &found {
-        let key = format!("{:?}:{}:{}", f.rule, f.record_id, f.window);
-        keys.push(key.clone());
-        let a = MaintAlert {
-            id: Uuid::new_v4(),
-            rule: f.rule,
-            record_id: f.record_id,
-            dedupe_key: key,
-            priority: f.priority,
-            title: f.title.clone(),
-            body: String::new(),
-            area_id: f.area_id,
-            link: f.link.into(),
-            first_seen_at: f.since.min(now),
-            last_seen_at: now,
-            escalation_level: 0,
-            escalated_at: None,
-            acknowledged_by: None,
-            acknowledged_at: None,
-            snoozed_until: None,
-            snooze_reason: String::new(),
-            snoozed_by: None,
-            resolved_at: None,
-            version: 0,
-        };
-        let j = serde_json::to_value(&a).map_err(internal)?;
-        // `existing` is the row before this upsert: one that was resolved, or was
-        // snoozed and is now P1, comes back live and needs a notice like a new one.
-        let r = txn
-            .query_one(st(
-                "WITH existing AS (SELECT resolved_at, snoozed_until FROM maint_alerts WHERE dedupe_key = $2) \
-                 INSERT INTO maint_alerts SELECT * FROM jsonb_populate_record(NULL::maint_alerts, $1) \
-                 ON CONFLICT (dedupe_key) DO UPDATE SET last_seen_at = excluded.last_seen_at, title = excluded.title, priority = excluded.priority, area_id = excluded.area_id, \
-                 acknowledged_by = CASE WHEN maint_alerts.resolved_at IS NOT NULL THEN NULL ELSE maint_alerts.acknowledged_by END, \
-                 acknowledged_at = CASE WHEN maint_alerts.resolved_at IS NOT NULL THEN NULL ELSE maint_alerts.acknowledged_at END, \
-                 snoozed_until = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN NULL ELSE maint_alerts.snoozed_until END, \
-                 snooze_reason = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN '' ELSE maint_alerts.snooze_reason END, \
-                 snoozed_by = CASE WHEN maint_alerts.resolved_at IS NOT NULL OR excluded.priority = 'P1' THEN NULL ELSE maint_alerts.snoozed_by END, \
-                 resolved_at = NULL, version = maint_alerts.version + 1 \
-                 RETURNING (xmax = 0) AS inserted, EXISTS (SELECT 1 FROM existing WHERE resolved_at IS NOT NULL OR (snoozed_until > now() AND $3)) AS woke",
-                vec![j.into(), a.dedupe_key.as_str().into(), (a.priority == Priority::P1).into()],
-            ))
-            .await?;
-        if let Some(r) = r {
-            fresh += r.try_get::<bool>("", "inserted").unwrap_or(false) as u64;
-            woken += r.try_get::<bool>("", "woke").unwrap_or(false) as u64;
-        }
+    let (summary, changed) = sweep_in(&txn, &targets, Utc::now()).await?;
+    txn.commit().await?;
+    if changed {
+        notify(state).await;
     }
-    let resolved = txn
-        .execute(st(
-            "UPDATE maint_alerts SET resolved_at = now(), version = version + 1 WHERE resolved_at IS NULL AND dedupe_key NOT IN (SELECT jsonb_array_elements_text($1))",
-            vec![json!(keys).into()],
-        ))
-        .await?
-        .rows_affected();
-    let mut escalated = 0u64;
-    let live: Vec<MaintAlert> = rows(&txn, "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE resolved_at IS NULL AND acknowledged_at IS NULL", vec![]).await?;
-    for mut a in live.into_iter().filter(|a| a.is_live(now)) {
+    Ok(summary)
+}
+
+/// An alert found again: it is live, with the condition's current title,
+/// priority and zone. Returns whether it woke (was resolved, or was snoozed
+/// and is now P1), which needs a notice like a new alert.
+fn seen_again(a: &mut MaintAlert, f: &Found, now: DateTime<Utc>) -> bool {
+    let was_resolved = a.resolved_at.is_some();
+    let woke = was_resolved || (f.priority == Priority::P1 && a.snoozed_until.is_some_and(|s| s > now));
+    a.title = f.title.clone();
+    a.priority = f.priority;
+    a.area_id = f.area_id;
+    a.last_seen_at = now;
+    if was_resolved {
+        a.acknowledged_by = None;
+        a.acknowledged_at = None;
+    }
+    if was_resolved || f.priority == Priority::P1 {
+        a.snoozed_until = None;
+        a.snooze_reason = String::new();
+        a.snoozed_by = None;
+    }
+    a.resolved_at = None;
+    woke
+}
+
+/// The sweep inside the caller's transaction. Only alerts that change are
+/// written with a new version; the ones found again unchanged only have
+/// `last_seen_at` moved, in one statement. Returns the summary and whether
+/// anything needs a notice.
+async fn sweep_in(db: &impl ConnectionTrait, targets: &AlertTargets, now: DateTime<Utc>) -> AppResult<(String, bool)> {
+    // One sweep at a time: the scheduler's and "check now" can overlap.
+    db.execute(st("SELECT pg_advisory_xact_lock(444013)", vec![])).await?;
+    let found = detect(db).await?;
+    let keys: Vec<String> = found.iter().map(|f| format!("{:?}:{}:{}", f.rule, f.record_id, f.window)).collect();
+    // Locked until commit, so an acknowledgment or snooze made meanwhile waits
+    // instead of being written over by this sweep.
+    let before: HashMap<String, MaintAlert> =
+        rows::<MaintAlert>(db, "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE dedupe_key IN (SELECT jsonb_array_elements_text($1::jsonb)) FOR UPDATE", vec![json!(keys).into()])
+            .await?
+            .into_iter()
+            .map(|a| (a.dedupe_key.clone(), a))
+            .collect();
+    let (mut fresh, mut woken, mut escalated) = (0u64, 0u64, 0u64);
+    let mut after: Vec<MaintAlert> = vec![];
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (f, key) in found.iter().zip(&keys) {
+        if let Some(&i) = at.get(key.as_str()) {
+            woken += seen_again(&mut after[i], f, now) as u64;
+            continue;
+        }
+        let a = match before.get(key) {
+            Some(b) => {
+                let mut a = b.clone();
+                woken += seen_again(&mut a, f, now) as u64;
+                a
+            }
+            None => {
+                fresh += 1;
+                MaintAlert {
+                    id: Uuid::new_v4(),
+                    rule: f.rule,
+                    record_id: f.record_id,
+                    dedupe_key: key.clone(),
+                    priority: f.priority,
+                    title: f.title.clone(),
+                    body: String::new(),
+                    area_id: f.area_id,
+                    link: f.link.into(),
+                    first_seen_at: f.since.min(now),
+                    last_seen_at: now,
+                    escalation_level: 0,
+                    escalated_at: None,
+                    acknowledged_by: None,
+                    acknowledged_at: None,
+                    snoozed_until: None,
+                    snooze_reason: String::new(),
+                    snoozed_by: None,
+                    resolved_at: None,
+                    version: 0,
+                }
+            }
+        };
+        at.insert(key.as_str(), after.len());
+        after.push(a);
+    }
+    // Escalation from the alert's original age, while it is live and unacknowledged.
+    for a in after.iter_mut().filter(|a| a.acknowledged_at.is_none() && a.is_live(now)) {
         let level = escalation_level(a.first_seen_at, now, targets.ack_within(a.priority));
         if level > a.escalation_level {
             a.escalation_level = level;
             a.escalated_at = Some(now);
-            a.version += 1;
-            update(&txn, "maint_alerts", &a, None).await?;
             escalated += 1;
         }
     }
-    txn.commit().await?;
-    if fresh + woken + resolved + escalated > 0 {
-        notify(state).await;
+    let (mut new, mut unchanged) = (vec![], vec![]);
+    for mut a in after {
+        match before.get(&a.dedupe_key) {
+            None => new.push(a),
+            Some(b) => {
+                let mut same = b.clone();
+                same.last_seen_at = a.last_seen_at;
+                if same == a {
+                    unchanged.push(a.id);
+                } else {
+                    a.version = b.version + 1;
+                    update(db, "maint_alerts", &a, None).await?;
+                }
+            }
+        }
     }
-    Ok(format!("{} conditions; {fresh} new alerts, {resolved} resolved, {escalated} escalated.", found.len()))
+    if !new.is_empty() {
+        let j = serde_json::to_value(&new).map_err(internal)?;
+        db.execute(st("INSERT INTO maint_alerts SELECT * FROM jsonb_populate_recordset(NULL::maint_alerts, $1::jsonb)", vec![j.into()])).await?;
+        db.execute(st(
+            "INSERT INTO maintenance_classifications (table_name, record_id, category, reason, classified_at) \
+             SELECT 'maint_alerts', x.id, 'General', 'Existing General Maintenance paper workflow', now() FROM maint_alerts x \
+             WHERE x.id IN (SELECT jsonb_array_elements_text($1::jsonb)::uuid) ON CONFLICT DO NOTHING",
+            vec![json!(new.iter().map(|a| a.id).collect::<Vec<_>>()).into()],
+        )).await?;
+    }
+    if !unchanged.is_empty() {
+        db.execute(st("UPDATE maint_alerts SET last_seen_at = $2 WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::uuid)", vec![json!(unchanged).into(), now.into()])).await?;
+    }
+    let resolved = db
+        .execute(st(
+            "UPDATE maint_alerts SET resolved_at = $2, version = version + 1 WHERE resolved_at IS NULL AND dedupe_key NOT IN (SELECT jsonb_array_elements_text($1::jsonb))",
+            vec![json!(keys).into(), now.into()],
+        ))
+        .await?
+        .rows_affected();
+    let summary = format!("{} conditions; {fresh} new alerts, {resolved} resolved, {escalated} escalated.", found.len());
+    Ok((summary, fresh + woken + resolved + escalated > 0))
 }
 
 /// Who may see an alert: incident alerts only with an incident permission; the rest by zone.
@@ -340,11 +401,24 @@ struct ListQuery {
     all: bool,
 }
 
+/// `visible()` in SQL, so the cap counts only alerts this person may see: alerts
+/// without a zone stay, and incident alerts need an incident permission.
+async fn list_rows(db: &impl ConnectionTrait, scope: &Scope, incidents: bool, all: bool, cap: i64) -> AppResult<Vec<MaintAlert>> {
+    rows(
+        db,
+        "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE ($1 OR x.resolved_at IS NULL) AND ($2 OR x.rule <> 'OpenIncident') \
+         AND ($3::jsonb IS NULL OR x.area_id IS NULL OR x.area_id IN (SELECT jsonb_array_elements_text($3::jsonb)::uuid)) \
+         ORDER BY x.last_seen_at DESC, x.id DESC LIMIT $4",
+        vec![all.into(), incidents.into(), scope.sql(), cap.into()],
+    )
+    .await
+}
+
 async fn list(State(state): State<AppState>, user: CurrentUser, Query(lq): Query<ListQuery>) -> AppResult<Json<Vec<MaintAlert>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let sql = if lq.all { "SELECT to_jsonb(x) AS j FROM maint_alerts x ORDER BY last_seen_at DESC LIMIT 500" } else { "SELECT to_jsonb(x) AS j FROM maint_alerts x WHERE resolved_at IS NULL" };
-    let mut out: Vec<MaintAlert> = rows::<MaintAlert>(&state.db, sql, vec![]).await?.into_iter().filter(|a| visible(&user, &scope, a)).collect();
+    let cap = if lq.all { 500 } else { i64::MAX };
+    let mut out: Vec<MaintAlert> = list_rows(&state.db, &scope, sees_incidents(&user), lq.all, cap).await?.into_iter().filter(|a| visible(&user, &scope, a)).collect();
     if !lq.all {
         out.sort_by(|a, b| (a.priority, std::cmp::Reverse(a.escalation_level), a.first_seen_at).cmp(&(b.priority, std::cmp::Reverse(b.escalation_level), b.first_seen_at)));
     }
@@ -372,7 +446,7 @@ async fn critical(State(state): State<AppState>, user: CurrentUser) -> AppResult
 }
 
 async fn sweep_now(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
-    need_any(&user, READERS)?;
+    office_only(&user)?;
     Ok(Json(json!({ "summary": sweep(&state).await? })))
 }
 
@@ -389,6 +463,9 @@ async fn ack(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uu
     let scope = Scope::load(&state.db, &user).await?;
     let txn = state.db.begin().await?;
     let mut a = alert_for(&txn, &user, &scope, id).await?;
+    if a.priority == Priority::P1 {
+        need(&user, if matches!(a.rule, AlertRule::OpenIncident | AlertRule::VacantDuty) { Permission::ManageIncidents } else { Permission::ManageIssues })?;
+    }
     if a.acknowledged_at.is_some() {
         return Err(AppError::Conflict("Already acknowledged.".into()));
     }
@@ -817,8 +894,8 @@ async fn take_scheduled(state: &AppState, kind: SnapshotKind, day: NaiveDate, no
 
 /// Snapshots are estate-wide, so zone-limited monitors don't read them.
 fn office_only(user: &CurrentUser) -> AppResult<()> {
-    need_any(user, READERS)?;
-    if user.0.role == UserRole::SiteMonitor {
+    need(user, Permission::ViewMaintenance)?;
+    if user.0.role.zone_scoped() {
         return Err(AppError::forbidden("Estate-wide reports are for the office."));
     }
     Ok(())
@@ -893,9 +970,10 @@ async fn approve(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
 }
 
 fn cell(v: &str) -> String {
-    // Text that a spreadsheet would read as a formula is kept as text.
-    let v = if v.starts_with(['=', '+', '-', '@']) { format!("'{v}") } else { v.to_string() };
-    if v.contains([',', '"', '\n']) {
+    // Text that a spreadsheet would read as a formula is kept as text (a
+    // leading tab or carriage return can hide the formula character after it).
+    let v = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
+    if v.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", v.replace('"', "\"\""))
     } else {
         v
@@ -922,4 +1000,79 @@ async fn csv(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uu
     }
     let name = format!("maintenance-{}-r{}.csv", s.period_key.replace([' ', ':'], "-"), s.revision);
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))], out).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_cells_keep_formulas_as_text_and_quote_line_breaks() {
+        assert_eq!(cell("=SUM(A1:A9)"), "'=SUM(A1:A9)");
+        assert_eq!(cell("-5"), "'-5");
+        assert_eq!(cell("@cmd"), "'@cmd");
+        assert_eq!(cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(cell("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(cell("a\rb"), "\"a\rb\"");
+        assert_eq!(cell("a\nb"), "\"a\nb\"");
+        assert_eq!(cell("say \"hi\", then"), "\"say \"\"hi\"\", then\"");
+        assert_eq!(cell("Pool 3"), "Pool 3");
+    }
+
+    /// Newer alerts in other zones must not push a zone-limited reader's older ones
+    /// (or the area-less ones) out of the cap, and incident alerts need the permission.
+    #[tokio::test]
+    async fn the_zone_and_permission_filters_apply_before_the_cap() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let (mine, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let ins = |rule: &str, area: &str, n: i32, age: i32| format!(
+            "INSERT INTO maint_alerts (id, rule, record_id, dedupe_key, priority, title, area_id, first_seen_at, last_seen_at) \
+             SELECT gen_random_uuid(), '{rule}', gen_random_uuid(), gen_random_uuid()::text, 'P3', 'Test', {area}, now(), now() - interval '{age} minutes' - g * interval '1 second' \
+             FROM generate_series(1, {n}) g"
+        );
+        txn.execute_unprepared(&ins("StaleWork", &format!("'{other}'"), 520, 10)).await.unwrap();
+        txn.execute_unprepared(&ins("StaleWork", &format!("'{mine}'"), 3, 1000)).await.unwrap();
+        txn.execute_unprepared(&ins("StaleWork", "NULL", 1, 1000)).await.unwrap();
+        txn.execute_unprepared(&ins("OpenIncident", &format!("'{mine}'"), 1, 1000)).await.unwrap();
+        let scope = Scope { areas: vec![], allowed: Some([mine].into()) };
+        let plain = list_rows(&txn, &scope, false, true, 500).await.unwrap();
+        let with_incidents = list_rows(&txn, &scope, true, true, 500).await.unwrap();
+        txn.rollback().await.unwrap();
+        assert_eq!(plain.len(), 4, "the zone's alerts and the area-less one, no incident alert");
+        assert!(plain.iter().any(|a| a.area_id.is_none()) && plain.iter().all(|a| a.rule != AlertRule::OpenIncident));
+        assert_eq!(with_incidents.len(), 5);
+    }
+
+    /// A second sweep that finds the same conditions creates, resolves and
+    /// escalates nothing, and leaves every alert's version as it was.
+    #[tokio::test]
+    async fn a_second_sweep_with_nothing_new_changes_no_alert() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        // Personnel records are sealed with the server's key, which unit tests don't hold.
+        txn.execute_unprepared("DELETE FROM workforce_records WHERE collection IN ('duty_schedules', 'duty_areas')").await.unwrap();
+        // A condition of its own: an assigned work order past its target date.
+        let wo = Uuid::new_v4();
+        txn.execute_unprepared(&format!(
+            "INSERT INTO maint_work_orders (id, wo_number, title, priority, status, area_id, target_date) \
+             VALUES ('{wo}', 'TEST-{wo}', 'Sweep test', 'P3', 'Assigned', '{}', current_date - 3)",
+            Uuid::new_v4()
+        ))
+        .await
+        .unwrap();
+        let targets = load_settings(&txn).await.unwrap().maint_alert_targets;
+        let now = Utc::now();
+        let all = "SELECT to_jsonb(x) AS j FROM maint_alerts x ORDER BY dedupe_key";
+        sweep_in(&txn, &targets, now).await.unwrap();
+        let first: Vec<MaintAlert> = rows(&txn, all, vec![]).await.unwrap();
+        let (summary, changed) = sweep_in(&txn, &targets, now).await.unwrap();
+        let second: Vec<MaintAlert> = rows(&txn, all, vec![]).await.unwrap();
+        txn.rollback().await.unwrap();
+        assert!(first.iter().any(|a| a.record_id == wo && a.rule == AlertRule::OverdueWorkOrder && a.resolved_at.is_none()));
+        assert!(summary.ends_with(" 0 new alerts, 0 resolved, 0 escalated."), "{summary}");
+        assert!(!changed);
+        let versions = |list: &[MaintAlert]| list.iter().map(|a| (a.dedupe_key.clone(), a.version, a.resolved_at.is_none())).collect::<Vec<_>>();
+        assert_eq!(versions(&first), versions(&second));
+    }
 }

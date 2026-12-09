@@ -8,7 +8,7 @@
  * and reports are untouched.
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, signIn, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, signIn, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
@@ -32,7 +32,7 @@ test.beforeAll(async () => {
   const ctx = await admin();
   const settings = await (await ctx.get("/api/settings")).json();
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
-  expect((await ctx.post("/api/settings/sample-data")).ok()).toBeTruthy();
+  expect((await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData })).ok()).toBeTruthy();
   // A second office account, to approve reports someone else took.
   const username = "reports.approver";
   const made = await ctx.post("/api/users", { data: { name: "Reports Approver", role: "OfficeAdmin", phone: "", username, assigned_area_ids: [], is_active: true, initial_password: "first-password-2026" } });

@@ -6,7 +6,9 @@
 //!
 //! The times live in the estate settings and can be changed by the office.
 
-use chrono::{DateTime, Local, NaiveTime, Timelike, Utc};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+use chrono::{DateTime, Local, NaiveTime, TimeZone, Timelike, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait};
 use shared::api::{AutomationJob, JobRunResult};
 use shared::ws::{DataScope, WsEvent};
@@ -20,9 +22,74 @@ use crate::error::AppResult;
 use crate::services::{create_notice, load_settings, system_user, NewNotice};
 use crate::state::AppState;
 
+/// When the last tick began (Unix seconds); 0 before the first.
+static LAST_TICK: AtomicI64 = AtomicI64::new(0);
+/// Set while a daily package is being built, so two builds never overlap.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// True when the scheduler ticked in the last 3 minutes (it ticks every minute).
+pub fn alive() -> bool {
+    Utc::now().timestamp() - LAST_TICK.load(Ordering::Relaxed) < 180
+}
+
+/// The daily package is on when saved so, and by default only in production.
+pub fn daily_on(s: &EstateSettings) -> bool {
+    s.daily_backup.unwrap_or_else(crate::auth::production)
+}
+
+/// The next time the local "HH:MM" comes round (today if still ahead), as UTC.
+pub fn next_run(time: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    let t = NaiveTime::parse_from_str(time, "%H:%M").ok()?;
+    let today = Local.from_local_datetime(&now.date_naive().and_time(t)).earliest().filter(|d| *d > now);
+    let at = today.or_else(|| Local.from_local_datetime(&now.date_naive().succ_opt()?.and_time(t)).earliest())?;
+    Some(at.with_timezone(&Utc))
+}
+
+/// Builds the daily package in the background, then prunes. Never waits, never overlaps.
+fn spawn_daily(state: &AppState, keep: u32) {
+    if RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let s = state.clone();
+    tokio::spawn(async move {
+        // Cleared on every way out, a panic included, so one bad night never stops the job for good.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                RUNNING.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done;
+        match crate::services::package::daily_copy(&s.db, &s.upload_dir).await {
+            Ok(file) => {
+                tracing::info!(file = %file.display(), "daily database package saved");
+                if let Err(e) = crate::services::package::prune_daily(&crate::services::package::backups_dir(&s.upload_dir), keep as usize) {
+                    tracing::warn!(error = %e, "old daily packages could not be pruned");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "the daily database package failed"),
+        }
+    });
+}
+
 /// Starts the scheduler: one tick a minute compares the local time with the
 /// times saved in the estate settings, so the office can change them live.
 pub async fn start(state: AppState) -> anyhow::Result<JobScheduler> {
+    LAST_TICK.store(Utc::now().timestamp(), Ordering::Relaxed); // alive from the start, not a minute later
+    let settings = load_settings(&state.db).await?;
+    // Catch-up like D-57: a package older than a day (or none) is made now, in the background.
+    if daily_on(&settings) && crate::services::package::last_daily(&state.upload_dir).is_none_or(|at| Utc::now() - at > chrono::Duration::hours(24)) {
+        spawn_daily(&state, settings.daily_backup_keep);
+    }
+    if settings.workspaces_enabled {
+        // D-57: start-up (and /api/ready) never waits for the catch-up.
+        let s = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::routes::maint::foundation::generate_scheduled(&s).await {
+                tracing::warn!(error = %e, "startup inspection generation failed");
+            }
+        });
+    }
     let sched = JobScheduler::new().await?;
     sched
         .add(Job::new_async_tz("0 * * * * *", Local, move |_id, _l| {
@@ -36,6 +103,7 @@ pub async fn start(state: AppState) -> anyhow::Result<JobScheduler> {
 }
 
 async fn tick(state: &AppState) {
+    LAST_TICK.store(Utc::now().timestamp(), Ordering::Relaxed);
     let settings = match load_settings(&state.db).await {
         Ok(s) => s,
         Err(e) => return tracing::warn!(error = %e, "couldn't read estate settings; skipping automation tick"),
@@ -48,6 +116,24 @@ async fn tick(state: &AppState) {
             Err(e) => tracing::warn!(error = %e, "daily workforce snapshot failed"),
         }
         log_run(run(state, AutomationJob::MidnightRosterReset).await);
+        // Repeat-infraction marks whose count aged out of the window are cleared each night.
+        let rechecked = async {
+            let txn = state.db.begin().await?;
+            let n = crate::services::infractions::recheck_marks(&txn).await?;
+            txn.commit().await?;
+            Ok::<usize, crate::error::AppError>(n)
+        };
+        match rechecked.await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::info!(people = n, "repeat-infraction marks re-checked");
+                state.hub.changed(&[DataScope::Infractions]).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "repeat-infraction re-check failed"),
+        }
+    }
+    if daily_on(&settings) && now == settings.daily_backup_time {
+        spawn_daily(state, settings.daily_backup_keep);
     }
     if now == settings.roster_prompt_time {
         if let Err(e) = push_roster_prompt(state).await {
@@ -59,6 +145,11 @@ async fn tick(state: &AppState) {
     }
     if now == settings.digest_time {
         log_run(run(state, AutomationJob::VipDailyDigest).await);
+    }
+    if Local::now().minute() == 17 {
+        if let Err(e) = housekeeping(&state.db).await {
+            tracing::warn!(error = %e, "housekeeping failed");
+        }
     }
     // Maintenance has its own jobs (the ones above are unchanged): preventive
     // tasks hourly (a month back for lapsed periods, a month ahead), alerts
@@ -75,13 +166,42 @@ async fn tick(state: &AppState) {
             }
         }
         if minute % 5 == 0 {
+            match crate::routes::maint::foundation::generate_scheduled(state).await {
+                Ok(n) if n > 0 => tracing::info!(rounds = n, "scheduled inspections generated"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "inspection generation failed"),
+            }
+            // Missed tasks and Quiet Day flags are stored here, not when the task list is read.
+            match crate::routes::maint::assets::refresh_tasks(&state.db).await {
+                Ok(n) if n > 0 => tracing::info!(tasks = n, "preventive maintenance tasks updated"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "preventive maintenance task update failed"),
+            }
+            let started = std::time::Instant::now();
             match crate::routes::maint::alerts::sweep(state).await {
-                Ok(summary) => tracing::debug!(%summary, "maintenance alert sweep"),
+                Ok(summary) => tracing::info!(%summary, ms = started.elapsed().as_millis() as u64, "maintenance alert sweep"),
                 Err(e) => tracing::warn!(error = %e, "maintenance alert sweep failed"),
+            }
+            // Residential alerts are their own sweep (idempotent), next to the General one.
+            match crate::services::residential_alerts::sweep(&state.db, chrono::Utc::now()).await {
+                Ok(s) if s.created + s.reopened > 0 => tracing::info!(created = s.created, reopened = s.reopened, "residential alert sweep"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "residential alert sweep failed"),
             }
         }
         crate::routes::maint::alerts::scheduled_snapshots(state).await;
     }
+}
+
+/// Hourly and at start-up: drops sessions past their expiry (they can't sign
+/// anyone in any more) and write replies kept for repeats longer than a week.
+pub async fn housekeeping(db: &impl sea_orm::ConnectionTrait) -> AppResult<(u64, u64)> {
+    let sessions = db.execute_unprepared("DELETE FROM sessions WHERE expires_at <= now()").await?.rows_affected();
+    let replies = db.execute_unprepared("DELETE FROM idempotency_keys WHERE created_at < now() - interval '7 days'").await?.rows_affected();
+    if sessions + replies > 0 {
+        tracing::info!(sessions, replies, "removed expired sessions and old write replies");
+    }
+    Ok((sessions, replies))
 }
 
 /// Parses a saved "HH:MM" into (hour, minute).
@@ -185,8 +305,8 @@ async fn push_roster_prompt(state: &AppState) -> AppResult<()> {
         .filter(notification::Column::Dismissed.eq(false))
         .one(&state.db)
         .await?;
-    if let Some(p) = prompt {
-        state.hub.send_to(&[UserRole::OfficeAdmin], &WsEvent::StaffNotice(convert::notification(p))).await;
+    if let Some(p) = prompt.and_then(convert::notification) {
+        state.hub.send_to(&[UserRole::OfficeAdmin], &WsEvent::StaffNotice(p)).await;
         state.hub.changed(&[DataScope::Notifications]).await;
     }
     Ok(())
@@ -198,7 +318,7 @@ async fn deadline_monitor(state: &AppState) -> AppResult<String> {
     let now = Utc::now();
     let mut warnings = 0;
     let mut cards = 0;
-    for item in WorkItems::find().all(&state.db).await?.into_iter().map(convert::work_item) {
+    for item in WorkItems::find().all(&state.db).await?.into_iter().filter_map(convert::work_item) {
         if !matches!(item.status, WorkStatus::Planning | WorkStatus::InProgress | WorkStatus::Halted) {
             continue;
         }
@@ -268,7 +388,7 @@ async fn deadline_monitor(state: &AppState) -> AppResult<String> {
 /// 3. Batches the day's calm news into one 5:00 PM summary for the owner.
 async fn vip_daily_digest(state: &AppState) -> AppResult<String> {
     let start = today_at(0, 0);
-    let items: Vec<WorkItem> = WorkItems::find().all(&state.db).await?.into_iter().map(convert::work_item).collect();
+    let items: Vec<WorkItem> = WorkItems::find().all(&state.db).await?.into_iter().filter_map(convert::work_item).collect();
     let title_of = |id: Uuid| items.iter().find(|w| w.id == id).map(|w| w.title.clone()).unwrap_or_default();
     let stream_of = |id: Uuid| items.iter().find(|w| w.id == id).map(|w| w.stream);
 
@@ -278,7 +398,7 @@ async fn vip_daily_digest(state: &AppState) -> AppResult<String> {
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::timeline)
+        .filter_map(convert::timeline)
         .collect();
     let mut lines = Vec::new();
     for e in &events {
@@ -320,5 +440,55 @@ async fn vip_daily_digest(state: &AppState) -> AppResult<String> {
             Ok(format!("Daily digest sent with {} updates.", lines.len()))
         }
         None => Ok("Today's digest was already sent.".into()),
+    }
+}
+
+#[cfg(test)]
+mod housekeeping_tests {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+
+    #[tokio::test]
+    async fn removes_only_expired_sessions() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let row = txn.query_one(Statement::from_string(DbBackend::Postgres, "SELECT id FROM users LIMIT 1")).await.unwrap();
+        let Some(user) = row.map(|r| r.try_get::<uuid::Uuid>("", "id").unwrap()) else { return };
+        txn.execute_unprepared(&format!(
+            "INSERT INTO sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at, user_agent) VALUES
+             (gen_random_uuid(), '{user}', 'test-expired', now() - interval '40 days', now() - interval '40 days', now() - interval '1 day', ''),
+             (gen_random_uuid(), '{user}', 'test-live', now(), now(), now() + interval '1 day', '')"
+        ))
+        .await
+        .unwrap();
+        super::housekeeping(&txn).await.unwrap();
+        let left: Vec<String> = txn
+            .query_all(Statement::from_string(DbBackend::Postgres, "SELECT token_hash FROM sessions WHERE token_hash LIKE 'test-%'"))
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get("", "token_hash").unwrap())
+            .collect();
+        txn.rollback().await.unwrap();
+        assert_eq!(left, vec!["test-live".to_string()]);
+    }
+
+    #[test]
+    fn the_next_daily_run_is_today_if_ahead_else_tomorrow() {
+        use chrono::{DateTime, Local, TimeZone, Utc};
+        let noon = Local.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let local = |d: DateTime<Utc>| d.with_timezone(&Local).format("%m-%d %H:%M").to_string();
+        assert_eq!(local(super::next_run("13:30", noon).unwrap()), "06-15 13:30");
+        assert_eq!(local(super::next_run("01:30", noon).unwrap()), "06-16 01:30");
+        assert!(super::next_run("soon", noon).is_none());
+    }
+
+    #[test]
+    fn the_daily_package_defaults_on_only_in_production() {
+        let mut s = shared::EstateSettings::default();
+        assert_eq!(super::daily_on(&s), crate::auth::production());
+        s.daily_backup = Some(true);
+        assert!(super::daily_on(&s));
+        s.daily_backup = Some(false);
+        assert!(!super::daily_on(&s));
     }
 }

@@ -8,6 +8,8 @@
  *
  * Screenshots of every route in every look, and a results file for the
  * verification matrix, go to data/design-verification/ (never committed).
+ * Pages load without moving under the reader: layout shift stays under 0.1 per
+ * route. A Maytungkulin's portal (not a route) gets the same checks.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,7 +31,9 @@ const GG_DARK: Look = { name: "golden-gate-dark", design: "GoldenGate", color: "
 // Signature colours of each design, as computed styles print them (any alpha).
 const CLASSIC_MARKS = ["6, 78, 59", "236, 244, 240", "247, 247, 245", "55, 53, 47"];
 const GG_MARKS = ["0, 122, 255", "10, 132, 255", "0, 64, 221", "64, 156, 255", "236, 236, 236"];
-const results: { look: string; route: string; ok: boolean; problems: string[]; tabs?: number }[] = [];
+const results: { look: string; route: string; ok: boolean; problems: string[]; tabs?: number; cls?: number }[] = [];
+/** Layout shift budget per route (Core Web Vitals "good"). */
+const MAX_CLS = 0.1;
 
 let routes: { name: string; path: string }[] = [];
 
@@ -50,6 +54,88 @@ function watch(page: Page) {
   page.on("console", (m) => m.type() === "error" && problems.push(`console error: ${m.text()}`));
   page.on("response", (r) => r.url().includes("/api/") && r.status() >= 400 && problems.push(`${r.status()} ${new URL(r.url()).pathname}`));
   return problems;
+}
+
+/**
+ * D-113 and D-111, read from the page: controls without an accessible name, and muted text that is
+ * under 4.5:1 (3:1 for large text) on the first opaque background behind it.
+ */
+async function audit(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const out: string[] = [];
+    const skip = (el: Element) => !!el.closest('[data-testid="appearance-settings"] [aria-hidden="true"], iframe, [aria-hidden="true"]');
+    const shown = (el: Element) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+    const clip = (el: Element) => (el.getAttribute("data-testid") ? `[${el.getAttribute("data-testid")}]` : el.outerHTML.slice(0, 120));
+
+    // Accessible names.
+    const referenced = (el: Element) => (el.getAttribute("aria-labelledby") ?? "").split(/\s+/).some((id) => (document.getElementById(id)?.textContent ?? "").trim());
+    const named = (el: Element) => {
+      if ((el.getAttribute("aria-label") ?? "").trim() || (el.getAttribute("title") ?? "").trim() || referenced(el)) return true;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "button" || tag === "a") return (el.textContent ?? "").trim() !== "";
+      const f = el as HTMLInputElement;
+      if (Array.from(f.labels ?? []).some((l) => (l.textContent ?? "").trim())) return true;
+      if (tag === "input" && ["submit", "button", "reset"].includes(f.type) && f.value) return true;
+      return tag === "input" && !!(f.placeholder ?? "").trim();
+    };
+    // The whole page: the top bar, sidebar and bottom bar hold the icon-only buttons.
+    const scope = new Set<Element>(document.body.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea'));
+    scope.forEach((el) => {
+      if (skip(el) || !shown(el) || named(el)) return;
+      out.push(`no accessible name: ${el.tagName.toLowerCase()} ${clip(el)}`);
+    });
+
+    // Muted text contrast. A canvas turns any CSS colour into rgba bytes.
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = 1;
+    const g = cv.getContext("2d", { willReadFrequently: true })!;
+    const rgba = (css: string) => {
+      g.clearRect(0, 0, 1, 1);
+      g.fillStyle = "#000";
+      g.fillStyle = css;
+      g.fillRect(0, 0, 1, 1);
+      const d = g.getImageData(0, 0, 1, 1).data;
+      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+    };
+    const lum = (c: { r: number; g: number; b: number }) => {
+      const f = (v: number) => ((v /= 255) <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+      return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+    };
+    const probe = document.createElement("span");
+    probe.className = "text-muted";
+    (document.querySelector("main") ?? document.body).appendChild(probe);
+    const muted = getComputedStyle(probe).color;
+    probe.remove();
+    let checked = 0;
+    // The page's own content and its dialogs first, then the shell, so the cap never hides the main area.
+    const first = Array.from(document.querySelectorAll("main *, [role=dialog] *"));
+    const rest = Array.from(document.querySelectorAll("body *")).filter((e) => !e.closest("main, [role=dialog]"));
+    for (const el of [...first, ...rest]) {
+      if (checked >= 200) break;
+      if (skip(el) || !shown(el) || el.closest(":disabled, [aria-disabled=true]")) continue;
+      const own = Array.from(el.childNodes).some((n) => n.nodeType === 3 && (n.textContent ?? "").trim() !== "");
+      const cs = getComputedStyle(el);
+      if (!own || cs.color !== muted) continue;
+      let bg: Element | null = el;
+      let back: ReturnType<typeof rgba> | null = null;
+      for (; bg; bg = bg.parentElement) {
+        const c = rgba(getComputedStyle(bg).backgroundColor);
+        if (c.a >= 0.99) { back = c; break; }
+      }
+      if (!back) continue; // nothing opaque behind it (a wallpaper): not measurable here
+      checked++;
+      const fg = rgba(cs.color);
+      const mix = { r: fg.r * fg.a + back.r * (1 - fg.a), g: fg.g * fg.a + back.g * (1 - fg.a), b: fg.b * fg.a + back.b * (1 - fg.a) };
+      const [hi, lo] = [lum(mix), lum(back)].sort((a, b) => b - a);
+      const ratio = (hi + 0.05) / (lo + 0.05);
+      const size = parseFloat(cs.fontSize);
+      const large = size >= 24 || (size >= 18.66 && parseInt(cs.fontWeight) >= 700);
+      if (ratio < (large ? 3 : 4.5)) {
+        out.push(`low contrast ${ratio.toFixed(2)}:1 (${large ? 3 : 4.5} needed) ${el.tagName.toLowerCase()} "${(el.textContent ?? "").trim().slice(0, 30)}" ${cs.color} on ${getComputedStyle(bg!).backgroundColor}`);
+      }
+    }
+    return out;
+  });
 }
 
 /** Elements showing the other design's signature colours, or the wrong type. */
@@ -88,6 +174,18 @@ async function settle(page: Page) {
 
 async function sweep(page: Page, look: Look, withTabs: boolean) {
   const problems = watch(page);
+  // D-113: nothing is fetched from another origin (data:, blob: and the app's own WebSocket are fine).
+  const origin = new URL(BASE_URL).host;
+  const foreign: string[] = [];
+  page.on("request", (r) => {
+    const u = new URL(r.url());
+    if (!["data:", "blob:", "about:"].includes(u.protocol) && u.host !== origin) foreign.push(r.url().slice(0, 200));
+  });
+  // Layout shift from the start of every page load; shifts right after a click or key (hadRecentInput) don't count.
+  await page.addInitScript(() => {
+    (window as any).__cls = 0;
+    new PerformanceObserver((l) => l.getEntries().forEach((e: any) => ((window as any).__cls += e.hadRecentInput ? 0 : e.value))).observe({ type: "layout-shift", buffered: true });
+  });
   await setLook(look);
   await signInPage(page, "OfficeAdmin");
   await page.goto("/");
@@ -96,9 +194,14 @@ async function sweep(page: Page, look: Look, withTabs: boolean) {
   mkdirSync(join(OUT, look.name), { recursive: true });
   for (const r of routes) {
     const before = problems.length;
+    const foreignBefore = foreign.length;
     await page.goto(r.path);
     await settle(page);
     const found = await leaks(page, look.design);
+    const audited = await audit(page);
+    // The route's own load, before any tab is clicked.
+    const cls = Number((await page.evaluate(() => (window as any).__cls as number)).toFixed(4));
+    console.log(`layout shift ${look.name} ${r.path}: ${cls}`);
     let tabs = 0;
     if (withTabs) {
       const list = page.locator("main [role=tab]");
@@ -110,8 +213,8 @@ async function sweep(page: Page, look: Look, withTabs: boolean) {
       }
     }
     await page.screenshot({ path: join(OUT, look.name, `${r.name}.png`) });
-    const pageProblems = [...problems.slice(before), ...found.map((f) => `leak: ${f}`)];
-    results.push({ look: look.name, route: r.path, ok: pageProblems.length === 0, problems: pageProblems, tabs: withTabs ? tabs : undefined });
+    const pageProblems = [...problems.slice(before), ...foreign.slice(foreignBefore).map((u) => `other origin: ${u}`), ...audited, ...found.map((f) => `leak: ${f}`), ...(cls < MAX_CLS ? [] : [`layout shift ${cls} (budget ${MAX_CLS})`])];
+    results.push({ look: look.name, route: r.path, ok: pageProblems.length === 0, problems: pageProblems, tabs: withTabs ? tabs : undefined, cls });
   }
   const failed = results.filter((x) => x.look === look.name && !x.ok);
   expect(failed, JSON.stringify(failed, null, 1)).toEqual([]);
@@ -125,14 +228,28 @@ test.beforeAll(async () => {
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
   const users = await (await ctx.get("/api/users")).json();
   const marco = users.find((u: { username: string }) => u.username === "marco").id;
-  await ctx.put("/api/access", { data: { changes: [{ user_id: marco, access: { granted: ALL_MAINT, revoked: [] } }] } });
+  await ctx.put("/api/access", { data: { changes: [{ user_id: marco, access: { granted: [...ALL_MAINT, "AccessFinancial", "ViewFinancial", "EditFinancial", "ApproveFinancial", "ViewResidential", "ManageResidential", "WorkResidential", "ManageResidentialAlerts",
+    "ViewInfractions", "ViewRepeatInfractions", "ManageInfractionSettings", "ViewInfractionEvidence"], revoked: [] } }] } });
   const items = await (await ctx.get("/api/work-items")).json();
   const area = (await (await ctx.get("/api/estate/map")).json()).areas[0].area.id;
+  // The sample estate includes the synthetic Residential import; open its first zone.
+  const residential = await (await ctx.get("/api/maintenance/residential/overview")).json();
+  const residentialZone = residential.zones.find((z: { id: string | null }) => z.id).id;
+  // A work order id from the API for the :id route (the account holds WorkResidential above).
+  const order = await (await ctx.post("/api/maintenance/residential/work-orders", { data: { zone_id: residentialZone, task_labels: ["Synthetic check"] } })).json();
+  // Phase 12B: an equipment id and a replacement request id from the API (the first live record of the sample).
+  const equipment = (await (await ctx.get("/api/maintenance/residential/equipment?retired=false&limit=1")).json()).items[0];
+  const replacement = await (await ctx.post("/api/maintenance/residential/replacements", { data: { device_id: equipment.id, scope: "Whole", reason: "Synthetic check" } })).json();
+  // Phase 13B: a Financial project id from the API (the account holds ViewFinancial above).
+  const financialProject = (await (await ctx.get("/api/financial/projects")).json()).items[0];
   await ctx.dispose();
   const fixed = [
     "/", "/agenda", "/crew", "/equipment", "/decisions", "/map-studio", "/people", "/assignments", "/personnel", "/workforce", "/operations",
-    "/clinic", "/access", "/settings", "/archive", "/maintenance/dashboard", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
+    "/workforce/dashboard", "/infractions", "/clinic", "/access", "/settings", "/archive", "/maintenance/dashboard", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
     "/maintenance/inspections", "/maintenance/concerns", "/maintenance/work-orders", "/maintenance/equipment-care", "/maintenance/emergency",
+    "/maintenance/residential", "/maintenance/residential/review", "/maintenance/residential/alerts", "/maintenance/residential/work",
+    "/maintenance/residential/plans", "/maintenance/residential/monitoring", "/maintenance/residential/reports",
+    "/maintenance/residential/equipment", "/maintenance/residential/access", "/maintenance/residential/replacements",
   ];
   routes = [
     ...fixed.map((p) => ({ name: p === "/" ? "home" : p.slice(1).replaceAll("/", "-"), path: p })),
@@ -140,8 +257,27 @@ test.beforeAll(async () => {
     { name: "project", path: `/projects/${items[0].id}` },
     { name: "handover", path: `/handover/${items[0].id}` },
     { name: "not-found", path: "/no-such-page" },
+    { name: "infractions-repeat", path: "/infractions?tab=Repeat" },
+    { name: "infractions-settings", path: "/infractions?tab=Settings" },
+    { name: "financial", path: "/financial" },
+    { name: "financial-project", path: `/financial/projects/${financialProject.id}` },
+    { name: "financial-review", path: "/financial/review" },
+    { name: "financial-audit", path: "/financial/audit" },
+    { name: "financial-review-overpaid", path: "/financial/review?kind=Overpaid" },
+    { name: "financial-audit-project", path: `/financial/audit?project=${financialProject.id}` },
+    { name: "residential-access-zone", path: `/maintenance/residential/access?zone=${residentialZone}` },
+    { name: "financial-costing", path: `/financial/projects/${financialProject.id}/costing` },
+    { name: "financial-encode", path: "/financial/encode" },
+    { name: "financial-import", path: "/financial/import" },
+    { name: "residential-items", path: "/maintenance/residential/items?kpi=unverified&zone=unmapped&window=7d" },
+    { name: "residential-zone", path: `/maintenance/residential/zones/${residentialZone}` },
+    { name: "residential-order", path: `/maintenance/residential/work/${order.id}` },
+    { name: "residential-equipment-item", path: `/maintenance/residential/equipment/${equipment.id}` },
+    { name: "residential-replacement", path: `/maintenance/residential/replacements/${replacement.id}` },
   ];
-  expect(routes).toHaveLength(28);
+  // 36 fixed paths + 4 detail pages + 12 routes with ids or query values + 3 query routes (review kind, audit project, access zone) + 2 Infractions tabs.
+  // The Infractions detail, person, statement and print routes need ids that exist only after a case is made; specs 70 and 71 open them in both looks.
+  expect(routes).toHaveLength(57);
 });
 
 test.afterAll(async () => {
@@ -167,6 +303,71 @@ test("every route and every page tab in Golden Gate dark shows no Classic stylin
   test.setTimeout(45 * 60_000);
   const page = await browser.newPage();
   await sweep(page, GG_DARK, true);
+  await page.close();
+});
+
+/** Where Tab is among the topmost dialog's controls (same filter as the app's focus trap). */
+const dialogFocus = (page: Page) =>
+  page.evaluate(() => {
+    const all = document.querySelectorAll("[role=dialog]");
+    const d = all[all.length - 1];
+    if (!d) return { inside: false, index: -1, count: 0 };
+    const f = Array.from(d.querySelectorAll("a[href], button, input, select, textarea, [tabindex]")).filter(
+      (e: any) => !e.disabled && e.type !== "hidden" && e.getAttribute("tabindex") !== "-1" && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden",
+    );
+    return { inside: d.contains(document.activeElement), index: f.indexOf(document.activeElement as Element), count: f.length };
+  });
+
+/** Tab never leaves the open dialog, wraps from the last control to the first, and Shift+Tab from the first lands on the last. */
+async function expectTrapped(page: Page, what: string) {
+  const start = await dialogFocus(page);
+  expect(start.count, `${what} has controls`).toBeGreaterThan(0);
+  for (let i = 0; i < start.count + 2; i++) {
+    await page.keyboard.press("Tab");
+    expect((await dialogFocus(page)).inside, `${what}: Tab ${i + 1} stays inside the dialog`).toBe(true);
+  }
+  // The first control, then back.
+  await page.evaluate(() => {
+    const all = document.querySelectorAll("[role=dialog]");
+    const d = all[all.length - 1];
+    const f = Array.from(d.querySelectorAll("a[href], button, input, select, textarea, [tabindex]")).filter(
+      (e: any) => !e.disabled && e.type !== "hidden" && e.getAttribute("tabindex") !== "-1" && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden",
+    );
+    (f[0] as HTMLElement).focus();
+  });
+  await page.keyboard.press("Shift+Tab");
+  const back = await dialogFocus(page);
+  expect(back, `${what}: Shift+Tab from the first control lands on the last`).toEqual({ inside: true, index: back.count - 1, count: back.count });
+}
+
+test("dialogs keep the keyboard: Tab stays inside, Escape returns focus to what opened them (Classic)", async ({ browser }) => {
+  await setLook(CLASSIC);
+  const page = await browser.newPage();
+  const problems = watch(page);
+  await signInPage(page, "OfficeAdmin");
+  await page.goto("/people");
+  await settle(page);
+  const opener = page.getByTestId("add-person");
+
+  // A Modal: New person.
+  await opener.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[role=dialog]")).toHaveCount(1);
+  await expectTrapped(page, "the New person dialog");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[role=dialog]")).toHaveCount(0);
+  await expect(opener, "Escape returns focus to the New person button").toBeFocused();
+
+  // Quick search (Ctrl+K).
+  await page.keyboard.press("Control+k");
+  await expect(page.getByTestId("quick-search")).toBeVisible();
+  await expect(page.locator("[role=dialog]")).toHaveCount(1);
+  await expectTrapped(page, "quick search");
+  await page.getByTestId("quick-search-input").focus();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("quick-search")).toHaveCount(0);
+  await expect(opener, "Escape returns focus from quick search").toBeFocused();
+  expect(problems).toEqual([]);
   await page.close();
 });
 
@@ -271,6 +472,7 @@ test("switching is instant and keeps everything: no reload, no remount, no data 
   expect(same).toEqual({ main: true, aside: true, reloads: 0 });
   expect(dataRequests, "no data reloaded").toEqual([]);
   expect(otherDownloads, "no stylesheet or asset downloads").toEqual([]);
+  expect(metrics.layout_shift, "nothing moves once a switch has settled").toBeLessThan(MAX_CLS);
   // The typed value is still there.
   await page.getByRole("tab", { name: "General" }).click();
   await expect(page.locator("#t-reset")).toHaveValue("05:45");
@@ -358,4 +560,63 @@ test("the sign-in and first-time setup screens follow the look shown before sign
   expect(problems).toEqual([]);
   await context.close();
   await completeSetup();
+});
+
+test("the Maytungkulin portal and each of its tabs in every look, on desktop and phone", async ({ browser }) => {
+  // Last, on its own sample estate: the test before leaves a fresh installation.
+  resetDatabase();
+  const [FIRST, OWN] = ["first-password-2026", "portal own passphrase 2026"];
+  // A synthetic worker and their linked account, made through the admin API (as spec 39 does).
+  const office = await admin();
+  const made = await office.post("/api/workers", {
+    data: { name: "Design Check Worker", a_number: "99036", phone: "0917 000 3636", trade: "Mason", department: "Job-site Construction",
+      area: "", project_group: "", group_role: "Member", status: "Present", archived: false },
+  });
+  expect(made.ok(), await made.text()).toBeTruthy();
+  const account = await office.post("/api/users", {
+    data: { name: "Design Check Worker", role: "Maytungkulin", phone: "", username: "portal.design", assigned_area_ids: [], is_active: true,
+      initial_password: FIRST, worker_id: (await made.json()).id },
+  });
+  expect(account.ok(), await account.text()).toBeTruthy();
+  await office.dispose();
+  const first = await pwRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${(await signIn("portal.design", FIRST)).token}` } });
+  expect((await first.post("/api/auth/password", { data: { current_password: FIRST, new_password: OWN } })).ok()).toBeTruthy();
+  await first.dispose();
+  const me = await pwRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { authorization: `Bearer ${(await signIn("portal.design", OWN)).token}` } });
+  // Something waiting in each list, so the status pills and the waiting note are drawn too.
+  const tomorrow = new Date(Date.now() + (8 + 24) * 3_600_000).toISOString().slice(0, 10); // tomorrow in Manila (UTC+8)
+  const asked = await me.post("/api/portal/job-orders/requests", { data: { date: tomorrow } });
+  expect(asked.ok(), await asked.text()).toBeTruthy();
+  const change = await me.post("/api/portal/profile-requests", { data: { changes: [{ field: "address", old: "", new: "12 Sample Street" }], reason: "" } });
+  expect(change.ok(), await change.text()).toBeTruthy();
+
+  for (const look of [CLASSIC, GG_LIGHT, GG_DARK]) {
+    expect((await me.put("/api/auth/appearance", { data: { design: look.design, color: look.color, window: "FullScreen" } })).status()).toBe(204);
+    for (const phone of [false, true]) {
+      const context = await browser.newContext({ baseURL: BASE_URL, viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      const problems = watch(page);
+      expect((await page.request.post("/api/auth/login", { data: { username: "portal.design", password: OWN } })).ok()).toBeTruthy();
+      await page.goto("/");
+      await expect(page.getByTestId("portal")).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId("sidebar")).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.dataset.design)).toBe(look.design === "GoldenGate" ? "golden-gate" : "classic");
+      const folder = phone ? `${look.name}-phone` : look.name;
+      mkdirSync(join(OUT, folder), { recursive: true });
+      const found: string[] = [];
+      // Each tab, and something only that tab draws (the waiting request's amber note on My Profile).
+      const tabs = { "My Job Orders": "portal-jo-requests", "My Profile": "portal-waiting", Notices: "portal-notices", Appearance: "appearance-settings" };
+      for (const [tab, shows] of Object.entries(tabs)) {
+        await page.getByTestId(`tab-${tab}`).click();
+        await expect(page.getByTestId(shows)).toBeVisible();
+        for (const l of await leaks(page, look.design)) found.push(`${tab}: ${l}`);
+        await page.screenshot({ path: join(OUT, folder, `portal-${tab.toLowerCase().replaceAll(" ", "-")}.png`), fullPage: true });
+      }
+      const all = [...problems, ...found.map((f) => `leak: ${f}`)];
+      results.push({ look: folder, route: "portal (Maytungkulin)", ok: all.length === 0, problems: all, tabs: Object.keys(tabs).length });
+      expect(all, all.join("\n")).toEqual([]);
+      await context.close();
+    }
+  }
+  await me.dispose();
 });

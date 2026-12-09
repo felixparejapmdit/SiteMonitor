@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
-use shared::{Permission, User, UserRole};
+use shared::{Permission, User};
 use uuid::Uuid;
 
 use crate::auth::{self, LoginThrottle};
@@ -42,9 +42,9 @@ impl CurrentUser {
         }
     }
 
-    /// Site Monitors work only in their assigned zones (and the zones inside them).
+    /// Site Monitors and Office Staff work only in their assigned zones (and the zones inside them).
     pub async fn require_zone(&self, db: &impl ConnectionTrait, area: Uuid) -> Result<(), AppError> {
-        if self.0.role != UserRole::SiteMonitor {
+        if !self.0.role.zone_scoped() {
             return Ok(());
         }
         let parents: HashMap<Uuid, Option<Uuid>> =
@@ -55,6 +55,18 @@ impl CurrentUser {
             Err(AppError::forbidden("You don't have any zones yet. Ask the Office Admin to assign your zones in People."))
         } else {
             Err(AppError::forbidden("That's outside your zones. Ask the Office Admin if you need to work there."))
+        }
+    }
+
+    /// Entry to a workspace: `Some(d)` needs that one; `None` (the map,
+    /// equipment and unclassified work) needs an operational workspace.
+    pub fn require_workspace(&self, domain: Option<shared::Domain>) -> Result<(), AppError> {
+        match domain {
+            Some(d) => self.require(d.permission()),
+            None if !self.0.sees_domain(None) => {
+                Err(AppError::forbidden("You don't have a workspace yet. Ask the Office Admin for the Construction or Maintenance workspace."))
+            }
+            None => Ok(()),
         }
     }
 
@@ -71,7 +83,7 @@ impl CurrentUser {
     pub async fn require_job(&self, db: &impl ConnectionTrait, work_item: Uuid) -> Result<(), AppError> {
         let job = work_item::Entity::find_by_id(work_item).one(db).await?.ok_or_else(|| AppError::not_found("project"))?;
         self.require_domain(job.domain.as_deref().and_then(shared::Domain::parse))?;
-        if self.0.role != UserRole::SiteMonitor {
+        if !self.0.role.zone_scoped() {
             return Ok(());
         }
         self.require_zone(db, job.area_id).await
@@ -91,6 +103,36 @@ impl FromRequestParts<AppState> for CurrentUser {
         let user = auth::user_for_token(&state.db, &token)
             .await?
             .ok_or_else(|| AppError::Unauthorized("Your session has ended. Please sign in again.".into()))?;
-        Ok(CurrentUser(convert::user(user)))
+        Ok(CurrentUser(convert::user(user).ok_or_else(|| convert::unreadable("account"))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::Domain;
+
+    fn staff(permissions: Vec<Permission>) -> CurrentUser {
+        let mut u: User = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "name": "", "role": "OfficeStaff", "phone": "", "username": "", "assigned_area_ids": []
+        }))
+        .unwrap();
+        u.permissions = permissions;
+        CurrentUser(u)
+    }
+
+    #[test]
+    fn staff_need_a_workspace_and_new_records_need_theirs() {
+        let none = staff(vec![]);
+        assert!(matches!(none.require_workspace(None), Err(AppError::Forbidden(_))), "no workspace: denied by default");
+        assert!(none.require_workspace(Some(Domain::Construction)).is_err());
+        let builder = staff(vec![Permission::AccessConstruction]);
+        assert!(builder.require_workspace(None).is_ok(), "shared records need any workspace");
+        assert!(builder.require_workspace(Some(Domain::Construction)).is_ok());
+        assert!(matches!(builder.require_workspace(Some(Domain::Maintenance)), Err(AppError::Forbidden(_))));
+        let finance = staff(vec![Permission::AccessFinancial]);
+        assert!(finance.require_workspace(Some(Domain::Financial)).is_ok());
+        assert!(matches!(finance.require_workspace(None), Err(AppError::Forbidden(_))), "Financial never grants estate map or equipment access");
+        assert!(matches!(finance.require_domain(None), Err(AppError::NotFound(_))), "unclassified operational work is hidden too");
     }
 }

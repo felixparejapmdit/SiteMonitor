@@ -21,6 +21,7 @@ fn icon(d: Domain) -> &'static str {
     match d {
         Domain::Construction => "hard-hat",
         Domain::Maintenance => "wrench",
+        Domain::Financial => "landmark",
     }
 }
 
@@ -47,36 +48,88 @@ pub fn use_workspace_reload() {
         let now = app.current_workspace();
         if now != *seen.peek() {
             seen.set(now);
-            spawn(async move {
-                for scope in SCOPED {
-                    sync::load(app, scope).await;
-                }
-            });
+            spawn(async move { sync::load_many(app, &SCOPED).await });
         }
     });
 }
 
-/// The workspace switcher under the brand. One workspace shows its name only.
+/// The workspace switcher under the brand: a card naming the open workspace, and the list to switch
+/// (open by default; the chevron folds it). A folded sidebar shows icons only. One workspace shows its name only.
 #[component]
 pub fn WorkspaceSwitcher(fold: bool) -> Element {
     let app = use_app();
     let route: Route = use_route();
     let nav = navigator();
+    let mut open = use_signal(|| true);
     if !app.workspaces_on() {
         return rsx! {};
     }
     let allowed = app.current_user.read().as_ref().map(|u| u.workspaces()).unwrap_or_default();
     let current = app.current_workspace();
-    // A project page belongs to one workspace; switching goes to the new workspace's overview.
-    let on_record = matches!(route, Route::Project { .. } | Route::Handover { .. } | Route::Zone { .. });
+    // A project page and the Financial page belong to one workspace: switching away goes to the
+    // new workspace's overview. Shared pages stay, with any unsaved input.
+    let on_record = matches!(route, Route::Project { .. } | Route::Handover { .. } | Route::Zone { .. } | Route::Financial {} | Route::FinancialProject { .. } | Route::FinancialReview { .. } | Route::FinancialImport {});
     rsx! {
         div { class: if fold { "px-2 pt-2 pb-1" } else { "px-3 pt-2 pb-1" }, "data-testid": "workspace-switcher",
             if !fold {
                 p { class: "eyebrow px-1 pb-1", id: "workspace-heading", "Workspace" }
             }
-            if allowed.len() > 1 {
+            if allowed.len() > 1 && !fold {
+                if let Some(d) = current {
+                    button {
+                        r#type: "button",
+                        class: "flex w-full items-center gap-3 rounded-xl border border-line bg-surface p-2.5 text-left hover:bg-hover",
+                        "data-testid": "workspace-card",
+                        "aria-expanded": open(),
+                        "aria-controls": "workspace-list",
+                        title: if open() { "Hide the workspaces" } else { "Show the workspaces" },
+                        onclick: move |_| open.toggle(),
+                        span { class: "chip-on grid h-10 w-10 shrink-0 place-items-center rounded-lg", Icon { name: icon(d), size: 20 } }
+                        span { class: "min-w-0 flex-1",
+                            span { class: "block truncate text-base font-semibold text-ink", "{d.label()}" }
+                            span { class: "pill bg-accent-soft text-accent-ink mt-0.5", "Active" }
+                        }
+                        Icon { name: "chevron-down", size: 16, class: if open() { "text-muted rotate-180 transition-transform".to_string() } else { "text-muted transition-transform".to_string() } }
+                    }
+                }
+                if open() || current.is_none() {
+                    div { id: "workspace-list", class: "mt-1.5 flex flex-col gap-0.5", role: "radiogroup", "aria-label": "Workspace",
+                        for d in allowed.clone() {
+                            button {
+                                key: "{d.as_str()}",
+                                r#type: "button",
+                                role: "radio",
+                                "aria-checked": current == Some(d),
+                                "data-testid": "workspace-{d.as_str()}",
+                                title: "{d.label()} workspace",
+                                class: if current == Some(d) {
+                                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-semibold bg-accent-soft text-accent-ink"
+                                } else {
+                                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-ink hover:bg-hover"
+                                },
+                                onclick: move |_| {
+                                    if current == Some(d) {
+                                        return;
+                                    }
+                                    if d == Domain::Financial {
+                                        nav.push(Route::Financial {});
+                                    } else if on_record {
+                                        nav.push(Route::Home {});
+                                    }
+                                    switch_workspace(app, d);
+                                },
+                                Icon { name: icon(d), size: 18 }
+                                span { class: "flex-1 text-left", "{d.label()}" }
+                                if current == Some(d) {
+                                    span { class: "h-2 w-2 rounded-full bg-accent", "aria-hidden": "true" }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if allowed.len() > 1 {
                 div {
-                    class: if fold { "flex flex-col gap-1" } else { "grid grid-cols-2 gap-1 p-1 rounded-lg border border-line bg-surface" },
+                    class: "flex flex-col gap-1",
                     role: "radiogroup",
                     "aria-label": "Workspace",
                     for d in allowed {
@@ -95,7 +148,9 @@ pub fn WorkspaceSwitcher(fold: bool) -> Element {
                                 if current == Some(d) {
                                     return;
                                 }
-                                if on_record {
+                                if d == Domain::Financial {
+                                    nav.push(Route::Financial {});
+                                } else if on_record {
                                     nav.push(Route::Home {});
                                 }
                                 switch_workspace(app, d);
@@ -159,9 +214,8 @@ pub fn WorkspaceReview() -> Element {
             Ok(_) => {
                 app.success(format!("\u{201c}{}\u{201d} is now in {}", r.title, d.label()));
                 epoch += 1;
-                for scope in SCOPED {
-                    sync::load(app, scope).await;
-                }
+                *crate::views::maint::EPOCH.write() += 1;
+                sync::load_many(app, &SCOPED).await;
             }
             Err(e) => app.error(e.message()),
         }
@@ -197,7 +251,7 @@ pub fn WorkspaceReview() -> Element {
                                 oninput: { let id = r.record_id; move |e: FormEvent| { reasons.write().insert(id, e.value()); } },
                             }
                         }
-                        for d in Domain::ALL {
+                        for d in Domain::OPERATIONAL {
                             button {
                                 key: "{d.as_str()}",
                                 class: "btn-secondary",
@@ -228,6 +282,68 @@ pub fn WorkspaceReview() -> Element {
     }
 }
 
+/// Ambiguous legacy repairs remain visible until an administrator records their category.
+#[component]
+pub fn MaintenanceCategoryReview() -> Element {
+    let app = use_app();
+    let mut epoch = use_signal(|| 0u32);
+    let mut reasons = use_signal(HashMap::<Uuid, String>::new);
+    let mut busy = use_signal(|| false);
+    // The review lives behind the Maintenance gate, which is closed while workspaces are off.
+    let shown = move || app.workspaces_on() && app.is_admin() && app.can(Permission::AccessMaintenance);
+    let rows = use_resource(move || async move {
+        let _ = (epoch(), crate::views::maint::EPOCH());
+        if shown() {
+            api::get::<Vec<shared::maintenance::MaintenanceCategoryReview>>("/maintenance/category-reviews").await.ok()
+        } else {
+            Some(vec![])
+        }
+    });
+    if !shown() {
+        return rsx! {};
+    }
+    rsx! {
+        section { class: "space-y-3", "data-testid": "maintenance-category-review",
+            h3 { class: "font-semibold", "General Maintenance classification" }
+            p { class: "text-sm text-muted", "Routine work and internal maintenance forms are General Maintenance. Confirm the category of these legacy repairs with a reason." }
+            match rows() {
+                None => rsx! { crate::components::ui::Spinner {} },
+                Some(None) => rsx! { p { role: "alert", class: "text-sm text-muted", "The maintenance category review could not be loaded." } },
+                Some(Some(list)) if list.is_empty() => rsx! { p { class: "text-sm text-muted", "No maintenance repairs are waiting for category review." } },
+                Some(Some(list)) => rsx! {
+                    for row in list {
+                        div { key: "{row.record_id}", class: "rounded-lg border border-line p-3 space-y-2", "data-testid": "maintenance-category-review-row",
+                            p { class: "font-medium", "{row.title}" }
+                            p { class: "text-sm text-muted", "{row.reason}" }
+                            input { class: "field", "aria-label": "Reason for classifying {row.title}", placeholder: "Reason for this category", value: reasons().get(&row.record_id).cloned().unwrap_or_default(),
+                                oninput: { let id = row.record_id; move |e| { reasons.write().insert(id, e.value()); } }
+                            }
+                            button { class: "btn-secondary text-sm", disabled: busy(), onclick: move |_| {
+                                let row = row.clone();
+                                async move {
+                                    let reason = reasons.peek().get(&row.record_id).cloned().unwrap_or_default();
+                                    if reason.trim().is_empty() {
+                                        app.error("Write a reason for this category first.");
+                                        return;
+                                    }
+                                    busy.set(true);
+                                    let path = format!("/maintenance/category-reviews/{}/{}", row.table_name, row.record_id);
+                                    let body = serde_json::json!({"category": "General", "reason": reason.trim()});
+                                    match api::send_raw("POST", &path, Some(&body)).await {
+                                        Ok(_) => { app.success("Classified as General Maintenance"); epoch += 1; }
+                                        Err(e) => app.error(e.message()),
+                                    }
+                                    busy.set(false);
+                                }
+                            }, "Confirm General Maintenance" }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// Access → Modules: the workspace split, off until switched on.
 #[component]
 pub fn WorkspacesModule() -> Element {
@@ -252,9 +368,9 @@ pub fn WorkspacesModule() -> Element {
     rsx! {
         div { class: "flex flex-wrap items-center gap-3 border-t border-line pt-3",
             div { class: "flex-1 min-w-[16rem]",
-                p { class: "font-medium", "Construction and Maintenance workspaces" }
+                p { class: "font-medium", "Construction, Maintenance and Financial workspaces" }
                 p { class: "text-sm text-muted",
-                    if on { "On: staff switch between Construction and Maintenance under the Service 5 Management name. Each person sees the workspaces the matrix gives them." } else { "Off: every page shows all work, as before. Records are still classified, and the review list is in Settings → Workspaces." }
+                    if on { "On: each person sees the workspaces the access matrix gives them. Workforce and administration stay shared." } else { "Off: operational pages show all authorized work. Records are still classified, and the review list is in Settings → Workspaces." }
                 }
             }
             button {
