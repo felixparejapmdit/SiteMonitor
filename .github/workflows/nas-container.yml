@@ -133,7 +133,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.99.1"
+      # The database tests read the sample accounts and records (backend/src/routes/maint/residential_assets.rs).
+      - name: Load the synthetic sample into the disposable test database
+        env:
+          DATABASE_URL: ${{ env.SITEMONITOR_TEST_DATABASE_URL }}
+          DATA_KEY_FILE: ${{ runner.temp }}/personnel.key
+        run: cargo run --locked -p backend --bin backend -- reset-sample
       - name: Backend tests, database tests included
+        env:
+          SITEMONITOR_TEST_DATA_KEY_FILE: ${{ runner.temp }}/personnel.key
         run: cargo test --locked -p backend --bin backend
       - name: Route inventory is current; schema and register checkers pass their self-tests
         run: |

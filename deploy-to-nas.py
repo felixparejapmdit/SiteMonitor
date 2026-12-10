@@ -29,6 +29,8 @@ PACKAGE_FILES = (
     "Dockerfile", "docker-compose.yml", ".dockerignore", ".env.nas.example",
     "Cargo.toml", "Cargo.lock", "backend/Cargo.toml", "shared/Cargo.toml",
     "frontend/Cargo.toml", "docker/entrypoint.sh",
+    # Synthetic samples the backend embeds for reset-sample (backend/src/seed.rs); no real data.
+    "backend/tests/fixtures/residential_synthetic.json", "backend/tests/fixtures/bmp_v33_synthetic.json",
 )
 SOURCE_DIRECTORIES = ("backend/src", "shared/src", "frontend/src")
 WEB_EXTENSIONS = {

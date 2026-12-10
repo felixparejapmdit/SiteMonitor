@@ -8,6 +8,10 @@
 !backend/Cargo.toml
 !backend/src/
 !backend/src/**
+!backend/tests/
+!backend/tests/fixtures/
+!backend/tests/fixtures/residential_synthetic.json
+!backend/tests/fixtures/bmp_v33_synthetic.json
 !shared/
 !shared/Cargo.toml
 !shared/src/
