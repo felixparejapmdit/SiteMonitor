@@ -1,7 +1,7 @@
 /**
  * Phase 07: three workspace entries in the existing shell. Financial entry is
  * explicit, never exposes operational records, and adds no financial CRUD.
- * Workforce and Operations stay shared services under their existing grants.
+ * Workforce records and Operations belong to Construction (D-43): the other workspaces leave them out.
  * Synthetic accounts and the guarded, disposable sample database only.
  */
 import { APIRequestContext, Browser, Page, request as pwRequest } from "@playwright/test";
@@ -185,7 +185,7 @@ test("Financial cannot classify or create an operational repair", async () => {
 });
 
 for (const design of ["Classic", "GoldenGate"] as Design[]) {
-  test(`${design}: three entries, remembered Financial selection, and shared Workforce and Operations`, async ({ browser }) => {
+  test(`${design}: three entries, remembered Financial selection, and Workforce and Operations only in Construction`, async ({ browser }) => {
     await remember(three, "Construction");
     const { context, page, problems } = await open(browser, three, design);
     const sidebar = page.getByTestId("sidebar");
@@ -212,10 +212,14 @@ for (const design of ["Classic", "GoldenGate"] as Design[]) {
         await page.setViewportSize(size);
       }
       for (const path of ["/workforce", "/operations"]) {
+        if (domain !== "Construction") {
+          await expect(sidebar.locator(`a[href="${path}"]`), `${domain} leaves ${path} to Construction`).toHaveCount(0);
+          continue;
+        }
         await sidebar.locator(`a[href="${path}"]`).first().click();
         await expect(page).toHaveURL(new RegExp(`${path}$`));
         await ready(page);
-        await expect(sidebar.getByTestId(`workspace-${domain}`), "a shared service keeps the selected workspace").toHaveAttribute("aria-checked", "true");
+        await expect(sidebar.getByTestId("workspace-Construction")).toHaveAttribute("aria-checked", "true");
       }
     }
     await expect.poll(() => lastWorkspace(three)).toBe("Financial");

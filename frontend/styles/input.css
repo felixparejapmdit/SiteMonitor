@@ -76,6 +76,8 @@
   .card-hover { transition: background-color .15s ease, box-shadow .2s ease, border-color .15s ease; }
   .card-hover:hover { box-shadow: 0 1px 3px rgba(15,15,15,.05); background: rgb(var(--c-hover) / .35); }
   /* Floating control on top of a map: crisp white in light, frosted glass in dark. */
+  /* The guide's spotlight: dims everything but the control it points at. */
+  .guide-spot { box-shadow: 0 0 0 9999px rgb(var(--c-scrim) / .45); outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; transition: left .2s ease, top .2s ease, width .2s ease, height .2s ease; }
   .glass { @apply rounded-lg border border-line shadow-float; background: rgb(var(--c-surface) / .92); backdrop-filter: blur(14px) saturate(150%); -webkit-backdrop-filter: blur(14px) saturate(150%); }
   .divider { @apply border-t border-line; }
   .pill { @apply inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap leading-5; }
@@ -125,6 +127,16 @@
   /* ---------- progress ---------- */
   .progress-track { @apply h-1.5 w-full rounded-full bg-hover overflow-hidden; }
   .progress-fill { @apply h-full rounded-full bg-accent; transition: width .6s cubic-bezier(.22,1,.36,1); }
+  /* Where a bar should be by now (only from a real baseline). */
+  .progress-track:has(.progress-planned) { @apply relative; }
+  .progress-planned { @apply absolute top-0 bottom-0 w-0.5 -ml-px bg-ink opacity-60; }
+
+  /* ---------- construction projects list (flat rows, thin bars) ---------- */
+  .project-list { @apply border-y border-line divide-y divide-line; }
+  .project-row { @apply py-3; }
+  .project-row-meta { @apply flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted; }
+  .disclosure-chevron { @apply inline-flex; transition: transform .15s ease; }
+  .disclosure-chevron.open { transform: rotate(90deg); }
 
   /* ---------- skeletons (first load only) ---------- */
   .skeleton { @apply rounded-md bg-hover; animation: shimmer 1.4s ease-in-out infinite; }
@@ -281,7 +293,7 @@
 }
 @keyframes drawerIn { from { transform: translateX(-100%); } to { transform: none; } }
 @keyframes sheetIn { from { transform: translateY(100%); } to { transform: none; } }
-@media (prefers-reduced-motion: reduce) { .drawer-in, .sheet-in { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .drawer-in, .sheet-in { animation: none; } .guide-spot { transition: none; } }
 /* A row held down for the long-press menu (Financial, Phase 16D): a ring that says the press is being counted. */
 @layer components {
   [data-pressing] { @apply ring-2 ring-inset ring-accent; }

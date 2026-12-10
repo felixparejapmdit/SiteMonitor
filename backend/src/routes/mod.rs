@@ -5,6 +5,11 @@ pub mod assets;
 pub mod decisions;
 pub mod estate;
 pub mod financial;
+pub mod construction;
+pub mod construction_daily;
+pub mod materials;
+pub mod construction_schedule;
+pub mod construction_portfolio;
 pub mod infractions;
 pub mod job_orders;
 pub mod manpower;
@@ -150,6 +155,11 @@ pub fn api(state: AppState) -> Router<AppState> {
         .merge(financial::routes().route_layer(middleware::from_fn_with_state(state.clone(), financial::gate)))
         // Infractions & discipline (Phase 22): no workspace gate; every function checks its own permission, default deny
         .merge(infractions::routes())
+        .merge(construction::routes())
+        .merge(construction_portfolio::routes())
+        .merge(construction_daily::routes())
+        .merge(materials::routes())
+        .merge(construction_schedule::routes())
         // Inside the guard, so it knows who is writing.
         .route_layer(middleware::from_fn_with_state(state.clone(), crate::idempotency::layer))
         .route_layer(middleware::from_fn_with_state(state, crate::auth::guard));

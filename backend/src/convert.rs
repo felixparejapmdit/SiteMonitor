@@ -108,10 +108,13 @@ pub fn area(m: spatial_area::Model) -> Option<SpatialArea> {
 }
 
 pub fn work_item(m: work_item::Model) -> Option<WorkItem> {
+    let stream: WorkStream = try_dec(&m.stream)?;
+    // A construction project from before categories (or from an older package) is plain Construction (D1).
+    let category = (stream == WorkStream::CapitalProject).then(|| m.category.as_deref().and_then(try_dec).unwrap_or_default());
     Some(WorkItem {
         id: m.id,
         area_id: m.area_id,
-        stream: try_dec(&m.stream)?,
+        stream,
         title: m.title,
         description: m.description,
         status: try_dec(&m.status)?,
@@ -130,6 +133,9 @@ pub fn work_item(m: work_item::Model) -> Option<WorkItem> {
         before_photo_url: m.before_photo_url,
         after_photo_url: m.after_photo_url,
         domain: m.domain.as_deref().and_then(Domain::parse),
+        version: m.version,
+        category,
+        progress_mode: try_dec(&m.progress_mode).unwrap_or_default(),
     })
 }
 

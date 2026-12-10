@@ -37,6 +37,11 @@ mod m20261223_000032_residential_assets;
 mod m20261224_000033_financial;
 mod m20261225_000034_financial_links;
 mod m20261226_000035_infractions;
+pub mod m20261227_000036_construction_foundation;
+pub mod m20261228_000037_portfolio_prefs;
+pub mod m20261229_000038_construction_reporting;
+pub mod m20261230_000039_construction_materials;
+pub mod m20261231_000040_construction_schedule;
 
 pub struct Migrator;
 
@@ -79,6 +84,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224_000033_financial::Migration),
             Box::new(m20261225_000034_financial_links::Migration),
             Box::new(m20261226_000035_infractions::Migration),
+            Box::new(m20261227_000036_construction_foundation::Migration),
+            Box::new(m20261228_000037_portfolio_prefs::Migration),
+            Box::new(m20261229_000038_construction_reporting::Migration),
+            Box::new(m20261230_000039_construction_materials::Migration),
+            Box::new(m20261231_000040_construction_schedule::Migration),
         ]
     }
 }

@@ -44,6 +44,26 @@ pub enum Route {
         Zone { id: Uuid },
         #[route("/projects/:id")]
         Project { id: Uuid },
+        #[route("/projects/:id/reports/:pid")]
+        ProjectReport { id: Uuid, pid: Uuid },
+        #[route("/construction/projects")]
+        ConstructionProjects {},
+        #[route("/construction/daily")]
+        ConstructionDaily {},
+        #[route("/construction/projects/:id/daily/:date")]
+        ConstructionDay { id: Uuid, date: chrono::NaiveDate },
+        #[route("/construction/projects/:id/daily/:date/form")]
+        ConstructionPaperForm { id: Uuid, date: chrono::NaiveDate },
+        #[route("/construction/reports")]
+        ConstructionReports {},
+        #[route("/construction/materials")]
+        ConstructionMaterials {},
+        #[route("/construction/projects/:id/schedule")]
+        ConstructionSchedule { id: Uuid },
+        #[route("/construction/reports/print/:period/:day")]
+        ConstructionReportsPrint { period: String, day: chrono::NaiveDate },
+        #[route("/construction/publications/:id/print")]
+        ConstructionPublicationPrint { id: Uuid },
         #[route("/handover/:id")]
         Handover { id: Uuid },
         #[route("/agenda")]
@@ -96,6 +116,8 @@ pub enum Route {
         FinancialProject { id: Uuid },
         #[route("/financial/projects/:id/costing")]
         FinancialCosting { id: Uuid },
+        #[route("/financial/open/:section")]
+        FinancialOpen { section: String },
         #[route("/financial/encode?:project")]
         FinancialEncode { project: String },
         #[route("/financial/review?:kind")]
@@ -666,6 +688,16 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             Route::Operations {} => "operations",
             Route::Clinic {} => "clinic",
             Route::Settings {} => "settings",
+            Route::ConstructionProjects {} => views::construction_projects::PAGE,
+            Route::ConstructionMaterials {} => views::construction_materials::PAGE,
+            Route::Infractions { .. } => views::infractions::PAGE,
+            Route::MaintForms {} => views::maint::forms::PAGE,
+            Route::MaintInspections {} => views::maint::inspections::PAGE,
+            Route::MaintEquipmentCare {} => views::maint::assets::PAGE,
+            Route::MaintEmergency {} => views::maint::incidents::PAGE,
+            // Section pages (`views::route_sections`); the key only remembers whether the item is open.
+            Route::Financial {} => "financial",
+            Route::MaintResidential {} => "maint-residential",
             _ => "",
         };
         NavItem { route, label, icon, group, hue, page }
@@ -673,23 +705,28 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
     let mut v = vec![];
     match app.role() {
         Some(_) if app.current_workspace() == Some(Domain::Financial) => {
-            v.push(item(Route::Financial {}, "Overview", "layers", "Financial", Hue::Emerald));
+            v.push(item(Route::Financial {}, "Financial records", "layers", "Financial", Hue::Emerald));
             const SHARED: &str = "Shared services";
             if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
                 v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
             }
+            if views::reads_workforce(app) {
+                v.push(item(Route::Crew {}, "Crew", "hard-hat", SHARED, Hue::Sky));
+            }
             if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
                 v.push(item(Route::Assignments {}, "Assignments", "check", SHARED, Hue::Emerald));
             }
-            // The other workspaces reach the workforce dashboard among the shared services.
-            if app.current_workspace() != Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
-                v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
-            }
-            if !views::page_tabs(app, "workforce").is_empty() {
-                v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
-            }
-            if !views::page_tabs(app, "operations").is_empty() {
-                v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+            // The workforce pages belong to Construction (D-43); only someone without it keeps them here.
+            if !app.can(Permission::AccessConstruction) {
+                if app.can(views::tab_permission("Dashboard")) {
+                    v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
+                }
+                if !views::page_tabs(app, "workforce").is_empty() {
+                    v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
+                }
+                if !views::page_tabs(app, "operations").is_empty() {
+                    v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+                }
             }
             if app.can(Permission::ManageClinic) {
                 v.push(item(Route::Clinic {}, "Clinic ledger", "info", SHARED, Hue::Rose));
@@ -728,15 +765,25 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.current_workspace() == Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
                 v.push(item(Route::WorkforceDashboard {}, "Dashboard", "dashboard", "", Hue::Emerald));
             }
+            // Construction's project list (D4), for people granted construction progress.
+            if app.current_workspace() == Some(Domain::Construction) && app.can(Permission::ViewConstructionProgress) {
+                v.push(item(Route::ConstructionProjects {}, "Projects", "layers", here, Hue::Emerald));
+                v.push(item(Route::ConstructionDaily {}, "Daily updates", "clock", here, Hue::Emerald));
+                v.push(item(Route::ConstructionReports {}, "Reports", "clipboard", here, Hue::Emerald));
+                v.push(item(Route::ConstructionMaterials {}, "Materials", "truck", here, Hue::Emerald));
+            }
+            // Workforce records and Operations belong to Construction (D-43).
+            if app.current_workspace() == Some(Domain::Construction) {
+                if !views::page_tabs(app, "workforce").is_empty() {
+                    v.push(item(Route::Workforce {}, "Workforce records", "layers", here, Hue::Indigo));
+                }
+                if !views::page_tabs(app, "operations").is_empty() {
+                    v.push(item(Route::Operations {}, "Operations", "clock", here, Hue::Blue));
+                }
+            }
             v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", here, Hue::Rose));
             v.push(item(Route::Agenda {}, "Schedule", "calendar", here, Hue::Violet));
             v.push(item(Route::Archive {}, "History", "archive", here, Hue::Stone));
-            if views::reads_workforce(app) {
-                v.push(item(Route::Crew {}, "Crew", "hard-hat", here, Hue::Sky));
-            }
-            if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
-                v.push(item(Route::Assignments {}, "Assignments", "check", here, Hue::Emerald));
-            }
             // Maintenance's own pages, for people with a maintenance permission;
             // Emergency response also for people with only the incident permissions.
             if app.current_workspace() == Some(Domain::Maintenance) {
@@ -748,6 +795,9 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
                     v.push(item(Route::MaintConcerns {}, "Concerns", "alert", here, Hue::Rose));
                     v.push(item(Route::MaintWorkOrders {}, "Work orders", "wrench", here, Hue::Amber));
                     v.push(item(Route::MaintEquipmentCare {}, "Equipment care", "battery", here, Hue::Sky));
+                }
+                if app.can(Permission::ViewResidential) {
+                    v.push(item(Route::MaintResidential {}, "Residential", "home", here, Hue::Teal));
                 }
                 if views::maint::can_see_incidents(app) {
                     v.push(item(Route::MaintEmergency {}, "Emergency response", "shield", here, Hue::Rose));
@@ -761,16 +811,24 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if app.can(Permission::ManageWorkforce) || app.can(Permission::ManageCrew) {
                 v.push(item(Route::Personnel {}, "Personnel", "users", SHARED, Hue::Teal));
             }
-            // Workforce records and Operations are shared across all workspaces.
-            // The other workspaces reach the workforce dashboard among the shared services.
-            if app.current_workspace() != Some(Domain::Construction) && app.can(views::tab_permission("Dashboard")) {
-                v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
+            // Crew and Assignments list every worker, whichever workspace is open.
+            if views::reads_workforce(app) {
+                v.push(item(Route::Crew {}, "Crew", "hard-hat", SHARED, Hue::Sky));
             }
-            if !views::page_tabs(app, "workforce").is_empty() {
-                v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
+            if app.can(Permission::ManageCrew) && !app.can(Permission::ManageWorkforce) {
+                v.push(item(Route::Assignments {}, "Assignments", "check", SHARED, Hue::Emerald));
             }
-            if !views::page_tabs(app, "operations").is_empty() {
-                v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+            // The workforce pages belong to Construction (D-43); only someone without it keeps them here.
+            if app.current_workspace() != Some(Domain::Construction) && !app.can(Permission::AccessConstruction) {
+                if app.can(views::tab_permission("Dashboard")) {
+                    v.push(item(Route::WorkforceDashboard {}, "Workforce dashboard", "dashboard", SHARED, Hue::Emerald));
+                }
+                if !views::page_tabs(app, "workforce").is_empty() {
+                    v.push(item(Route::Workforce {}, "Workforce records", "layers", SHARED, Hue::Indigo));
+                }
+                if !views::page_tabs(app, "operations").is_empty() {
+                    v.push(item(Route::Operations {}, "Operations", "clock", SHARED, Hue::Blue));
+                }
             }
             if app.can(Permission::ManageClinic) {
                 v.push(item(Route::Clinic {}, "Clinic ledger", "info", SHARED, Hue::Rose));
@@ -791,6 +849,12 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
             if !app.lacks_workspace() {
                 if app.can(Permission::ManageMap) {
                     v.push(item(Route::Studio {}, "Map Studio", "pen-tool", ESTATE, Hue::Teal));
+                }
+                if app.can(Permission::ViewConstructionProgress) {
+                    v.push(item(Route::ConstructionProjects {}, "Projects", "layers", ESTATE, Hue::Emerald));
+                    v.push(item(Route::ConstructionDaily {}, "Daily updates", "clock", ESTATE, Hue::Emerald));
+                    v.push(item(Route::ConstructionReports {}, "Reports", "clipboard", ESTATE, Hue::Emerald));
+                    v.push(item(Route::ConstructionMaterials {}, "Materials", "truck", ESTATE, Hue::Emerald));
                 }
                 v.push(item(Route::Decisions {}, if admin { "Issues" } else { "Report" }, "flag", ESTATE, Hue::Rose));
                 v.push(item(Route::Agenda {}, "Schedule", "calendar", ESTATE, Hue::Violet));
@@ -835,12 +899,55 @@ fn nav_for(app: AppState) -> Vec<NavItem> {
     v
 }
 
-fn is_active(current: &Route, target: &Route) -> bool {
-    match (current, target) {
-        (Route::Home {}, Route::Home {}) => true,
-        (Route::Zone { .. } | Route::Project { .. } | Route::Handover { .. }, Route::Home {}) => true,
-        (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+/// The page a detail or print page opens from, so the sidebar lights it up.
+fn section_of(r: &Route) -> Route {
+    match r {
+        Route::Zone { .. } | Route::Project { .. } | Route::ProjectReport { .. } | Route::Handover { .. } => Route::Home {},
+        Route::ConstructionDay { .. } | Route::ConstructionPaperForm { .. } => Route::ConstructionDaily {},
+        Route::ConstructionSchedule { .. } => Route::ConstructionProjects {},
+        Route::ConstructionReportsPrint { .. } | Route::ConstructionPublicationPrint { .. } => Route::ConstructionReports {},
+        Route::InfractionCase { .. }
+        | Route::InfractionStatement { .. }
+        | Route::InfractionPerson { .. }
+        | Route::InfractionPrintCase { .. }
+        | Route::InfractionPrintPerson { .. }
+        | Route::InfractionPrintStatement { .. } => Route::Infractions { tab: String::new() },
+        Route::FinancialProject { .. } | Route::FinancialCosting { .. } => Route::Financial {},
+        Route::MaintResidentialItems { .. } | Route::MaintResidentialZone { .. } => Route::MaintResidential {},
+        Route::MaintResidentialOrder { .. } => Route::MaintResidentialWork {},
+        Route::MaintResidentialEquipmentItem { .. } => Route::MaintResidentialEquipment {},
+        Route::MaintResidentialReplacement { .. } => Route::MaintResidentialReplacements {},
+        r => r.clone(),
     }
+}
+
+/// The sidebar item a section page sits under (`views::route_sections`).
+fn item_of(r: Route) -> Route {
+    match r {
+        Route::FinancialReview { .. } | Route::FinancialAudit { .. } | Route::FinancialEncode { .. } | Route::FinancialImport {} | Route::FinancialOpen { .. } => Route::Financial {},
+        Route::MaintResidentialReview {}
+        | Route::MaintResidentialAlerts {}
+        | Route::MaintResidentialWork {}
+        | Route::MaintResidentialPlans {}
+        | Route::MaintResidentialMonitoring {}
+        | Route::MaintResidentialReports {}
+        | Route::MaintResidentialEquipment {}
+        | Route::MaintResidentialAccess { .. }
+        | Route::MaintResidentialReplacements {} => Route::MaintResidential {},
+        r => r,
+    }
+}
+
+fn same_page(a: &Route, b: &Route) -> bool {
+    match (a, b) {
+        // Ledger, BOQ, Purchases and Costing share one route; each is its own sidebar entry.
+        (Route::FinancialOpen { section: x }, Route::FinancialOpen { section: y }) => x == y,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+fn is_active(current: &Route, target: &Route) -> bool {
+    same_page(&item_of(section_of(current)), target)
 }
 
 #[component]
@@ -907,7 +1014,19 @@ fn Shell() -> Element {
     }
 
     rsx! {
+        components::guide::Guide { routed: true }
+        components::guide::GuideLibrary {}
         div { class: "app-shell min-h-screen flex flex-col", style: "--sidebar-w: {side_w}",
+            a {
+                href: "#main-content",
+                class: "sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[70] focus:px-3 focus:py-2 focus:rounded-md focus:bg-surface focus:text-ink focus:border focus:border-line",
+                "data-testid": "skip-link",
+                onclick: move |e: MouseEvent| {
+                    e.prevent_default();
+                    components::dialog_focus::focus_main();
+                },
+                "Skip to content"
+            }
             if let Some(d) = app.current_workspace() {
                 // The page and its workspace, e.g. "Work orders · Maintenance · SiteMonitor".
                 if let Some(page) = nav.iter().find(|i| i.route == route).map(|i| i.label) {
@@ -960,10 +1079,12 @@ fn Shell() -> Element {
                     if let Some(u) = user.clone() {
                         if fold {
                             div { class: "p-2 mb-2 flex flex-col items-center gap-1", title: "{u.name} · {u.role.label()}",
+                                components::guide::PageGuideButton { compact: true }
                                 Avatar { name: u.name.clone(), size: 34 }
                                 AccountActions { compact: true }
                             }
                         } else {
+                            div { class: "px-2", components::guide::PageGuideButton {} }
                             div { class: "p-2 m-2 rounded-lg border border-line space-y-2",
                                 div { class: "flex items-center gap-2.5 px-1 pt-1",
                                     Avatar { name: u.name.clone(), size: 34 }
@@ -978,7 +1099,7 @@ fn Shell() -> Element {
                     }
                 }
                 // ---------------------------------------------- page
-                main { class: "flex-1 min-w-0",
+                main { id: "main-content", tabindex: "-1", class: "flex-1 min-w-0 focus:outline-none",
                     if app.is_staff() && (pending > 0 || !(app.is_online)()) {
                         OfflineBanner {}
                     }
@@ -992,6 +1113,9 @@ fn Shell() -> Element {
                     }
                     div { class: "w-full px-4 sm:px-6 lg:px-10 pt-6 pb-28 md:pb-16",
                         if user.is_some() {
+                            if matches!(route, Route::Home {}) {
+                                components::guide::GuideOffer {}
+                            }
                             Outlet::<Route> {}
                         } else {
                             components::ui::SkeletonPage {}
@@ -1149,7 +1273,8 @@ fn MobileDrawer(on_close: EventHandler<()>) -> Element {
                                 p { class: "text-xs text-muted", "{u.role.label()}" }
                             }
                         }
-                        AccountActions {}
+                        // The drawer closes first (its focus returns to the menu button), then the library opens.
+                        AccountActions { on_guide: move |_| { on_close.call(()); components::guide::open_user_guide_soon(); } }
                     }
                 }
             }
@@ -1309,6 +1434,7 @@ fn MobileTopBar(menu_open: bool, on_menu: EventHandler<()>) -> Element {
                 p { class: "text-sm font-semibold truncate flex-1", "Service 5 Management" }
                 crate::views::workspaces::WorkspaceChip {}
                 LiveStatus { class: "text-xs text-muted" }
+                components::guide::PageGuideButton { compact: true }
                 button { class: "btn-icon btn-ghost", "aria-label": "Account", "data-testid": "account-menu", onclick: move |_| open.toggle(),
                     Avatar { name: user.as_ref().map(|u| u.name.clone()).unwrap_or_default(), size: 26 }
                 }
@@ -1321,7 +1447,7 @@ fn MobileTopBar(menu_open: bool, on_menu: EventHandler<()>) -> Element {
                             p { class: "text-xs text-muted", "{u.role.label()}" }
                         }
                     }
-                    AccountActions {}
+                    AccountActions { on_guide: move |_| { open.set(false); components::guide::open_user_guide(); } }
                 }
             }
         }
@@ -1404,10 +1530,14 @@ fn group_icon(group: &str) -> &'static str {
 fn SubItem(item: NavItem, active: bool, badge: usize, badge_tone: &'static str, open: bool, on_toggle: EventHandler<()>, #[props(default)] on_navigate: Option<EventHandler<()>>) -> Element {
     let app = use_app();
     let page = item.page;
+    let route: Route = use_route();
+    let here = section_of(&route);
     let tabs = views::page_tabs(app, page);
+    let sections = views::route_sections(app, &item.route);
     let tab = current_tab(page, &tabs);
+    let nested = !tabs.is_empty() || !sections.is_empty();
     let name = if badge > 0 { format!("{}, {badge} new", item.label) } else { item.label.to_string() };
-    let class = match (active, tabs.is_empty()) {
+    let class = match (active, !nested) {
         (true, true) => "nav-sub-link active",
         (true, false) => "nav-sub-link current",
         _ => "nav-sub-link",
@@ -1419,11 +1549,11 @@ fn SubItem(item: NavItem, active: bool, badge: usize, badge_tone: &'static str, 
                 if badge > 0 {
                     span { class: "pill {badge_tone}", "data-testid": "nav-badge", "{badge}" }
                 }
-                if !tabs.is_empty() {
+                if nested {
                     span { class: "w-5 shrink-0" }
                 }
             }
-            if !tabs.is_empty() {
+            if nested {
                 button {
                     class: "nav-chev-btn",
                     "aria-label": if open { format!("Hide the {} sections", item.label) } else { format!("Show the {} sections", item.label) },
@@ -1439,12 +1569,29 @@ fn SubItem(item: NavItem, active: bool, badge: usize, badge_tone: &'static str, 
                                 Link {
                                     to: item.route.clone(),
                                     class: if active && tab == t { "nav-sub-link active" } else { "nav-sub-link" },
+                                    // Named apart from top-level pages of the same name (Paper forms' Inspections tab).
+                                    "aria-label": "{t} tab",
+                                    // Every tab shares the page's address; only the open one is the current page.
+                                    "aria-current": if active && tab == t { "page" } else { "false" },
                                     "data-testid": "nav-tab-{t}",
                                     onclick: move |_| {
                                         PAGE_TABS.write().insert(page, t);
                                         if let Some(h) = on_navigate { h.call(()) }
                                     },
                                     "{t}"
+                                }
+                            }
+                        }
+                        for (label, to) in sections {
+                            li { key: "{label}",
+                                Link {
+                                    class: if same_page(&here, &to) { "nav-sub-link active" } else { "nav-sub-link" },
+                                    "aria-label": "{label} section",
+                                    "aria-current": if same_page(&here, &to) { "page" } else { "false" },
+                                    "data-testid": "nav-section-{label}",
+                                    onclick: move |_| { if let Some(h) = on_navigate { h.call(()) } },
+                                    to,
+                                    "{label}"
                                 }
                             }
                         }
@@ -1472,6 +1619,13 @@ fn Zone(id: Uuid) -> Element {
         return no_workspace();
     }
     rsx! { ZonePage { key: "{id}", id } }
+}
+
+/// A published progress report opened from a project page (D9: the owner reads it here; the server
+/// decides who may).
+#[component]
+fn ProjectReport(id: Uuid, pid: Uuid) -> Element {
+    rsx! { views::construction_daily::PublicationPrintView { id: pid, back: Route::Project { id } } }
 }
 
 #[component]
@@ -1532,6 +1686,63 @@ fn Decisions() -> Element {
         return no_workspace();
     }
     rsx! { StaffOnly { DecisionsView {} } }
+}
+
+/// Construction progress pages need a workspace and the grant (the server refuses them otherwise).
+fn construction_gate() -> Option<Element> {
+    let app = use_app();
+    if app.lacks_workspace() {
+        return Some(no_workspace());
+    }
+    if !app.can(Permission::ViewConstructionProgress) {
+        return Some(rsx! { components::ui::EmptyState { icon: "layers", title: "You can't see construction progress yet", body: "Ask the Office Admin to give you \u{201c}See construction progress\u{201d}." } });
+    }
+    None
+}
+
+#[component]
+fn ConstructionProjects() -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_projects::ConstructionProjectsView {} })
+}
+
+#[component]
+fn ConstructionDaily() -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::DailyUpdatesView {} })
+}
+
+#[component]
+fn ConstructionDay(id: Uuid, date: chrono::NaiveDate) -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::DailyDayView { key: "{id}-{date}", id, date } })
+}
+
+#[component]
+fn ConstructionPaperForm(id: Uuid, date: chrono::NaiveDate) -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::PaperFormView { id, date } })
+}
+
+#[component]
+fn ConstructionSchedule(id: Uuid) -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_schedule::ScheduleView { key: "{id}", id } })
+}
+
+#[component]
+fn ConstructionMaterials() -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_materials::MaterialsView {} })
+}
+
+#[component]
+fn ConstructionReports() -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::ConstructionReportsView {} })
+}
+
+#[component]
+fn ConstructionReportsPrint(period: String, day: chrono::NaiveDate) -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::ReportsPrintView { period: period.clone(), day } })
+}
+
+#[component]
+fn ConstructionPublicationPrint(id: Uuid) -> Element {
+    construction_gate().unwrap_or_else(|| rsx! { views::construction_daily::PublicationPrintView { id } })
 }
 
 #[component]
@@ -1604,6 +1815,11 @@ fn FinancialCosting(id: Uuid) -> Element {
 }
 
 #[component]
+fn FinancialOpen(section: String) -> Element {
+    rsx! { views::financial::OpenSection { section } }
+}
+
+#[component]
 fn FinancialEncode(project: String) -> Element {
     rsx! { views::financial_encode::EncodePage { project } }
 }
@@ -1625,6 +1841,7 @@ fn FinancialImport() -> Element {
 
 #[component]
 fn Workforce() -> Element {
+    views::workspaces::use_construction_entry(use_app());
     if views::page_tabs(use_app(), "workforce").is_empty() {
         return no_access("layers", "workforce records", "Assignments, personnel & project groups");
     }
@@ -1634,6 +1851,7 @@ fn Workforce() -> Element {
 /// The workforce dashboard: counts and birthdays, the paired panels and stale tasks, then the charts.
 #[component]
 fn WorkforceDashboard() -> Element {
+    views::workspaces::use_construction_entry(use_app());
     if !use_app().can(views::tab_permission("Dashboard")) {
         return no_access("dashboard", "the workforce dashboard", "Workforce reports");
     }
@@ -1680,6 +1898,7 @@ fn InfractionPrintStatement(id: Uuid) -> Element {
 
 #[component]
 fn Operations() -> Element {
+    views::workspaces::use_construction_entry(use_app());
     if views::page_tabs(use_app(), "operations").is_empty() {
         return no_access("clock", "operations", "Overnight duty");
     }

@@ -231,6 +231,7 @@ impl Ctx<'_> {
             before_photo_url: Set(before.map(Into::into)),
             after_photo_url: Set(None),
             domain: Set(None),
+            ..Default::default()
         }
         .insert(self.txn)
         .await?;
@@ -844,6 +845,7 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
 
     import_residential_sample(&txn).await?;
     import_financial_sample(&txn).await?;
+    crate::services::construction::sync_all(&txn).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
     txn.commit().await?;
 
     // Finish the gazebo's last phase through the real engine so the 99%

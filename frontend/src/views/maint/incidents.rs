@@ -11,11 +11,13 @@ use uuid::Uuid;
 
 use super::{can_see_incidents, esc, print_foot, print_head, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::{use_app, AppState};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 2] = ["Incidents", "Turnover"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-emergency";
+pub const TABS: [&str; 2] = ["Incidents", "Turnover"];
 
 #[component]
 pub fn EmergencyPage() -> Element {
@@ -25,7 +27,7 @@ pub fn EmergencyPage() -> Element {
 #[component]
 fn EmergencyView() -> Element {
     let app = use_app();
-    let mut tab = use_signal(|| "Incidents");
+    let tab = move || current_tab(PAGE, &TABS);
     if !can_see_incidents(app) {
         return rsx! { EmptyState { icon: "lock", title: "Restricted", body: "Incident records are limited to the people your office named." } };
     }
@@ -38,7 +40,7 @@ fn EmergencyView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Emergency response",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "er-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             if tab() == "Incidents" { IncidentsTab {} } else { TurnoverTab {} }

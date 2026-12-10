@@ -94,6 +94,17 @@ pub enum Permission {
     VerifyTranscriptions,
     PrintInfractions,
     ViewRepeatInfractions,
+    // Construction progress (Phases 26–31): off for everyone until granted, need the Construction
+    // workspace, and never effective for the owner until the published reports are verified (D9).
+    ViewConstructionProgress,
+    RecordDailyProgress,
+    VerifyAccomplishments,
+    PublishProgressReports,
+    ManageConstructionSchedule,
+    ManageMaterials,
+    ManageStock,
+    ApproveVariations,
+    ViewProgressAudit,
 }
 
 use Permission::*;
@@ -120,6 +131,12 @@ pub const INFRACTIONS: [Permission; 10] = [
 /// The IDM permissions a VIP may be granted: reading only. The rest are never effective for the owner.
 pub const INFRACTION_READ: [Permission; 4] = [ViewInfractions, ViewInfractionEvidence, PrintInfractions, ViewRepeatInfractions];
 
+/// Construction progress: denied by default for every role; each needs `AccessConstruction` too.
+pub const CONSTRUCTION_PROGRESS: [Permission; 9] = [
+    ViewConstructionProgress, RecordDailyProgress, VerifyAccomplishments, PublishProgressReports, ManageConstructionSchedule, ManageMaterials,
+    ManageStock, ApproveVariations, ViewProgressAudit,
+];
+
 /// Permissions grouped the way the access matrix shows them.
 pub const GROUPS: &[(&str, &[Permission])] = &[
     ("Projects", &[ManageProjects, UpdateProgress, SignOffProjects]),
@@ -138,10 +155,11 @@ pub const GROUPS: &[(&str, &[Permission])] = &[
     ("Residential", &RESIDENTIAL),
     ("Financial", &FINANCIAL),
     ("Infractions & discipline", &INFRACTIONS),
+    ("Construction progress", &CONSTRUCTION_PROGRESS),
 ];
 
 impl Permission {
-    pub const ALL: [Permission; 62] = [
+    pub const ALL: [Permission; 71] = [
         ManageProjects, UpdateProgress, SignOffProjects, UploadPhotos, ManagePhotoNotes, CommentOnPhotos, ManageCrew,
         OperateEquipment, ManageEquipment, ManageWorkforce, ManageClinic, ViewWorkforceReports, ManageDuty, ManageOvertime, ManageVisitations,
         ManageSignatories, PrintWorkforce, ApproveJobOrders, BackupWorkforce, RaiseIssues, PublishDecisions, AnswerDecisions, ManageSchedule, BookQuietDays,
@@ -150,6 +168,8 @@ impl Permission {
         ManagePlans, RecordReadings, ViewIncidents, ManageIncidents, ViewResidential, ManageResidential, WorkResidential, ManageResidentialAlerts,
         ViewFinancial, EditFinancial, ApproveFinancial, ViewInfractions, RecordInfractions, DecideFindings, ApproveDiscipline,
         ManageInfractionSettings, ViewInfractionEvidence, TranscribeStatements, VerifyTranscriptions, PrintInfractions, ViewRepeatInfractions,
+        ViewConstructionProgress, RecordDailyProgress, VerifyAccomplishments, PublishProgressReports, ManageConstructionSchedule, ManageMaterials,
+        ManageStock, ApproveVariations, ViewProgressAudit,
     ];
 
     pub fn is_maintenance(self) -> bool {
@@ -166,6 +186,10 @@ impl Permission {
 
     pub fn is_infraction(self) -> bool {
         INFRACTIONS.contains(&self)
+    }
+
+    pub fn is_construction_progress(self) -> bool {
+        CONSTRUCTION_PROGRESS.contains(&self)
     }
 
     pub fn label(self) -> &'static str {
@@ -232,6 +256,15 @@ impl Permission {
             VerifyTranscriptions => "Verify transcriptions",
             PrintInfractions => "Print infraction records",
             ViewRepeatInfractions => "See repeat-infraction history",
+            ViewConstructionProgress => "See construction progress",
+            RecordDailyProgress => "Record daily progress",
+            VerifyAccomplishments => "Verify accomplishments",
+            PublishProgressReports => "Publish progress reports",
+            ManageConstructionSchedule => "Plan activities & templates",
+            ManageMaterials => "Plan materials & procurement",
+            ManageStock => "Receive & issue stock",
+            ApproveVariations => "Approve plan changes",
+            ViewProgressAudit => "See the progress audit trail",
         }
     }
 
@@ -299,6 +332,15 @@ impl Permission {
             VerifyTranscriptions => "Mark a transcription as checked against its original, never one you edited last. Not available to the owner.",
             PrintInfractions => "Print a case summary, a person's history or a verified statement, or save them as PDF. Every print is logged.",
             ViewRepeatInfractions => "See how many confirmed infractions each person has in the last 30, 90, 180 and 365 days, and the threshold alerts.",
+            ViewConstructionProgress => "See project plans, activities and their physical, verified and accepted progress, for projects in your reach (and on whose team you are, where a project has a team). Needs the Construction workspace.",
+            RecordDailyProgress => "Record daily quantities, crews, blockers and no-work days for your projects. Not available to the owner.",
+            VerifyAccomplishments => "Verify or reject recorded accomplishments, never ones you recorded yourself. Not available to the owner.",
+            PublishProgressReports => "Publish daily, weekly and monthly progress reports. A published report is never changed, only superseded. Not available to the owner.",
+            ManageConstructionSchedule => "Add and change project activities, weights and templates, and manage project teams. Every change is logged. Not available to the owner.",
+            ManageMaterials => "Plan material requirements and procurement for activities. No prices are shown here; costs stay in Financial. Not available to the owner.",
+            ManageStock => "Receive, inspect, reserve and issue stock in the shared materials ledger. Not available to the owner.",
+            ApproveVariations => "Approve changes to the plan's scope, quantities or baseline, never ones you proposed yourself. Not available to the owner.",
+            ViewProgressAudit => "Read the append-only audit trail of construction progress changes. Not available to the owner.",
         }
     }
 
@@ -366,6 +408,12 @@ impl AccessOverrides {
         if role == UserRole::VipClient {
             out.retain(|p| !p.is_maintenance() && !p.is_residential() && *p != ManageClinic && !matches!(p, EditFinancial | ApproveFinancial));
             out.retain(|p| !p.is_infraction() || INFRACTION_READ.contains(p));
+            // D9: the owner sees construction progress only once published reports are verified (B3).
+            out.retain(|p| !p.is_construction_progress());
+        }
+        // Construction progress needs the Construction workspace as well.
+        if !out.contains(&AccessConstruction) {
+            out.retain(|p| !p.is_construction_progress());
         }
         // Financial records need the Financial workspace as well (D-76).
         if !out.contains(&AccessFinancial) {
@@ -690,7 +738,7 @@ mod tests {
     #[test]
     fn financial_record_permissions_start_off_need_the_workspace_and_have_hard_denials() {
         use super::*;
-        assert_eq!(Permission::ALL.len(), 62, "49 before Phase 13, the three Financial permissions (D-76) and the ten IDM ones (Phase 22)");
+        assert_eq!(Permission::ALL.len(), 71, "49 before Phase 13, three Financial (D-76), ten IDM (Phase 22) and nine Construction progress (Phase 26)");
         for role in UserRole::ALL {
             assert!(FINANCIAL.iter().all(|p| !role_defaults(role).contains(p)), "{role:?} starts without Financial records, Office Admin included (D-44)");
         }
@@ -764,5 +812,23 @@ mod tests {
         assert!(all.effective(UserRole::Maytungkulin).is_empty(), "a Maytungkulin never gets IDM");
         assert!(INFRACTIONS.iter().all(|p| p.is_sensitive()));
         assert_eq!(GROUPS.iter().filter(|(_, g)| g.iter().any(|p| p.is_infraction())).count(), 1);
+    }
+
+    #[test]
+    fn construction_progress_permissions_start_off_need_the_workspace_and_skip_the_owner() {
+        for role in UserRole::ALL {
+            assert!(!role_defaults(role).iter().any(|p| p.is_construction_progress()), "{role:?}: none by default");
+        }
+        let all = AccessOverrides { granted: CONSTRUCTION_PROGRESS.to_vec(), revoked: vec![] };
+        assert_eq!(all.effective(UserRole::OfficeAdmin).iter().filter(|p| p.is_construction_progress()).count(), 9, "the admin holds Construction");
+        assert!(all.effective(UserRole::OfficeStaff).iter().all(|p| !p.is_construction_progress()), "Office Staff without the workspace: none");
+        let with_workspace = AccessOverrides { granted: [CONSTRUCTION_PROGRESS.to_vec(), vec![AccessConstruction]].concat(), revoked: vec![] };
+        assert_eq!(with_workspace.effective(UserRole::OfficeStaff).iter().filter(|p| p.is_construction_progress()).count(), 9);
+        assert!(with_workspace.effective(UserRole::VipClient).iter().all(|p| !p.is_construction_progress()), "D9: none for the owner yet");
+        assert!(with_workspace.effective(UserRole::Maytungkulin).is_empty());
+        let no_workspace = AccessOverrides { granted: CONSTRUCTION_PROGRESS.to_vec(), revoked: vec![AccessConstruction] };
+        assert!(no_workspace.effective(UserRole::OfficeAdmin).iter().all(|p| !p.is_construction_progress()));
+        assert!(!CONSTRUCTION_PROGRESS.contains(&ManageSchedule), "the agenda permission stays separate");
+        assert_eq!(GROUPS.iter().filter(|(_, g)| g.iter().any(|p| p.is_construction_progress())).count(), 1);
     }
 }

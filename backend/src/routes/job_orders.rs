@@ -145,6 +145,11 @@ async fn decide(state: &AppState, user: &CurrentUser, id: Uuid, to: JobOrderStat
     if !approves(user) {
         return Err(AppError::forbidden("Only people who approve job orders can do that."));
     }
+    // Someone who asked can't decide their own request, even if they were given the grant since.
+    let asked: JobOrderRequest = row(&state.db, &format!("{SELECT} WHERE id = $1"), vec![id.into()]).await?.ok_or_else(|| AppError::not_found("request"))?;
+    if asked.requested_by == user.0.id {
+        return Err(AppError::forbidden("Someone other than the person who asked decides a job order request."));
+    }
     let done = state
         .db
         .execute(st(

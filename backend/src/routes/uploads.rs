@@ -4,7 +4,8 @@
 //! What is stored there:
 //! - `photos/<file>`: site and proof photos (`site_photos.image_url`; work
 //!   items, phases and handover reports keep copies of those URLs) and
-//!   field-report photos (`decision_alerts.photo_url`, maintenance concerns too);
+//!   field-report photos (`decision_alerts.photo_url`, maintenance concerns too) and
+//!   daily-update photos (`cp_report_photos.url`, the project's team);
 //! - `maps/<file>`: base map pictures (`base_map_versions.orthographic_image_url`);
 //! - `maps/tiles/<id>/preview.jpg` and `maps/tiles/<id>/<level>/<x>_<y>.jpg`:
 //!   their tiles (`base_map_versions.tiles` `base_url`).
@@ -85,8 +86,9 @@ async fn photo(db: &impl ConnectionTrait, user: &CurrentUser, url: String) -> Ap
     let rows = db
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT work_item_id, NULL::uuid AS report_id FROM site_photos WHERE image_url = $1 \
-             UNION ALL SELECT work_item_id, id FROM decision_alerts WHERE photo_url = $1",
+            "SELECT work_item_id, NULL::uuid AS report_id, false AS daily FROM site_photos WHERE image_url = $1 \
+             UNION ALL SELECT work_item_id, id, false FROM decision_alerts WHERE photo_url = $1 \
+             UNION ALL SELECT work_item_id, NULL, true FROM cp_report_photos WHERE url = $1",
             [url.into()],
         ))
         .await?;
@@ -95,6 +97,9 @@ async fn photo(db: &impl ConnectionTrait, user: &CurrentUser, url: String) -> Ap
         let job: Option<Uuid> = row.try_get("", "work_item_id")?;
         let verdict = match row.try_get::<Option<Uuid>>("", "report_id")? {
             Some(report) => report_photo(db, user, report).await,
+            None if row.try_get::<bool>("", "daily")? => {
+                crate::services::construction::require_project(db, user, job.unwrap_or_default(), shared::construction::ProjectRole::Viewer).await.map(|_| ())
+            }
             None => project_workspace(db, user, job.unwrap_or_default()).await,
         };
         match verdict {

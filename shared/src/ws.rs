@@ -31,13 +31,15 @@ pub enum DataScope {
     Financial,
     /// Infraction cases (IDM); only sent to accounts that can see them, and never with content.
     Infractions,
+    /// Construction progress plans, teams and audit; only sent to accounts that can see them.
+    Construction,
 }
 
 impl DataScope {
     /// Every scope: what a reset, restore or reconnect refreshes.
-    pub const ALL: [DataScope; 14] = {
+    pub const ALL: [DataScope; 15] = {
         use DataScope::*;
-        [Map, WorkItems, Assets, Decisions, Agenda, Notifications, Photos, Users, Settings, Workforce, Maintenance, JobOrders, Financial, Infractions]
+        [Map, WorkItems, Assets, Decisions, Agenda, Notifications, Photos, Users, Settings, Workforce, Maintenance, JobOrders, Financial, Infractions, Construction]
     };
 }
 
@@ -63,6 +65,7 @@ mod scope_tests {
             DataScope::JobOrders => 11,
             DataScope::Financial => 12,
             DataScope::Infractions => 13,
+            DataScope::Construction => 14,
         };
         let found: Vec<usize> = DataScope::ALL.iter().map(|&s| index(s)).collect();
         assert_eq!(found, (0..DataScope::ALL.len()).collect::<Vec<_>>());

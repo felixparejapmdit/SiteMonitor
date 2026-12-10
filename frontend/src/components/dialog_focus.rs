@@ -39,6 +39,11 @@ extern "C" {
     fn dialog_trap(shift: bool) -> bool;
 }
 
+/// The skip link: focus the page's main area (no hash change, so the router never sees it).
+pub fn focus_main() {
+    dialog_restore(&JsValue::NULL);
+}
+
 /// Call once at the top of a dialog component: remembers the focused element now, restores it when the dialog unmounts.
 pub fn use_dialog_focus() {
     let opener = use_hook(dialog_remember);

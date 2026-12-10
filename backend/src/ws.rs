@@ -52,6 +52,8 @@ fn hears(u: &User, scope: DataScope) -> bool {
         DataScope::Financial => u.can(Permission::AccessFinancial),
         // Only a refresh signal, never content; a VIP holding the reading grant hears it, a Maytungkulin never (returned above).
         DataScope::Infractions => u.can(Permission::ViewInfractions),
+        // As `services::construction::require_project`: the reading grant (which needs the Construction workspace).
+        DataScope::Construction => u.can(Permission::ViewConstructionProgress),
         DataScope::Maintenance => staff && u.can(Permission::AccessMaintenance) && u.permissions.iter().any(|p| p.is_maintenance() || p.is_residential()),
         // As `routes::job_orders`: people who print job orders or approve them.
         DataScope::JobOrders => {
@@ -276,6 +278,12 @@ mod tests {
         let mut worker = person(UserRole::Maytungkulin);
         worker.permissions = shared::Permission::ALL.to_vec();
         assert!(!hears(&worker, DataScope::Infractions), "a Maytungkulin never does");
+        assert!(!hears(&worker, DataScope::Construction));
+        let mut builder = admin.clone();
+        builder.permissions = vec![Permission::AccessConstruction];
+        assert!(!hears(&builder, DataScope::Construction), "the workspace alone hears no progress records");
+        builder.permissions = vec![Permission::AccessConstruction, Permission::ViewConstructionProgress];
+        assert!(hears(&builder, DataScope::Construction));
     }
 
     #[test]

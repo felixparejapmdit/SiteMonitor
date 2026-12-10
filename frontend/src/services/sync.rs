@@ -13,10 +13,13 @@ use crate::services::offline_queue::{self, OfflineMutation};
 use crate::state::{AppState, ToastTone};
 use crate::util;
 
-pub const ALL_SCOPES: [DataScope; 14] = DataScope::ALL;
+pub const ALL_SCOPES: [DataScope; 15] = DataScope::ALL;
 
 /// Bumped when infraction cases change; the IDM pages refetch on it. Nothing of a case is cached here.
 pub static INFRACTIONS_EPOCH: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Bumped when construction plans, teams or templates change; the progress pages refetch on it.
+pub static CONSTRUCTION_EPOCH: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// What an account loads, and refreshes when it reconnects. The server refuses the rest:
 /// a Maytungkulin's portal reads only its own notices, and hears Workforce only to refetch
@@ -29,6 +32,7 @@ pub fn scopes_for(user: Option<&shared::User>) -> Vec<DataScope> {
     ALL_SCOPES.into_iter().filter(|scope| match scope {
         DataScope::Financial => u.can(shared::Permission::AccessFinancial),
         DataScope::Infractions => u.can(shared::Permission::ViewInfractions),
+        DataScope::Construction => u.can(shared::Permission::ViewConstructionProgress),
         DataScope::Map | DataScope::Assets => u.sees_domain(None),
         _ => true,
     }).collect()
@@ -131,6 +135,9 @@ pub async fn load(app: AppState, scope: DataScope) {
         }
         DataScope::Infractions => {
             *INFRACTIONS_EPOCH.write() += 1;
+        }
+        DataScope::Construction => {
+            *CONSTRUCTION_EPOCH.write() += 1;
         }
         DataScope::Workforce => {
             // The portal refetches on REFRESH; a Maytungkulin reads no workforce lists.
@@ -447,7 +454,7 @@ mod tests {
 
     #[test]
     fn each_account_loads_only_what_the_server_gives_it() {
-        let all: Vec<_> = ALL_SCOPES.into_iter().filter(|s| !matches!(s, DataScope::Financial | DataScope::Infractions)).collect();
+        let all: Vec<_> = ALL_SCOPES.into_iter().filter(|s| !matches!(s, DataScope::Financial | DataScope::Infractions | DataScope::Construction)).collect();
         assert_eq!(scopes_for(None), ALL_SCOPES.to_vec(), "before sign-in, start_session passes the list itself");
         for role in [UserRole::VipClient, UserRole::OfficeAdmin, UserRole::SiteMonitor] {
             assert_eq!(scopes_for(Some(&person(role, vec![], vec![]))), all, "{role:?} keeps everything");

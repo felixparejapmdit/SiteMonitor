@@ -104,7 +104,7 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 - **Print & export:** family roster (cards or table), table, CV / biodata.
 
 ### Workforce records tabs
-- **Dashboard** (its own page since 2026-12-08: "Dashboard" right after Overview in Construction's sidebar, "Workforce dashboard" in Shared services elsewhere):
+- **Dashboard** (its own page since 2026-12-08: "Dashboard" right after Overview in Construction's sidebar, opened from the other workspaces it switches to Construction, D-43):
   - Total active, present on site, absent and on pass.
   - Birthday Celebrants of the next 7 days, in one row with photos.
   - Frequent Absentees (with contacts and leaders) beside **Tonight's Duty Roster** (2 columns, previous / today / next night).
@@ -163,6 +163,10 @@ Five Service 5 screens run inside SiteMonitor: Departments, Overnight Duty, OT C
 ## 6. Navigation and usability
 
 - Sidebar with categories that fold to an icon strip. Tabs appear as sidebar sub-items.
+- **Guide (added 2026-12-10):** a short walkthrough built from each person's own permissions, offered once on the overview (and the Maytungkulin portal) and replayed any time with the **User Guide** button beside "Change password" (labelled in the sidebar, the phone menu and the portal; the folded sidebar keeps its map icon with the same name). It spotlights the real controls with Next, Back, Skip, Close, a step count and dots; arrow keys move, Escape closes and focus returns to where it was. A control that isn't on screen (not granted, nothing waiting, hidden on a phone) is skipped. It only opens pages and tabs: it saves no records and decides nothing. The one thing that can change is the remembered workspace: a step on Workforce or Operations opens Construction, as opening those pages always does (D-43). Finished or set aside is remembered per account on that device.
+- **Page guides and the User Guide library (added 2026-12-11):** every page has a **Page guide** button (above the account in the sidebar; an icon in the folded sidebar and the phone top bar) that runs a tour of that page's own controls and tabs, with the same spotlight, keys and rules as the Guide. **User Guide** opens a library: Getting started, then every page guide of the open workspace plus the shared and administration pages, grouped as in the sidebar, with a search, a Done mark for finished guides and Start (which opens the page first). Record pages (a project, a zone, a work order) say which page to open them from. Guides have an id and a version; a new version shows as not done. Print and report pages have no guide. The Maytungkulin portal keeps the Getting started tour only. One registry (`frontend/src/components/tutorials.rs`) maps every route, so a new route cannot build without a decision on its guide.
+  - Encoders: workspaces, Job Orders (J), Create Job Order, Today/Tomorrow, Update Worker Info, print approval requests. Approvers: the waiting count, the approval queue, direct printing, personal information changes. Maytungkulin: their own job orders, requests and profile, and that sensitive changes wait for approval. VIP: their projects, published reports, Financial (read-only).
+- **Encoder quick actions (ManageWorkforce):** "+ Create Job Order" opens the encoder's group slip with the cursor in its first field (the same slip, validation and print approval as before); "Update Worker Info" finds anyone by name, A#, trade or group and opens the Personnel editor. Each encoder row has Edit info, and its name opens the same editor; Personnel rows have Edit info and a clickable name and A#.
 - **Quick search (Ctrl+K / ⌘K)** on every page, including the Service 5 screens: pages, tabs and people (by name, A#, trade or group).
 - **Phones:** bottom bar with four pages plus More, and a slide-out menu. Desktop, tablet and phone layouts are all tested.
 - **PWA:** install to the home screen and work offline. Saves made offline are queued and sent when the signal returns; the queue is encrypted on HTTPS or localhost.
@@ -212,7 +216,9 @@ The admin can run any job on demand through `POST /api/admin/jobs/{job}/run`.
 
 ## 11. Construction and Maintenance workspaces (added 2026-12-02, branch `feature/workspaces`)
 
-Switched on in **Access > Modules** (off by default; while off, everything above is unchanged). Each person sees the workspaces they're allowed and switches between them; Construction keeps every page, report and job listed above. Workforce records and Operations belong to Construction: Maintenance's sidebar and quick search leave them out, a link to either opens Construction, and switching to Maintenance from either goes to the overview.
+Switched on in **Access > Modules** (off by default; while off, everything above is unchanged). Each person sees the workspaces they're allowed and switches between them; Construction keeps every page, report and job listed above. Workforce records, Operations and the workforce dashboard belong to Construction (D-43): Maintenance's and Financial's sidebars and quick search leave them out, a link to one opens Construction, and switching away from one goes to the overview. Someone without the Construction workspace finds them under Shared services.
+
+Financial's sidebar lists Overview, Ledger, BOQ, Purchases, Costing, Review and Audit, plus Encode receipts and Import for those who may record. Ledger, BOQ, Purchases and Costing open a project at that page: the only active project straight away, a choice (last-opened first) when there are several, and the overview's New project and Import a backup when there are none.
 
 | Maintenance page | What it does |
 |---|---|

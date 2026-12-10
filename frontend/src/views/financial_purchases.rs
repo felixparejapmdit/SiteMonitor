@@ -181,16 +181,8 @@ fn plain(c: Cents) -> String {
     format!("{}{}.{:02}", if c.0 < 0 { "-" } else { "" }, c.0.unsigned_abs() / 100, c.0.unsigned_abs() % 100)
 }
 
-/// One CSV cell: a spreadsheet would run a text that starts with `=`, `+`, `-`, `@`, a tab or a carriage return as a formula,
-/// so such a text gets a leading `'`; then RFC 4180 quoting for commas, quotes and line breaks.
-fn csv_cell(text: &str) -> String {
-    let guarded = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.to_string() };
-    if guarded.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", guarded.replace('"', "\"\""))
-    } else {
-        guarded
-    }
-}
+/// One CSV cell, formula-guarded and quoted (shared with the construction plan file).
+use shared::csv::cell as csv_cell;
 
 /// The selected purchases as CSV text: a UTF-8 byte order mark (so Excel reads it as UTF-8), the header, one line each, CRLF between lines.
 /// Every figure is the row's own (the engine's) or the engine's split of what was paid; nothing is added up here.

@@ -6,9 +6,9 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{Duration, Local};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
-use shared::labels::{displayed_progress, weighted_progress};
 use shared::ws::DataScope;
 use shared::api::*;
 use shared::*;
@@ -20,6 +20,7 @@ use crate::entities::{
     site_photo, timeline_event_record, work_item,
 };
 use crate::error::{AppError, AppResult};
+use crate::services::construction::{self, st};
 use crate::services::{all_areas, financial_links as links, log_timeline, media, progress, subtree_ids};
 use crate::state::{AppState, CurrentUser};
 
@@ -276,7 +277,8 @@ pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): 
         .filter(project_phase::Column::IsCompleted.eq(true))
         .count(&txn)
         .await?;
-    if row.calculated_progress > 0 || photos > 0 || reports > 0 || done > 0 {
+    let recorded = recorded_work(&txn, "work_item_id = $1", id).await?;
+    if row.calculated_progress > 0 || photos > 0 || reports > 0 || done > 0 || recorded > 0 {
         return Err(AppError::bad("This project already has progress, photos or reports, so it can't be deleted. Cancel it instead — it stays in History."));
     }
     // Crew once moved from this job keeps its history; it just no longer points here.
@@ -370,6 +372,14 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
     if capital {
         check_phases(&req.phases)?;
     }
+    let category = category_for(capital, req.category, None)?;
+    if req.template_id.is_some() {
+        if !capital {
+            return Err(AppError::bad("Only construction projects start from a template."));
+        }
+        // It writes a plan, so it needs the planning permission as well as ManageProjects.
+        user.require(Permission::ManageConstructionSchedule)?;
+    }
     let domain = Domain::for_stream(req.stream).or(req.domain);
     // Its workspace (or, for a repair not yet classified, any workspace) and a zone of this person's.
     user.require_workspace(domain)?;
@@ -391,14 +401,18 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
         before_photo_url: Set(None),
         after_photo_url: Set(None),
         domain: Set(domain.clone()),
+        category: Set(category.map(|c| enc(&c))),
         ..Default::default()
     };
     set_personnel(&mut a, &req.personnel);
     a.insert(&txn).await?;
     if capital {
+        let mut made = Vec::new();
         for (i, p) in req.phases.iter().enumerate() {
+            let phase_id = Uuid::new_v4();
+            made.push((phase_id, p.phase_name.trim().to_string(), p.weight_percentage));
             project_phase::ActiveModel {
-                id: Set(Uuid::new_v4()),
+                id: Set(phase_id),
                 work_item_id: Set(id),
                 phase_name: Set(p.phase_name.trim().into()),
                 order_index: Set(i as i32 + 1),
@@ -409,6 +423,10 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(req):
             }
             .insert(&txn)
             .await?;
+        }
+        construction::sync_project(&txn, id).await?;
+        if let Some(template) = req.template_id {
+            construction::apply_template(&txn, user.0.id, id, template, &made).await?;
         }
         estate_agenda_item::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -452,9 +470,15 @@ pub async fn update(
 ) -> AppResult<Json<WorkItem>> {
     user.require(Permission::ManageProjects)?;
     user.require_job(&state.db, id).await?;
-    let row = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    let current = convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?;
     let title = check_form(&state, &req).await?;
+    // Read and compare under the row lock: two saves of the same project run one after the other, and
+    // a save made from an older copy is refused (a client that sends no version is still serialised here).
+    let txn = state.db.begin().await?;
+    let row = WorkItems::find_by_id(id).lock_exclusive().one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
+    if req.version.is_some_and(|v| v != row.version) {
+        return Err(AppError::Conflict("This project was changed by someone else. Reload it and try again.".into()));
+    }
+    let current = convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?;
     if req.area_id != current.area_id {
         user.require_zone(&state.db, req.area_id).await?;
     }
@@ -466,9 +490,8 @@ pub async fn update(
     if !locked && !HAND_PICKED.contains(&req.status) {
         return Err(AppError::bad("Choose Planning, In progress or Paused."));
     }
-    let txn = state.db.begin().await?;
+    let category = category_for(current.stream == WorkStream::CapitalProject, req.category, current.category)?;
     let mut notes: Vec<String> = Vec::new();
-    let mut progress = current.calculated_progress;
 
     if current.stream == WorkStream::CapitalProject && !locked {
         check_phases(&req.phases)?;
@@ -485,6 +508,11 @@ pub async fn update(
         let removed: Vec<&ProjectPhase> = existing.iter().filter(|e| !req.phases.iter().any(|p| p.id == Some(e.id))).collect();
         if let Some(done) = removed.iter().find(|e| e.is_completed) {
             return Err(AppError::bad(format!("\u{201c}{}\u{201d} is already finished, so it can't be removed.", done.phase_name)));
+        }
+        for r in &removed {
+            if recorded_work(&txn, "activity_id IN (SELECT id FROM cp_activities WHERE phase_id = $1)", r.id).await? > 0 {
+                return Err(AppError::bad(format!("\u{201c}{}\u{201d} has recorded work, so it can't be removed.", r.phase_name)));
+            }
         }
         let after: Vec<ProjectPhase> = req
             .phases
@@ -529,7 +557,8 @@ pub async fn update(
                     model.insert(&txn).await?;
                 }
             }
-            progress = displayed_progress(weighted_progress(&after), false);
+            construction::sync_project(&txn, id).await?;
+            let progress = construction::recalc(&txn, id).await?;
             notes.push(format!("updated the phases ({} in total); progress is now {progress}%.", after.len()));
         }
     }
@@ -551,7 +580,7 @@ pub async fn update(
     a.title = Set(title.clone());
     a.description = Set(req.description.trim().into());
     a.status = Set(enc(&status));
-    a.calculated_progress = Set(progress as i32);
+    a.category = Set(category.map(|c| enc(&c)));
     a.current_target_deadline = Set(req.target_deadline);
     set_personnel(&mut a, &req.personnel);
     a.update(&txn).await?;
@@ -578,6 +607,25 @@ pub async fn update(
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Agenda]).await;
     let saved = WorkItems::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
     Ok(Json(convert::work_item(saved).ok_or_else(|| convert::unreadable("project"))?))
+}
+
+/// A project's category (D1): construction projects only; `None` keeps the current one (new: Construction).
+fn category_for(
+    capital: bool,
+    wanted: Option<shared::construction::ProjectCategory>,
+    current: Option<shared::construction::ProjectCategory>,
+) -> AppResult<Option<shared::construction::ProjectCategory>> {
+    match (capital, wanted) {
+        (true, w) => Ok(Some(w.or(current).unwrap_or_default())),
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(AppError::bad("Only construction projects have a category.")),
+    }
+}
+
+/// Accomplishments matching `filter` (one `$1`): recorded work is never deleted with its project or phase.
+async fn recorded_work<C: ConnectionTrait>(db: &C, filter: &str, id: Uuid) -> AppResult<i64> {
+    let row = db.query_one(st(&format!("SELECT count(*) AS n FROM cp_accomplishments WHERE {filter}"), vec![id.into()])).await?;
+    Ok(row.map(|r| r.try_get::<i64>("", "n")).transpose()?.unwrap_or(0))
 }
 
 #[cfg(test)]

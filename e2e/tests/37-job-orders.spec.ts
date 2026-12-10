@@ -118,6 +118,13 @@ test("a rejected batch stays unprintable; the server holds to who may decide", a
   expect((await (await jun.post("/api/job-orders/requests", { data: batch })).json()).id, "asking again returns the same request").toBe(r.id);
 
   expect((await jun.post(`/api/job-orders/requests/${r.id}/approve`)).status(), "no approving your own").toBe(403);
+  // Given the grant afterwards, she still can't decide her own request (B6).
+  const access = (granted: string[]) => admin.put("/api/access", { data: { changes: [{ user_id: r.requested_by, access: { granted, revoked: [] } }] } });
+  expect((await access(["PrintWorkforce", "ApproveJobOrders"])).ok()).toBeTruthy();
+  const own = await jun.post(`/api/job-orders/requests/${r.id}/approve`);
+  expect(own.status(), "not even with the grant").toBe(403);
+  expect(await own.text()).toContain("Someone other than the person who asked");
+  expect((await access(["PrintWorkforce"])).ok(), "back to printing only (beforeAll)").toBeTruthy();
   expect((await ana.get("/api/job-orders")).status(), "no print permission").toBe(403);
   expect((await vip.get("/api/job-orders")).status()).toBe(403);
   expect((await vip.post("/api/job-orders/requests", { data: batch })).status()).toBe(403);

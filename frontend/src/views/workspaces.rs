@@ -38,6 +38,28 @@ pub fn switch_workspace(app: AppState, d: Domain) {
     });
 }
 
+/// Workforce records, Operations and the workforce dashboard belong to Construction (D-43):
+/// opening one switches to it, and leaving Construction leaves the page. Someone without
+/// Construction keeps them where they are, under their own grants.
+pub fn use_construction_entry(app: AppState) {
+    let nav = use_navigator();
+    let mut arrived = use_signal(|| false);
+    use_effect(move || {
+        let current = app.current_workspace();
+        if !app.workspaces_on() || !app.can(Permission::AccessConstruction) {
+            return;
+        }
+        if !*arrived.peek() {
+            arrived.set(true);
+            if current != Some(Domain::Construction) {
+                switch_workspace(app, Domain::Construction);
+            }
+        } else if current.is_some() && current != Some(Domain::Construction) {
+            nav.replace(Route::Home {});
+        }
+    });
+}
+
 /// Reloads the workspace's lists whenever the open workspace really changes:
 /// a switch, the module switched on or off, or the settings arriving after the
 /// first (unscoped) load at sign-in.
@@ -66,9 +88,22 @@ pub fn WorkspaceSwitcher(fold: bool) -> Element {
     }
     let allowed = app.current_user.read().as_ref().map(|u| u.workspaces()).unwrap_or_default();
     let current = app.current_workspace();
-    // A project page and the Financial page belong to one workspace: switching away goes to the
-    // new workspace's overview. Shared pages stay, with any unsaved input.
-    let on_record = matches!(route, Route::Project { .. } | Route::Handover { .. } | Route::Zone { .. } | Route::Financial {} | Route::FinancialProject { .. } | Route::FinancialReview { .. } | Route::FinancialImport {});
+    // A project page, the Financial page and Construction's workforce pages belong to one workspace:
+    // switching away goes to the new workspace's overview. Shared pages stay, with any unsaved input.
+    let on_record = matches!(
+        route,
+        Route::Project { .. }
+            | Route::Handover { .. }
+            | Route::Zone { .. }
+            | Route::Financial {}
+            | Route::FinancialProject { .. }
+            | Route::FinancialReview { .. }
+            | Route::FinancialImport {}
+            | Route::FinancialOpen { .. }
+            | Route::Workforce {}
+            | Route::WorkforceDashboard {}
+            | Route::Operations {}
+    );
     rsx! {
         div { class: if fold { "px-2 pt-2 pb-1" } else { "px-3 pt-2 pb-1" }, "data-testid": "workspace-switcher",
             if !fold {

@@ -440,6 +440,14 @@ pub struct WorkItem {
     /// Construction or Maintenance; `None` while awaiting admin review.
     #[serde(default)]
     pub domain: Option<Domain>,
+    /// Bumped by the database on every change; a save that names an older one is refused.
+    #[serde(default)]
+    pub version: i32,
+    /// Construction projects only (D1); `None` for tasks and repairs.
+    #[serde(default)]
+    pub category: Option<crate::construction::ProjectCategory>,
+    #[serde(default)]
+    pub progress_mode: crate::construction::ProgressMode,
 }
 
 // ---------------------------------------------------------------------------

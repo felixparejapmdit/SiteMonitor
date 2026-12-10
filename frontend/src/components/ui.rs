@@ -79,6 +79,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "battery" => &["M3 8h15v8H3z", "M21 11v2", "M6 11v2"],
         "sparkles" => &["M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z", "M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"],
         "search" => &["M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z", "M20 20l-4-4"],
+        "star" => &["M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9L12 3.5z"],
         "move" => &["M12 3v18", "M3 12h18", "M9 6l3-3 3 3", "M9 18l3 3 3-3", "M6 9l-3 3 3 3", "M18 9l3 3-3 3"],
         "link" => &["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
         "unlink" => &["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7", "M4 4l16 16"],
@@ -132,8 +133,16 @@ pub fn Pill(tone: Tone, #[props(into)] text: String, #[props(default)] dot: bool
     }
 }
 
+/// A thin bar. `label` names it for screen readers; `planned` draws where it should be by now — pass it
+/// only from a real baseline (none exists before Phase 30), never an estimate.
 #[component]
-pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(default)] live: bool) -> Element {
+pub fn ProgressBar(
+    value: u8,
+    #[props(default)] tone: Option<Tone>,
+    #[props(default)] live: bool,
+    #[props(default)] planned: Option<u8>,
+    #[props(default, into)] label: String,
+) -> Element {
     let color = match tone {
         Some(Tone::Amber) => " progress-amber",
         Some(Tone::Green) => " progress-green",
@@ -147,7 +156,30 @@ pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(defa
             "aria-valuenow": "{value}",
             "aria-valuemin": "0",
             "aria-valuemax": "100",
+            "aria-label": if !label.is_empty() { "{label}" },
             div { class: if live { "progress-fill progress-live{color}" } else { "progress-fill{color}" }, style: "width:{value}%" }
+            if let Some(p) = planned {
+                div { class: "progress-planned", "aria-hidden": "true", style: "left:{p.min(100)}%" }
+            }
+        }
+    }
+}
+
+/// The open/close button of a row that expands in place. Kept apart from the row's own link, so
+/// opening the details never navigates; `controls` is the id of the region it shows.
+#[component]
+pub fn Disclosure(open: bool, #[props(into)] controls: String, #[props(into)] label: String, on_toggle: EventHandler<()>) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "btn-icon btn-ghost h-8 w-8 shrink-0",
+            "aria-expanded": open,
+            "aria-controls": "{controls}",
+            "aria-label": "{label}",
+            title: "{label}",
+            "data-testid": "disclosure",
+            onclick: move |_| on_toggle.call(()),
+            span { class: if open { "disclosure-chevron open" } else { "disclosure-chevron" }, Icon { name: "chevron-right", size: 16 } }
         }
     }
 }

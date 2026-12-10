@@ -229,8 +229,15 @@ test.beforeAll(async () => {
   const users = await (await ctx.get("/api/users")).json();
   const marco = users.find((u: { username: string }) => u.username === "marco").id;
   await ctx.put("/api/access", { data: { changes: [{ user_id: marco, access: { granted: [...ALL_MAINT, "AccessFinancial", "ViewFinancial", "EditFinancial", "ApproveFinancial", "ViewResidential", "ManageResidential", "WorkResidential", "ManageResidentialAlerts",
-    "ViewInfractions", "ViewRepeatInfractions", "ManageInfractionSettings", "ViewInfractionEvidence"], revoked: [] } }] } });
+    "ViewInfractions", "ViewRepeatInfractions", "ManageInfractionSettings", "ViewInfractionEvidence", "ViewConstructionProgress", "PublishProgressReports"], revoked: [] } }] } });
   const items = await (await ctx.get("/api/work-items")).json();
+  // A construction project for the daily-update route (the sample estate has several).
+  const capital = items.find((i: { stream: string; domain: string | null }) => i.stream === "CapitalProject" && i.domain === "Construction");
+  expect(capital, "the sample estate has a construction project").toBeTruthy();
+  // A published report for the owner's report route (D9).
+  const published = await ctx.post(`/api/construction/projects/${capital.id}/publications`, { data: { period: "Daily", day: "2026-12-01" } });
+  expect(published.ok(), await published.text()).toBeTruthy();
+  const report = await published.json();
   const area = (await (await ctx.get("/api/estate/map")).json()).areas[0].area.id;
   // The sample estate includes the synthetic Residential import; open its first zone.
   const residential = await (await ctx.get("/api/maintenance/residential/overview")).json();
@@ -245,7 +252,7 @@ test.beforeAll(async () => {
   await ctx.dispose();
   const fixed = [
     "/", "/agenda", "/crew", "/equipment", "/decisions", "/map-studio", "/people", "/assignments", "/personnel", "/workforce", "/operations",
-    "/workforce/dashboard", "/infractions", "/clinic", "/access", "/settings", "/archive", "/maintenance/dashboard", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
+    "/workforce/dashboard", "/infractions", "/clinic", "/access", "/settings", "/archive", "/construction/projects", "/construction/daily", "/construction/reports", "/construction/materials", "/maintenance/dashboard", "/maintenance/alerts-reports", "/maintenance/monitors", "/maintenance/forms",
     "/maintenance/inspections", "/maintenance/concerns", "/maintenance/work-orders", "/maintenance/equipment-care", "/maintenance/emergency",
     "/maintenance/residential", "/maintenance/residential/review", "/maintenance/residential/alerts", "/maintenance/residential/work",
     "/maintenance/residential/plans", "/maintenance/residential/monitoring", "/maintenance/residential/reports",
@@ -256,6 +263,9 @@ test.beforeAll(async () => {
     { name: "zone", path: `/zones/${area}` },
     { name: "project", path: `/projects/${items[0].id}` },
     { name: "handover", path: `/handover/${items[0].id}` },
+    { name: "construction-day", path: `/construction/projects/${capital.id}/daily/2026-12-01` },
+    { name: "construction-schedule", path: `/construction/projects/${capital.id}/schedule` },
+    { name: "project-report", path: `/projects/${capital.id}/reports/${report.id}` },
     { name: "not-found", path: "/no-such-page" },
     { name: "infractions-repeat", path: "/infractions?tab=Repeat" },
     { name: "infractions-settings", path: "/infractions?tab=Settings" },
@@ -269,15 +279,16 @@ test.beforeAll(async () => {
     { name: "financial-costing", path: `/financial/projects/${financialProject.id}/costing` },
     { name: "financial-encode", path: "/financial/encode" },
     { name: "financial-import", path: "/financial/import" },
+    { name: "financial-open-ledger", path: "/financial/open/Ledger" },
     { name: "residential-items", path: "/maintenance/residential/items?kpi=unverified&zone=unmapped&window=7d" },
     { name: "residential-zone", path: `/maintenance/residential/zones/${residentialZone}` },
     { name: "residential-order", path: `/maintenance/residential/work/${order.id}` },
     { name: "residential-equipment-item", path: `/maintenance/residential/equipment/${equipment.id}` },
     { name: "residential-replacement", path: `/maintenance/residential/replacements/${replacement.id}` },
   ];
-  // 36 fixed paths + 4 detail pages + 12 routes with ids or query values + 3 query routes (review kind, audit project, access zone) + 2 Infractions tabs.
+  // 40 fixed paths (with Construction Projects, Daily updates, Reports and Materials) + 7 detail pages (with a construction day, schedule and a published report) + 12 routes with ids or query values + 3 query routes (review kind, audit project, access zone) + 2 Infractions tabs + 1 Financial sidebar section (Ledger, which asks for a project or opens the only one).
   // The Infractions detail, person, statement and print routes need ids that exist only after a case is made; specs 70 and 71 open them in both looks.
-  expect(routes).toHaveLength(57);
+  expect(routes).toHaveLength(65);
 });
 
 test.afterAll(async () => {

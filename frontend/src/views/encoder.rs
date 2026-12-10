@@ -166,6 +166,9 @@ pub fn Encoder() -> Element {
     let mut m_task = use_signal(String::new);
     let mut overwrite = use_signal(|| false);
     let mut printing = use_signal(|| None::<(&'static str, String, &'static str)>);
+    // Edit info: the Personnel editor, for the people the encoder lists (ManageWorkforce, as the editor needs).
+    let mut editing = use_signal(|| None::<Worker>);
+    let edits = app.can(Permission::ManageWorkforce);
 
     let tomorrow = day() == "tomorrow";
     let today = chrono::Local::now().date_naive();
@@ -355,6 +358,18 @@ pub fn Encoder() -> Element {
                         }
                     }
                 }
+                if edits {
+                    // Starts a job order: the slip view, cursor in the first field to fill.
+                    button { class: "btn-primary h-9", "data-testid": "qa-create-jo",
+                        onclick: move |_| {
+                            view.set("slip");
+                            document::eval("setTimeout(() => { const f = document.querySelector('[data-testid=enc-slip] select, [data-testid=enc-slip] input'); if (f) { f.focus(); f.scrollIntoView({ block: 'center' }); } }, 60)");
+                        },
+                        Icon { name: "plus" }
+                        "Create Job Order"
+                    }
+                    crate::views::personnel::UpdateWorkerInfo { people: people.clone() }
+                }
                 span { class: "pill bg-tag-green-bg text-tag-green-text", "data-testid": "enc-updated", "Updated: {modified().len()}" }
                 span { class: "flex-1" }
                 select { class: "field w-auto h-9", "aria-label": "Group", "data-testid": "enc-group-filter", onchange: move |e| { group_filter.set(e.value()); page.set(0); card.set(0); },
@@ -452,7 +467,18 @@ pub fn Encoder() -> Element {
                                                                 button { class: "pill {tone} cursor-pointer", "data-testid": "enc-status", "aria-label": "Status of {w.name}: {cur} (click to change)",
                                                                     onclick: { let w = w.clone(); let cur = cur.clone(); move |_| save(w.clone(), "status", next_status(&cur).to_string()) }, "{cur}" }
                                                             }
-                                                            td { class: "p-1.5", p { class: "font-medium", "{w.name}" } p { class: "text-xs text-muted", "#{w.a_number} · {w.trade}" } }
+                                                            td { class: "p-1.5",
+                                                                if edits {
+                                                                    button { class: "text-left hover:underline", "data-testid": "enc-worker-name", title: "Edit info",
+                                                                        onclick: { let w = w.clone(); move |_| editing.set(Some(w.clone())) },
+                                                                        p { class: "font-medium", "{w.name}" } p { class: "text-xs text-muted", "#{w.a_number} · {w.trade}" }
+                                                                    }
+                                                                    button { class: "btn-ghost h-7 px-1.5 text-xs", "data-testid": "enc-edit-info", "aria-label": "Edit info for {w.name}",
+                                                                        onclick: { let w = w.clone(); move |_| editing.set(Some(w.clone())) }, Icon { name: "edit", size: 14 } "Edit info" }
+                                                                } else {
+                                                                    p { class: "font-medium", "{w.name}" } p { class: "text-xs text-muted", "#{w.a_number} · {w.trade}" }
+                                                                }
+                                                            }
                                                             td { class: "p-1.5", {field_input(w.clone(), "area", &st, "enc-areas")} }
                                                             td { class: "p-1.5", {field_input(w.clone(), "project", &st, "enc-projects")} }
                                                             td { class: "p-1.5", {field_input(w.clone(), "specificTask", &st, "")} }
@@ -498,7 +524,16 @@ pub fn Encoder() -> Element {
                                                 let badge = if modified().contains(&w.id) { "✓" } else if st.assigned && !st.area.is_empty() && !st.project.is_empty() && !st.task.is_empty() { "📋" } else { "" };
                                                 rsx! {
                                                     tr { key: "{w.id}", class: if modified().contains(&w.id) { "bg-tag-green-bg/40" } else { "" }, "data-testid": "enc-grid-row",
-                                                        td { class: "p-1.5 whitespace-nowrap", "{w.name}" }
+                                                        td { class: "p-1.5 whitespace-nowrap",
+                                                            if edits {
+                                                                button { class: "text-left hover:underline", "data-testid": "enc-worker-name", title: "Edit info",
+                                                                    onclick: { let w = w.clone(); move |_| editing.set(Some(w.clone())) }, "{w.name}" }
+                                                                button { class: "btn-icon btn-ghost h-7 w-7 ml-1", "data-testid": "enc-edit-info", "aria-label": "Edit info for {w.name}", title: "Edit info",
+                                                                    onclick: { let w = w.clone(); move |_| editing.set(Some(w.clone())) }, Icon { name: "edit", size: 14 } }
+                                                            } else {
+                                                                "{w.name}"
+                                                            }
+                                                        }
                                                         td { class: "p-1.5 text-muted", "{w.trade}" }
                                                         td { class: "p-1.5", {field_input(w.clone(), "area", &st, "enc-areas")} }
                                                         td { class: "p-1.5", {field_input(w.clone(), "project", &st, "enc-projects")} }
@@ -531,6 +566,10 @@ pub fn Encoder() -> Element {
                                     div {
                                         p { class: "flex justify-between gap-2", strong { class: "text-lg", "{w.name}" } span { class: "text-sm text-muted", {if w.project_group.is_empty() { "Unassigned".to_string() } else { w.project_group.clone() }} } }
                                         p { class: "text-sm text-muted", {if w.trade.is_empty() { "No trade".to_string() } else { w.trade.clone() }} " · #{w.a_number}" }
+                                        if edits {
+                                            button { class: "btn-ghost h-8 px-2 mt-1 text-sm", "data-testid": "enc-edit-info", "aria-label": "Edit info for {w.name}",
+                                                onclick: { let w = w.clone(); move |_| editing.set(Some(w.clone())) }, Icon { name: "edit", size: 14 } "Edit info" }
+                                        }
                                     }
                                     if modified().contains(&w.id) { p { class: "text-sm text-tag-green-text", "✅ Saved" } } else if st.assigned { p { class: "text-sm text-muted", "📋 Already has an assignment" } }
                                     div { label { class: "label", "Area" } {field_input(w.clone(), "area", &st, "enc-areas")} }
@@ -549,6 +588,9 @@ pub fn Encoder() -> Element {
             }
             p { class: "text-xs text-muted no-print", "data-testid": "enc-keys",
                 "Alt+A fill group · Ctrl+Enter save & next slip · Alt+← / Alt+→ switch slip · ↑ / ↓ previous or next person's task · Tab next field · Ctrl+Shift+S save all. Every change also saves as you leave the field."
+            }
+            if let Some(w) = editing() {
+                crate::views::personnel::WorkerModal { worker: Some(w), on_close: move |_| editing.set(None) }
             }
             if let Some((kind, g, by)) = printing() {
                 section { class: "space-y-2 pt-4 border-t border-line", "data-testid": "enc-print",

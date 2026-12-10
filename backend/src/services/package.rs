@@ -31,7 +31,7 @@ pub const FORMAT: &str = "sitemonitor-package";
 /// are additive and nullable or have a default (a restore names only the columns
 /// a package carries, so the others take their defaults), and workspaces are
 /// reclassified after restoring.
-const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots", "m20261209_000018_maintenance_fixes", "m20261210_000019_first_time_setup", "m20261211_000020_appearance", "m20261212_000021_job_order_requests", "m20261213_000022_enum_checks", "m20261214_000023_idempotency_keys", "m20261215_000024_roles_worker_link", "m20261216_000025_profile_requests", "m20261217_000026_job_order_status", "m20261218_000027_maint_indexes", "m20261219_000028_financial_workspace", "m20261220_000029_general_maintenance", "m20261221_000030_residential", "m20261222_000031_residential_work", "m20261223_000032_residential_assets", "m20261224_000033_financial", "m20261225_000034_financial_links"];
+const RESTORABLE_OLDER: &[&str] = &["m20261120_000009_username", "m20261126_000010_worker_deployment", "m20261202_000011_workspaces", "m20261203_000012_maintenance_foundation", "m20261204_000013_inspections_concerns", "m20261205_000014_work_orders", "m20261206_000015_preventive_assets", "m20261207_000016_incidents", "m20261208_000017_alerts_snapshots", "m20261209_000018_maintenance_fixes", "m20261210_000019_first_time_setup", "m20261211_000020_appearance", "m20261212_000021_job_order_requests", "m20261213_000022_enum_checks", "m20261214_000023_idempotency_keys", "m20261215_000024_roles_worker_link", "m20261216_000025_profile_requests", "m20261217_000026_job_order_status", "m20261218_000027_maint_indexes", "m20261219_000028_financial_workspace", "m20261220_000029_general_maintenance", "m20261221_000030_residential", "m20261222_000031_residential_work", "m20261223_000032_residential_assets", "m20261224_000033_financial", "m20261225_000034_financial_links", "m20261226_000035_infractions", "m20261227_000036_construction_foundation", "m20261228_000037_portfolio_prefs", "m20261229_000038_construction_reporting", "m20261230_000039_construction_materials"];
 
 fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values)
@@ -458,6 +458,8 @@ async fn restore_rows(db: &DatabaseConnection, pkg: &Value, n: workforce::Normal
     }
     crate::services::domains::reconcile(&txn).await?;
     crate::routes::maint::classification::reconcile(&txn).await?;
+    // A package from before construction progress carries phases but no milestones (migration 36).
+    crate::services::construction::sync_all(&txn).await?;
     // The workforce, through the usual importer (stored encrypted), in the same transaction.
     txn.execute_unprepared("DELETE FROM workforce_records; DELETE FROM workers").await?;
     workforce::import(&txn, n, shared::api::ImportMode::Merge, true, &serde_json::Map::new()).await?;

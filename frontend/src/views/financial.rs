@@ -82,6 +82,122 @@ pub(crate) fn denied(testid: &'static str, title: &'static str, body: &'static s
 
 // ------------------------------------------------------------------ sub-navigation
 
+/// Overview, Review and Audit for people who may see Financial records; Encode and Import only for those who may record.
+/// The page's own links and the sidebar both use this list.
+pub(crate) fn sections(app: AppState) -> Vec<(&'static str, Route)> {
+    if !can_view(app) {
+        return vec![];
+    }
+    let open = |s: &str| Route::FinancialOpen { section: s.to_string() };
+    let mut v = vec![
+        ("Overview", Route::Financial {}),
+        ("Ledger", open("Ledger")),
+        ("BOQ", open("BOQ")),
+        ("Purchases", open("Purchases")),
+        ("Costing", open("Costing")),
+        ("Review", Route::FinancialReview { kind: String::new() }),
+        ("Audit", Route::FinancialAudit { project: String::new() }),
+    ];
+    if app.can(Permission::EditFinancial) {
+        v.push(("Encode receipts", Route::FinancialEncode { project: String::new() }));
+        v.push(("Import", Route::FinancialImport {}));
+    }
+    v
+}
+
+/// The sidebar's Ledger, BOQ, Purchases and Costing. One active project opens straight at that page; several ask
+/// which (the last-opened first); with none it says so in place and offers New project and Import a backup.
+#[component]
+pub fn OpenSection(section: String) -> Element {
+    let app = use_app();
+    let nav = use_navigator();
+    use_entry(app);
+    let projects = use_resource(move || async move {
+        let _ = EPOCH();
+        if can_view(app) {
+            Some(api::get::<ProjectList>("/financial/projects?status=active").await.map_err(|e| e.message()))
+        } else {
+            None
+        }
+    });
+    let known = matches!(section.as_str(), "Ledger" | "BOQ" | "Purchases" | "Costing");
+    let mut new_open = use_signal(|| false);
+    use_effect(use_reactive!(|section| {
+        match &*projects.read() {
+            _ if !matches!(section.as_str(), "Ledger" | "BOQ" | "Purchases" | "Costing") => { nav.replace(Route::Financial {}); }
+            Some(None) => { nav.replace(Route::Financial {}); }
+            Some(Some(Ok(list))) if list.items.len() == 1 => open_section(nav, &section, list.items[0].id, true),
+            _ => {}
+        }
+    }));
+    let last = storage_get(LAST_PROJECT).and_then(|s| Uuid::parse_str(&s).ok());
+    let what = if section == "Costing" { "costing".to_string() } else { section.clone() };
+    rsx! {
+        div { class: "space-y-4", "data-testid": "fin-open",
+            h1 { class: "text-2xl font-semibold tracking-tight", "{section}" }
+            match &*projects.read() {
+                Some(Some(Err(e))) => rsx! { div { class: "card p-5", role: "alert", "{e}" } },
+                Some(Some(Ok(list))) if known && list.items.len() > 1 => {
+                    let mut items = list.items.clone();
+                    items.sort_by_key(|p| Some(p.id) != last);
+                    rsx! {
+                        p { class: "text-muted", "Choose a project to open its {what}." }
+                        ul { class: "card divide-y divide-line", "data-testid": "fin-open-list",
+                            for p in items {
+                                li { key: "{p.id}",
+                                    button {
+                                        class: "w-full text-left px-4 py-3 hover:bg-hover",
+                                        "data-testid": "fin-open-pick",
+                                        onclick: {
+                                            let (section, id) = (section.clone(), p.id);
+                                            move |_| open_section(nav, &section, id, false)
+                                        },
+                                        span { class: "font-medium text-ink", "{p.name}" }
+                                        if !p.client.is_empty() {
+                                            span { class: "text-sm text-muted", " \u{b7} {p.client}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Some(Ok(list))) if known && list.items.is_empty() => rsx! {
+                    div { class: "card p-6", "data-testid": "fin-open-empty",
+                        EmptyState { icon: "layers", title: "No projects yet", body: format!("The {what} belongs to a project. Projects arrive with an import of a BMP V3.3 backup, or you can start one here.") }
+                        if app.can(Permission::EditFinancial) {
+                            div { class: "flex flex-wrap justify-center gap-2",
+                                button { class: "btn-primary", "data-testid": "fin-empty-new-project", onclick: move |_| new_open.set(true), "New project" }
+                                Link { to: Route::FinancialImport {}, class: "btn-secondary", "data-testid": "fin-empty-import", "Import a backup" }
+                            }
+                        }
+                    }
+                },
+                _ => rsx! { SkeletonPage {} },
+            }
+            if new_open() {
+                ProjectForm { existing: None, on_close: move |_| new_open.set(false) }
+            }
+        }
+    }
+}
+
+/// Opens a project at a sidebar section: Costing is its own page; the other three are tabs, chosen through the
+/// project's remembered tab, which the project page reads as it opens.
+fn open_section(nav: dioxus::router::Navigator, section: &str, id: Uuid, replace: bool) {
+    let to = if section == "Costing" {
+        Route::FinancialCosting { id }
+    } else {
+        storage_set(&tab_key(id), tab_for(Some(section)));
+        Route::FinancialProject { id }
+    };
+    if replace {
+        nav.replace(to);
+    } else {
+        nav.push(to);
+    }
+}
+
 /// Overview and Review for people who may see Financial records; Import only for those who may record.
 #[component]
 pub(crate) fn FinNav(current: &'static str) -> Element {

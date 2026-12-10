@@ -10,11 +10,13 @@ use uuid::Uuid;
 
 use super::{worker_name, MaintGate, EPOCH};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::use_app;
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 3] = ["To encode", "Review", "All encoded"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-inspections";
+pub const TABS: [&str; 3] = ["To encode", "Review", "All encoded"];
 
 #[derive(serde::Deserialize, Clone, PartialEq)]
 struct ForForm {
@@ -41,7 +43,7 @@ pub fn InspectionsPage() -> Element {
 #[component]
 fn InspectionsView() -> Element {
     let app = use_app();
-    let mut tab = use_signal(|| "To encode");
+    let tab = move || current_tab(PAGE, &TABS);
     let mut open = use_signal(|| None::<Uuid>);
     let mut reload = use_signal(|| 0u32);
     let returned = use_resource(move || async move {
@@ -67,7 +69,7 @@ fn InspectionsView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Inspections",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "in-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             match tab() {

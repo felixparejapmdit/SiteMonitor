@@ -146,6 +146,31 @@ async fn tick(state: &AppState) {
     if now == settings.digest_time {
         log_run(run(state, AutomationJob::VipDailyDigest).await);
     }
+    // Daily-update obligations, late marks and automatic daily publications (catch-up, idempotent).
+    // One transaction: a failed notice or publication rolls the whole sweep back and it runs again next minute.
+    let swept = async {
+        let txn = state.db.begin().await?;
+        let changed = crate::services::construction_daily::sweep(&txn, chrono::Utc::now()).await?;
+        txn.commit().await?;
+        Ok::<bool, crate::error::AppError>(changed)
+    };
+    match swept.await {
+        Ok(true) => state.hub.changed(&[DataScope::Construction]).await,
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "construction daily sweep failed"),
+    }
+    // Schedule alerts (B5): raised, escalated and resolved idempotently, in their own transaction.
+    let alerts = async {
+        let txn = state.db.begin().await?;
+        let changed = crate::services::schedule::sweep(&txn, chrono::Utc::now()).await?;
+        txn.commit().await?;
+        Ok::<bool, crate::error::AppError>(changed)
+    };
+    match alerts.await {
+        Ok(true) => state.hub.changed(&[DataScope::Construction]).await,
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "construction schedule sweep failed"),
+    }
     if Local::now().minute() == 17 {
         if let Err(e) = housekeeping(&state.db).await {
             tracing::warn!(error = %e, "housekeeping failed");

@@ -50,6 +50,7 @@ pub fn PortalApp() -> Element {
                 }
             }
             main { class: "max-w-3xl mx-auto px-4 py-6 space-y-5 rise-in",
+                crate::components::guide::GuideOffer {}
                 PageTabs { page: "portal", tabs: tabs.clone() }
                 if tab == "Notices" {
                     Notices {}
@@ -78,6 +79,7 @@ pub fn PortalApp() -> Element {
                     p { class: "hint", "You have {unread} notice(s) under Notices." }
                 }
             }
+            crate::components::guide::Guide {}
         }
     }
 }

@@ -4,6 +4,7 @@ use chrono::{Duration, Utc};
 use dioxus::prelude::*;
 use shared::financial::ProjectList;
 use shared::api::{CancelProjectRequest, PhaseInput, SaveWorkItemRequest, WorkItemDetail};
+use shared::construction::{template_phases, ProjectCategory, Template};
 use shared::ws::DataScope;
 use shared::*;
 use uuid::Uuid;
@@ -123,6 +124,8 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
     let mut status = use_signal(|| existing.as_ref().map(|w| w.status).unwrap_or(WorkStatus::Planning));
     let mut area = use_signal(|| existing.as_ref().map(|w| w.area_id).or(*app.active_parent_area.peek()));
     let original_deadline = existing.as_ref().map(|w| w.current_target_deadline);
+    // The version this form was loaded at: a save made over someone else's change is refused (409).
+    let loaded_version = existing.as_ref().map(|w| w.version);
     let mut date = use_signal(|| util::to_date_input(original_deadline.unwrap_or_else(|| Utc::now() + Duration::days(30))));
     let mut people = use_signal(|| {
         existing.as_ref().map(|w| w.personnel.clone()).unwrap_or_else(|| ProjectPersonnel {
@@ -149,6 +152,13 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
     });
     let mut next_key = use_signal(|| 100u32);
     let mut busy = use_signal(|| false);
+    // Construction projects (D1): the kind of work, and for a new one an optional template whose phases fill the list.
+    let mut category = use_signal(|| existing.as_ref().and_then(|w| w.category).unwrap_or_default());
+    let mut template = use_signal(|| None::<Uuid>);
+    let templates_ok = id.is_none() && app.can(Permission::ViewConstructionProgress) && app.can(Permission::ManageConstructionSchedule);
+    let templates = use_resource(move || async move {
+        if templates_ok { api::get::<Vec<Template>>("/construction/templates").await.map(|t| t.into_iter().filter(|t| t.active).collect()).unwrap_or_default() } else { Vec::new() }
+    });
     // Link to a Financial project (Phase 17): editing a Construction project, with the rights to link.
     let fin_ok = existing.as_ref().is_some_and(|w| w.domain == Some(Domain::Construction)) && app.can(Permission::ManageProjects) && crate::views::financial::can_link(app);
     let fin_was = detail.as_ref().and_then(|d| d.financial.clone());
@@ -168,6 +178,11 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
         _ => util::from_input(&format!("{}T17:00", date())),
     };
     let can_save = !title().trim().is_empty() && area().is_some() && deadline.is_some() && phases_ok && !busy();
+    // The template is applied only while the phases are still exactly its own (the server checks again).
+    let picked: Option<Template> = template().and_then(|t| templates.read().as_ref().and_then(|l| l.iter().find(|x| x.id == t).cloned()));
+    let template_fits = picked.as_ref().is_some_and(|t| {
+        template_phases(&t.items) == rows.iter().map(|p| (p.name.trim().to_string(), p.weight)).collect::<Vec<_>>()
+    });
 
     let fin_was_id = fin_was.as_ref().map(|f| f.project_id);
     let save = move |_| async move {
@@ -187,6 +202,9 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
             } else {
                 vec![]
             },
+            version: loaded_version,
+            category: if stream() == WorkStream::CapitalProject { Some(category()) } else { None },
+            template_id: if stream() == WorkStream::CapitalProject && template_fits { template() } else { None },
         };
         let result: Result<WorkItem, _> = match id {
             Some(id) => api::put(&format!("/work-items/{id}"), &req).await,
@@ -323,6 +341,50 @@ pub fn ProjectModal(detail: Option<WorkItemDetail>, on_close: EventHandler<()>) 
                             }
                         }
                         if locked { p { class: "hint", "Set by the handover workflow." } }
+                    }
+                    if capital {
+                        div {
+                            label { class: "label", r#for: "proj-category", "Kind of work" }
+                            select { id: "proj-category", class: "field", "data-testid": "proj-category",
+                                onchange: move |e| if let Some(c) = ProjectCategory::ALL.iter().find(|c| c.label() == e.value()) { category.set(*c) },
+                                for c in ProjectCategory::ALL {
+                                    option { key: "{c.label()}", value: "{c.label()}", selected: category() == c, "{c.label()}" }
+                                }
+                            }
+                        }
+                    }
+                    if capital && templates_ok && !templates.read().as_ref().is_none_or(|l| l.is_empty()) {
+                        div {
+                            label { class: "label", r#for: "proj-template", "Start from a template" }
+                            select { id: "proj-template", class: "field", "data-testid": "proj-template",
+                                onchange: move |e| {
+                                    let chosen = Uuid::parse_str(&e.value()).ok();
+                                    template.set(chosen);
+                                    let found = chosen.and_then(|t| templates.read().as_ref().and_then(|l| l.iter().find(|x| x.id == t).cloned()));
+                                    if let Some(t) = found {
+                                        category.set(t.category);
+                                        let start = next_key();
+                                        next_key.set(start + 100);
+                                        phases.set(
+                                            template_phases(&t.items)
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (name, weight))| PhaseRow { key: start + i as u32, id: None, name, weight, done: false })
+                                                .collect(),
+                                        );
+                                    }
+                                },
+                                option { value: "", selected: template().is_none(), "No template" }
+                                for t in templates.read().clone().unwrap_or_default() {
+                                    option { key: "{t.id}", value: "{t.id}", selected: template() == Some(t.id), "{t.name} (version {t.version})" }
+                                }
+                            }
+                            if template().is_some() && !template_fits {
+                                p { class: "hint", "data-testid": "template-unfit", "The phases were changed, so the template's activities won't be added." }
+                            } else if template_fits {
+                                p { class: "hint", "Its phases fill the list below; its activities are added when you save." }
+                            }
+                        }
                     }
                 }
                 div {

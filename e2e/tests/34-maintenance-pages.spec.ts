@@ -168,6 +168,9 @@ test("the Office Admin opens all nine Maintenance pages and every tab on them", 
   await sidebar.getByRole("link", { name: "Work orders", exact: true }).click();
   await expect(page.locator("main")).toContainText("Pantry fixes");
   await sidebar.getByRole("link", { name: "Emergency response", exact: true }).click();
+  // The page keeps the tab last open (Turnover, from the walk above); the sidebar's sub-item opens Incidents.
+  await sidebar.getByTestId("nav-tab-Incidents").click();
+  await expect(page.getByTestId("er-tab-Incidents")).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("main")).toContainText("Burst pipe in the pantry");
   await settle(page);
   console.log(`opened: ${opened.join(", ")}`);

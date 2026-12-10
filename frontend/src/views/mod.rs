@@ -7,6 +7,10 @@ pub mod agenda_view;
 pub mod appearance;
 pub mod archive;
 pub mod assignments;
+pub mod construction_daily;
+pub mod construction_materials;
+pub mod construction_projects;
+pub mod construction_schedule;
 pub mod home;
 pub mod infractions;
 pub mod job_orders;
@@ -107,6 +111,22 @@ pub fn page_tabs(app: AppState, page: &str) -> Vec<&'static str> {
         "operations" => OPERATIONS_TABS.iter().copied().filter(|t| app.can(tab_permission(t))).collect(),
         "clinic" => CLINIC_TABS.to_vec(),
         "settings" => settings_tabs(app),
+        construction_projects::PAGE => construction_projects::TABS.to_vec(),
+        construction_materials::PAGE => construction_materials::TABS.to_vec(),
+        infractions::PAGE => infractions::tabs(app),
+        maint::forms::PAGE => maint::forms::TABS.to_vec(),
+        maint::inspections::PAGE => maint::inspections::TABS.to_vec(),
+        maint::assets::PAGE => maint::assets::TABS.to_vec(),
+        maint::incidents::PAGE => maint::incidents::TABS.to_vec(),
+        _ => vec![],
+    }
+}
+
+/// Pages whose sections are separate pages (Financial, Residential): their links, shown under the sidebar item.
+pub fn route_sections(app: AppState, route: &crate::Route) -> Vec<(&'static str, crate::Route)> {
+    match route {
+        crate::Route::Financial {} => financial::sections(app),
+        crate::Route::MaintResidential {} => maint::residential_work::sections(app),
         _ => vec![],
     }
 }

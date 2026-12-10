@@ -307,8 +307,17 @@ pub fn PersonnelView() -> Element {
                             }
                             div { class: "flex-1 min-w-0",
                                 p { class: "font-medium truncate",
-                                    "{w.name}"
-                                    if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                    if can_edit {
+                                        // The name and A# open the same editor as Edit info.
+                                        button { class: "text-left hover:underline", "data-testid": "worker-name-edit", title: "Edit info",
+                                            onclick: { let w = w.clone(); move |_| editing.set(Some(Some(w.clone()))) },
+                                            "{w.name}"
+                                            if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                        }
+                                    } else {
+                                        "{w.name}"
+                                        if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                    }
                                 }
                                 p { class: "text-sm text-muted truncate",
                                     {[w.trade.as_str(), w.area.as_str(), w.project_group.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ")}
@@ -341,7 +350,7 @@ pub fn PersonnelView() -> Element {
                                     let w4 = w.clone();
                                     rsx! {
                                         button { class: "btn-icon btn-ghost", "aria-label": "Profile of {w.name}", title: "Personal details", "data-testid": "profile-worker", onclick: move |_| profiling.set(Some(w4.clone())), Icon { name: "info" } }
-                                        button { class: "btn-icon btn-ghost", "aria-label": "Edit {w.name}", "data-testid": "edit-worker", onclick: move |_| editing.set(Some(Some(w2.clone()))), Icon { name: "edit" } }
+                                        button { class: "btn-ghost h-9 px-2", "aria-label": "Edit info for {w.name}", title: "Edit info", "data-testid": "edit-worker", onclick: move |_| editing.set(Some(Some(w2.clone()))), Icon { name: "edit" } span { class: "hidden sm:inline", "Edit info" } }
                                     }
                                 }
                             }
@@ -703,6 +712,62 @@ pub fn StartDayModal(on_close: EventHandler<()>) -> Element {
                     button { class: "btn-primary", "data-testid": "start-day-confirm", disabled: busy(), onclick: go, if busy() { Spinner {} } "Start new day" }
                 }
             }
+        }
+    }
+}
+
+/// "Update Worker Info": find anyone by name, A#, trade or group, then edit them in the usual editor.
+/// Only offered with ManageWorkforce, the permission the editor and the server already require.
+#[component]
+pub fn UpdateWorkerInfo(people: Vec<Worker>) -> Element {
+    let mut picking = use_signal(|| false);
+    let mut q = use_signal(String::new);
+    let mut editing = use_signal(|| None::<Worker>);
+    let needle = q().trim().to_lowercase();
+    let matches: Vec<Worker> = people
+        .iter()
+        .filter(|w| needle.is_empty() || [&w.name, &w.a_number, &w.trade, &w.project_group].iter().any(|f| f.to_lowercase().contains(&needle)))
+        .take(50)
+        .cloned()
+        .collect();
+    rsx! {
+        button { class: "btn-secondary h-9", "data-testid": "qa-update-worker",
+            onclick: move |_| {
+                q.set(String::new());
+                picking.set(true);
+            },
+            Icon { name: "edit" }
+            "Update Worker Info"
+        }
+        if picking() {
+            Modal { title: "Update worker info", on_close: move |_| picking.set(false),
+                div { class: "p-5 space-y-3",
+                    h2 { class: "font-semibold text-lg", "Update worker info" }
+                    div {
+                        label { class: "label", r#for: "uwi-q", "Find a worker" }
+                        input { id: "uwi-q", class: "field", r#type: "search", autofocus: true, placeholder: "Name, A#, trade or group", "data-testid": "uwi-search",
+                            value: "{q}", oninput: move |e| q.set(e.value()) }
+                    }
+                    if matches.is_empty() {
+                        p { class: "hint", "No one matches." }
+                    } else {
+                        ul { class: "max-h-80 overflow-y-auto divide-y divide-line", "data-testid": "uwi-list",
+                            for w in matches {
+                                li { key: "{w.id}",
+                                    button { class: "w-full text-left px-2 py-2 rounded hover:bg-hover", "data-testid": "uwi-pick",
+                                        onclick: { let w = w.clone(); move |_| { picking.set(false); editing.set(Some(w.clone())); } },
+                                        p { class: "font-medium", "{w.name}" }
+                                        p { class: "text-xs text-muted", {[format!("A# {}", w.a_number), w.trade.clone(), w.project_group.clone()].into_iter().filter(|s| !s.is_empty() && s != "A# ").collect::<Vec<_>>().join(" · ")} }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(w) = editing() {
+            WorkerModal { worker: Some(w), on_close: move |_| editing.set(None) }
         }
     }
 }

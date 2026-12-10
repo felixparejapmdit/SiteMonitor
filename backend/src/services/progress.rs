@@ -5,7 +5,6 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use shared::api::ProgressUpdate;
-use shared::labels::{displayed_progress, weighted_progress};
 use shared::ws::{DataScope, WsEvent};
 use shared::*;
 use uuid::Uuid;
@@ -13,7 +12,7 @@ use uuid::Uuid;
 use crate::convert::{self, enc, to_json};
 use crate::entities::{executive_handover_report, prelude::*, project_phase, site_photo, timeline_event_record, work_item};
 use crate::error::{AppError, AppResult};
-use crate::services::{all_areas, log_timeline, subtree_ids};
+use crate::services::{all_areas, construction, log_timeline, subtree_ids};
 use crate::state::AppState;
 
 /// Marks a phase complete, recalculates weighted progress and, when every
@@ -36,6 +35,9 @@ pub async fn complete_phase(
     }
     if item.status == WorkStatus::Cancelled {
         return Err(AppError::bad("This project was cancelled, so its phases can't change."));
+    }
+    if construction::mode_of(&item_row) == shared::construction::ProgressMode::Activities {
+        return Err(AppError::bad("This project counts progress by activities. Record the work on its activities instead."));
     }
 
     if !phase.is_completed {
@@ -69,8 +71,7 @@ pub async fn complete_phase(
             .into_iter()
             .map(convert::phase)
             .collect();
-        let raw = weighted_progress(&phases);
-        let shown = displayed_progress(raw, false);
+        let shown = construction::recalc(&txn, item.id).await?;
         log_timeline(
             &txn,
             item.id,
@@ -84,7 +85,6 @@ pub async fn complete_phase(
 
         let all_done = !phases.is_empty() && phases.iter().all(|p| p.is_completed);
         let mut active = item_row.into_active_model();
-        active.calculated_progress = Set(shown as i32);
         if all_done {
             active.status = Set(enc(&WorkStatus::PendingSignOff));
             let after = latest_photo_url(&txn, item.id).await?;
@@ -320,6 +320,8 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
             if open == 1 { "it" } else { "them" },
         )));
     }
+    // The construction controls (B5): deficiencies, failed inspections, critical alerts.
+    crate::services::schedule::sign_off_gate(&state.db, work_item_id).await?;
 
     let txn = state.db.begin().await?;
     let report = match ExecutiveHandoverReports::find()
@@ -342,10 +344,12 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
     let report = r.update(&txn).await?;
 
     let mut active: work_item::ActiveModel = row.into_active_model();
-    active.calculated_progress = Set(100);
     active.status = Set(enc(&WorkStatus::CompletedAndArchived));
     active.active_worker_count = Set(0);
-    let saved = active.update(&txn).await?;
+    active.update(&txn).await?;
+    // Signed off: every phase is done, so this stores 100% (and the accepted percentage).
+    construction::recalc(&txn, work_item_id).await?;
+    let saved = WorkItems::find_by_id(work_item_id).one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
     log_timeline(
         &txn,
         work_item_id,

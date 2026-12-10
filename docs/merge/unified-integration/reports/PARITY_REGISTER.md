@@ -129,7 +129,7 @@ Phases 02, 03, 05 and 06 later updated their own rows, all uncommitted. Each upd
 | HOST-122-03 | HA:127 | `/map-studio` needs ManageMap | Per audit | — | preserve | — | e2e:03 | Implemented-verified |
 | HOST-122-04 | HA:128-129 | `/people` needs ManagePeople; `/access` needs ManageAccess | Per audit; UA:92 | — | preserve | — | e2e:06 "…staff without access can't open admin pages" | Implemented-verified |
 | HOST-122-05 | HA:130 | `/assignments`, `/personnel` need ManageWorkforce or ManageCrew | Per audit | — | preserve | — | e2e:15, e2e:08 | Implemented-verified |
-| HOST-122-06 | HA:131 | `/workforce`, `/operations` open with any of their tabs' permissions, in the Construction workspace only | Per audit | Plan says Workforce is shared (00:2); placement decided in phase 07 (Contradictions C-10) | preserve | 07 | e2e:24 "Workforce records and Operations are shared without changing the selected workspace"; e2e:49 | Implemented-verified |
+| HOST-122-06 | HA:131 | `/workforce`, `/operations` open with any of their tabs' permissions, in the Construction workspace only | Per audit | Plan says Workforce is shared (00:2); placement decided in phase 07 (Contradictions C-10) | preserve | 07 | e2e:24 "Workforce records and Operations belong to Construction (D-43)"; e2e:49 | Implemented-verified |
 | HOST-122-07 | HA:132 | `/clinic` needs ManageClinic | Per audit | — | preserve | — | e2e:16 | Implemented-verified |
 | HOST-122-08 | HA:133 | `/settings` for everyone; only Appearance without ManageSettings | Per audit | Maytungkulin: account, password, appearance only (04:2) | preserve | 06 | e2e:36 | Implemented-verified |
 | HOST-122-09 | HA:134 | Nine `/maintenance/*` pages need the workspace, AccessMaintenance and a Maintenance permission; Emergency also opens with incident permissions only | Verified ROUTE_INVENTORY | Residential pages under Maintenance with category scope | preserve | 08 | e2e:34, e2e:31 | Implemented-verified |
@@ -1725,7 +1725,7 @@ Found while expanding the seeds. Where a decision already settles one, it is nam
 | C-07 | HA:57 vs `access.rs` test, ROUTE_INVENTORY §3.1 | "Office Admin has everything by default" vs Office Admin starts without Maintenance permissions | Code. See O-30 for the new permissions |
 | C-08 | HA:28 vs SCHEMA_INVENTORY | "56 tables" vs 58 in the catalog (57 app tables plus `seaql_migrations`) | Catalog |
 | C-09 | HA:384 vs SCHEMA_INVENTORY | "Only `users.role` has a CHECK" vs maintenance tables have CHECKs; 15 of 16 enum-parsed columns lack one | Catalog (PHASE_00 R-04) |
-| C-10 | 00:2 vs HA:131, e2e:24 | "Workforce remains shared" vs Workforce and Operations open only in Construction | Open: O-27 |
+| C-10 | 00:2 vs HA:131, e2e:24 | "Workforce remains shared" vs Workforce and Operations open only in Construction | Closed by D-43 (owner, 2026-12-10): Construction only |
 | C-11 | HA:43-48, seed HOST-306 vs git | Job orders marked "[working tree]"; they are committed in `f8e66c6` | Git |
 | C-12 | 08:4, S5:172 vs docker-compose.yml:11, :44, Dockerfile:40 | Plan uses Asia/Manila dates; the container sets `TZ=Asia/Singapore` (same UTC+8 offset, different zone) | Open: date logic must not depend on the container zone (HOST-350-03) |
 | C-13 | UA:29 vs docker-compose.yml:5, HA:31 | PostgreSQL 17 in development, 16 on the NAS | Open: restore across major versions is untested |
@@ -1775,7 +1775,7 @@ Each item affects money, access, privacy or data loss unless marked "other". Thi
 | O-24 | data loss | Commit or stash the 7 uncommitted BMP files (R-14) | BMP-128-01, BMP-1156-01 |
 | O-25 | privacy, access | What does VIP's read-only Financial view include (receipt images, supplier and income-source names, audit trail)? | BMP-201-01 … -11 (03:6) |
 | O-26 | data loss | Supply the S5 JSON and a BMP V3.3 full backup (D-04 open) | RES-007-01, RES-190-01, BMP-1156-02 |
-| O-27 | access | Where do Workforce pages live with three workspaces (today Construction only)? | HOST-122-06 |
+| O-27 | access | Where do Workforce pages live with three workspaces (today Construction only)? Answered by D-43: Construction only. | HOST-122-06 |
 | O-28 | access | Check whether existing accounts still use the demo password | AUTH-189-01 |
 | O-29 | other | Drop or keep: BMP density setting, middle-drag panning, per-device BMP preferences, unused host workforce screens, the tracked `bash.exe.stackdump`, fixing BMP itself before export | BMP-443-03, BMP-383-30, BMP-1024-M14, BMP-589-14, BMP-1156-03, HOST-416-07, AUTH-149-06, BMP-071-02 |
 | O-30 | access | Are the new Financial and Residential permissions on by default for Office Admin? Maintenance permissions are not today | C-24; AUTH-175-12, AUTH-175-15 |

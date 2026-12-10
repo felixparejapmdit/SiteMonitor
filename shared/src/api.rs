@@ -663,6 +663,17 @@ pub struct SaveWorkItemRequest {
     pub personnel: ProjectPersonnel,
     /// Construction projects only; weights must add up to 100.
     pub phases: Vec<PhaseInput>,
+    /// The version the form was loaded from (`WorkItem::version`). A different current version is a
+    /// conflict. Older clients send none and are checked under the same row lock (compatibility).
+    #[serde(default)]
+    pub version: Option<i32>,
+    /// Construction projects only (D1). `None` keeps the current one (a new project: Construction).
+    #[serde(default)]
+    pub category: Option<crate::construction::ProjectCategory>,
+    /// New construction projects only: the active template (`GET /api/construction/templates`) whose
+    /// phases the form carries; its activities are added under them. Needs "Plan activities & templates".
+    #[serde(default)]
+    pub template_id: Option<Uuid>,
 }
 
 // ----------------------------------------------------------------- equipment

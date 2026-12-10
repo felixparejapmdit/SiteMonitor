@@ -13,12 +13,14 @@ use uuid::Uuid;
 
 use super::{esc, print_foot, print_head, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::{use_app, AppState};
 use crate::views::personnel::{ShowMore, ROWS_AT_ONCE};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 2] = ["Equipment", "Preventive plans"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-equipment-care";
+pub const TABS: [&str; 2] = ["Equipment", "Preventive plans"];
 const CHECK_RESULTS: [&str; 3] = ["OK", "Not OK", "N/A"];
 
 #[component]
@@ -28,7 +30,7 @@ pub fn EquipmentCarePage() -> Element {
 
 #[component]
 fn EquipmentCareView() -> Element {
-    let mut tab = use_signal(|| "Equipment");
+    let tab = move || current_tab(PAGE, &TABS);
     rsx! {
         div { class: "space-y-5 rise-in",
             header { class: "space-y-1",
@@ -38,7 +40,7 @@ fn EquipmentCareView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Equipment care",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "ec-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             if tab() == "Equipment" { EquipmentTab {} } else { PlansTab {} }

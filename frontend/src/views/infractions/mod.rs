@@ -182,17 +182,23 @@ pub fn ReasonModal(#[props(into)] title: String, #[props(into)] confirm: String,
     }
 }
 
-/// The tab bar and the open tab (`/infractions?tab=Repeat` opens Repeat).
-#[component]
-pub fn InfractionsView(tab: String) -> Element {
-    let app = use_app();
-    let mut tabs: Vec<&'static str> = vec!["Cases"];
+/// The tabs this person may open; the page and the sidebar share them.
+pub fn tabs(app: AppState) -> Vec<&'static str> {
+    let mut tabs = vec!["Cases"];
     if app.can(Permission::ViewRepeatInfractions) {
         tabs.push("Repeat");
     }
     if app.can(Permission::ManageInfractionSettings) {
         tabs.push("Settings");
     }
+    tabs
+}
+
+/// The tab bar and the open tab (`/infractions?tab=Repeat` opens Repeat).
+#[component]
+pub fn InfractionsView(tab: String) -> Element {
+    let app = use_app();
+    let tabs = tabs(app);
     let wanted = tabs.clone();
     use_effect(use_reactive!(|tab| if let Some(t) = wanted.iter().find(|t| **t == tab) {
         PAGE_TABS.write().insert(PAGE, *t);

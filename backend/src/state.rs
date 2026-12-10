@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -88,6 +90,35 @@ impl CurrentUser {
         }
         self.require_zone(db, job.area_id).await
     }
+
+    /// Bulk work (grid entries, day saves, imports, cross-project reports): at most `max` a minute per
+    /// person and kind, so one client can't flood the server. Past that, 429 with the seconds to wait.
+    pub fn limit(&self, kind: &'static str, max: usize) -> Result<(), AppError> {
+        let mut map = BULK.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, hits| hits.last().is_some_and(|t| t.elapsed() < BULK_WINDOW));
+        }
+        match admit(map.entry((self.0.id, kind)).or_default(), Instant::now(), max, BULK_WINDOW) {
+            None => Ok(()),
+            Some(secs) => Err(AppError::TooMany(format!("That's a lot of requests in a minute. Try again in {secs} seconds."))),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ bulk limits
+
+/// Recent bulk requests per person and kind (in memory: reset when the server restarts).
+static BULK: LazyLock<Mutex<HashMap<(Uuid, &'static str), Vec<Instant>>>> = LazyLock::new(Default::default);
+const BULK_WINDOW: Duration = Duration::from_secs(60);
+
+/// A sliding window: records `now` and returns None, or (counting nothing) the seconds until a slot frees.
+fn admit(hits: &mut Vec<Instant>, now: Instant, max: usize, window: Duration) -> Option<u64> {
+    hits.retain(|t| now.duration_since(*t) < window);
+    if hits.len() >= max {
+        return Some(window.saturating_sub(now.duration_since(hits[0])).as_secs() + 1);
+    }
+    hits.push(now);
+    None
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -134,5 +165,17 @@ mod tests {
         assert!(finance.require_workspace(Some(Domain::Financial)).is_ok());
         assert!(matches!(finance.require_workspace(None), Err(AppError::Forbidden(_))), "Financial never grants estate map or equipment access");
         assert!(matches!(finance.require_domain(None), Err(AppError::NotFound(_))), "unclassified operational work is hidden too");
+    }
+
+    #[test]
+    fn the_bulk_window_slides() {
+        let start = Instant::now();
+        let mut hits = vec![];
+        let w = Duration::from_secs(60);
+        assert_eq!(admit(&mut hits, start, 2, w), None);
+        assert_eq!(admit(&mut hits, start + Duration::from_secs(10), 2, w), None);
+        assert_eq!(admit(&mut hits, start + Duration::from_secs(20), 2, w), Some(41), "full: the first slot frees at 60 s");
+        assert_eq!(hits.len(), 2, "a refused request isn't counted");
+        assert_eq!(admit(&mut hits, start + Duration::from_secs(61), 2, w), None, "the first has left the window");
     }
 }

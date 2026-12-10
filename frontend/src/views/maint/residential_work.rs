@@ -93,6 +93,14 @@ fn nav_route(key: &str) -> Route {
     }
 }
 
+/// The Residential sections for the sidebar, for people who can open them.
+pub fn sections(app: AppState) -> Vec<(&'static str, Route)> {
+    if !app.can(Permission::ViewResidential) {
+        return vec![];
+    }
+    NAV.iter().map(|(key, label)| (*label, nav_route(key))).collect()
+}
+
 /// The links at the top of every Residential page. Every page here needs "See Residential Maintenance",
 /// so a link appears only for people who can open it.
 #[component]
