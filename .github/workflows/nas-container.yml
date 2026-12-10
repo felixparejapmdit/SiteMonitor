@@ -52,6 +52,8 @@ jobs:
         run: |
           cargo test --locked -p backend --bin backend
           cargo test --locked -p shared
+          # The frontend embeds the generated stylesheet at compile time.
+          (cd frontend && npm ci && npm run css)
           cargo test --locked -p frontend
           python3 -m unittest discover -s scripts -p 'test_deploy_nas.py' -v
       - name: Prepare the NAS release

@@ -465,7 +465,8 @@ mod tests {
 
     fn row(title: &str, category: ProjectCategory, status: WorkStatus, progress: u8, days: i64) -> PortfolioRow {
         PortfolioRow {
-            id: Uuid::new_v4(),
+            // A fixed id per title: the native test build has no random UUIDs.
+            id: Uuid::from_u128(title.bytes().fold(1u128, |h, b| h.wrapping_mul(31).wrapping_add(b as u128))),
             area_id: Uuid::nil(),
             title: title.into(),
             category,
