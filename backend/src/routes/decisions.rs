@@ -30,7 +30,7 @@ pub async fn list(
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::decision)
+        .filter_map(convert::decision)
         .collect();
     all.retain(|d| shared::access::can_see_report(&user.0, d));
     // An issue belongs to its project's workspace.
@@ -54,7 +54,7 @@ pub async fn create(
         return Err(AppError::bad("Please add a short title and describe the issue."));
     }
     let item = WorkItems::find_by_id(req.work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    user.require_zone(&state.db, item.area_id).await?;
+    user.require_job(&state.db, item.id).await?;
     let photo_url = match req.photo_data_url.as_deref().filter(|s| !s.is_empty()) {
         Some(data) => Some(media::save_data_url(&state.upload_dir, "photos", data).await?),
         None => None,
@@ -84,7 +84,7 @@ pub async fn create(
     .insert(&state.db)
     .await?;
     state.hub.changed(&[DataScope::Decisions]).await;
-    Ok(Json(convert::decision(row)))
+    Ok(Json(convert::decision(row).ok_or_else(|| convert::unreadable("report"))?))
 }
 
 /// `PUT /api/decisions/{id}` — change a report that is still waiting for office
@@ -97,7 +97,7 @@ pub async fn update(
 ) -> AppResult<Json<DecisionAlert>> {
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
     user.require_job(&state.db, row.work_item_id.unwrap_or_default()).await?;
-    let d = convert::decision(row.clone());
+    let d = convert::decision(row.clone()).ok_or_else(|| convert::unreadable("report"))?;
     let office = user.0.can(Permission::PublishDecisions);
     let author = user.0.can(Permission::RaiseIssues) && d.reported_by == Some(user.0.id);
     if !office && !author {
@@ -113,6 +113,8 @@ pub async fn update(
         return Err(AppError::bad("Please add a short title and describe the issue."));
     }
     let item = WorkItems::find_by_id(req.work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    // Moving a report to another project needs access to that project too.
+    user.require_job(&state.db, item.id).await?;
     let new_photo = match req.photo_data_url.as_deref().filter(|s| !s.is_empty()) {
         Some(data) => Some(media::save_data_url(&state.upload_dir, "photos", data).await?),
         None => None,
@@ -138,7 +140,7 @@ pub async fn update(
     if !office && d.status == DecisionStatus::NeedsDetails {
         a.status = Set(enc(&DecisionStatus::DraftInAdminQueue));
     }
-    let saved = convert::decision(a.update(&state.db).await?);
+    let saved = convert::decision(a.update(&state.db).await?).ok_or_else(|| convert::unreadable("report"))?;
     state.hub.changed(&[DataScope::Decisions]).await;
     Ok(Json(saved))
 }
@@ -149,7 +151,7 @@ pub async fn remove(State(state): State<AppState>, user: CurrentUser, Path(id): 
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
     user.require_job(&state.db, row.work_item_id.unwrap_or_default()).await?;
-    let status: DecisionStatus = convert::dec(&row.status);
+    let status: DecisionStatus = convert::try_dec(&row.status).ok_or_else(|| convert::unreadable("report"))?;
     if status.is_resolved() {
         return Err(AppError::bad("The owner has already answered this, so it stays in the project history."));
     }
@@ -183,7 +185,7 @@ pub async fn review(
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("report"))?;
     user.require_job(&state.db, row.work_item_id.unwrap_or_default()).await?;
-    let current: DecisionStatus = convert::dec(&row.status);
+    let current: DecisionStatus = convert::try_dec(&row.status).ok_or_else(|| convert::unreadable("report"))?;
     let next = current
         .after_review(req.action)
         .ok_or_else(|| AppError::bad(format!("This report is \u{201c}{}\u{201d}, so that can't be done now.", current.label())))?;
@@ -198,7 +200,7 @@ pub async fn review(
         _ => None,
     });
     a.resolved_at = Set(matches!(next, DecisionStatus::OfficeApproved | DecisionStatus::OfficeDeclined).then(Utc::now));
-    let saved = convert::decision(a.update(&state.db).await?);
+    let saved = convert::decision(a.update(&state.db).await?).ok_or_else(|| convert::unreadable("report"))?;
     state.hub.changed(&[DataScope::Decisions]).await;
     Ok(Json(saved))
 }
@@ -217,7 +219,7 @@ pub async fn publish(
     user.require(Permission::PublishDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("decision"))?;
     user.require_job(&state.db, row.work_item_id.unwrap_or_default()).await?;
-    let current: DecisionStatus = convert::dec(&row.status);
+    let current: DecisionStatus = convert::try_dec(&row.status).ok_or_else(|| convert::unreadable("decision"))?;
     if !current.is_open() {
         return Err(AppError::bad("This item has already been dealt with."));
     }
@@ -242,7 +244,7 @@ pub async fn publish(
     active.option_b_label = Set(b);
     active.status = Set(enc(&DecisionStatus::PublishedPendingClient));
     active.office_note = Set(None);
-    let saved = convert::decision(active.update(&state.db).await?);
+    let saved = convert::decision(active.update(&state.db).await?).ok_or_else(|| convert::unreadable("decision"))?;
 
     state.hub.to_vip(WsEvent::DecisionPublished(saved.clone())).await;
     state.hub.changed(&[DataScope::Decisions, DataScope::Map]).await;
@@ -259,7 +261,7 @@ pub async fn respond(
     user.require(Permission::AnswerDecisions)?;
     let row = DecisionAlerts::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("decision"))?;
     user.require_job(&state.db, row.work_item_id.unwrap_or_default()).await?;
-    let d = convert::decision(row.clone());
+    let d = convert::decision(row.clone()).ok_or_else(|| convert::unreadable("decision"))?;
     if d.status != DecisionStatus::PublishedPendingClient {
         return Err(AppError::bad("This decision has already been answered."));
     }
@@ -278,7 +280,7 @@ pub async fn respond(
     let mut active = row.into_active_model();
     active.status = Set(enc(&status));
     active.resolved_at = Set(Some(Utc::now()));
-    let saved = convert::decision(active.update(&txn).await?);
+    let saved = convert::decision(active.update(&txn).await?).ok_or_else(|| convert::unreadable("decision"))?;
     log_timeline(&txn, d.work_item_id, format!("Decision: {}", d.title), summary, false, DelayCategory::None, 0).await?;
     txn.commit().await?;
 

@@ -249,7 +249,7 @@ pub fn ForcedPasswordChange() -> Element {
                 PasswordForm {
                     on_done: move |u: User| { spawn(async move { crate::start_session(app, u).await; }); },
                 }
-                button { class: "btn-ghost w-full", onclick: move |_| { spawn(crate::sign_out()); }, Icon { name: "log-out" } "Sign out" }
+                button { class: "btn-ghost w-full", onclick: move |_| { spawn(crate::request_sign_out(app)); }, Icon { name: "log-out" } "Sign out" }
             }
         }
     }
@@ -322,21 +322,37 @@ fn PasswordForm(on_done: EventHandler<User>, #[props(default)] on_cancel: Option
     }
 }
 
-/// Change password and sign out — in the sidebar and the phone menu.
+/// User Guide, change password and sign out — in the sidebar, the phone menu and the portal. The guide's label
+/// shows wherever there is room; the folded sidebar keeps the icon with the same accessible name.
 #[component]
-pub fn AccountActions(#[props(default)] compact: bool) -> Element {
+pub fn AccountActions(#[props(default)] compact: bool, on_guide: Option<EventHandler<()>>) -> Element {
+    // A menu that holds these actions closes itself before the library opens.
+    let guide = move |_| match on_guide {
+        Some(h) => h.call(()),
+        None => crate::components::guide::open_user_guide(),
+    };
     let app = use_app();
     let mut changing = use_signal(|| false);
     rsx! {
-        div { class: if compact { "flex flex-col items-center gap-1" } else { "flex items-center gap-1" },
+        div { class: if compact { "flex flex-col items-center gap-1" } else { "flex flex-wrap items-center gap-1" },
+            if compact {
+                button { class: "btn-icon btn-ghost", title: "User Guide", "aria-label": "User Guide", "data-testid": "guide-open",
+                    onclick: guide, Icon { name: "map" } }
+            } else {
+                button { class: "btn-ghost h-9 px-2", title: "User Guide: every guide, and Getting started", "data-testid": "guide-open",
+                    onclick: guide,
+                    Icon { name: "map" }
+                    "User Guide"
+                }
+            }
             button { class: "btn-icon btn-ghost", title: "Change password", "aria-label": "Change password", "data-testid": "change-password",
                 onclick: move |_| changing.set(true), Icon { name: "key" } }
             if compact {
-                button { class: "btn-icon btn-ghost", title: "Sign out", "aria-label": "Sign out", "data-testid": "sign-out", onclick: move |_| { spawn(crate::sign_out()); },
+                button { class: "btn-icon btn-ghost", title: "Sign out", "aria-label": "Sign out", "data-testid": "sign-out", onclick: move |_| { spawn(crate::request_sign_out(app)); },
                     Icon { name: "log-out" }
                 }
             } else {
-                button { class: "btn-ghost h-9 px-2.5 ml-auto", "data-testid": "sign-out", onclick: move |_| { spawn(crate::sign_out()); },
+                button { class: "btn-ghost h-9 px-2.5 ml-auto", "data-testid": "sign-out", onclick: move |_| { spawn(crate::request_sign_out(app)); },
                     Icon { name: "log-out" }
                     "Sign out"
                 }

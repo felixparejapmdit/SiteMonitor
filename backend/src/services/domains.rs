@@ -42,6 +42,7 @@ DELETE FROM domain_reviews r WHERE r.status = 'Pending' AND r.table_name = 'esta
 
 pub async fn reconcile<C: ConnectionTrait>(db: &C) -> AppResult<()> {
     db.execute_unprepared(RECONCILE).await?;
+    crate::routes::maint::classification::reconcile_projects(db).await?;
     Ok(())
 }
 
@@ -62,6 +63,9 @@ pub async fn reviews(db: &DatabaseConnection) -> AppResult<Vec<DomainReview>> {
 /// The change, its reason and who made it are logged; the record's schedule
 /// items and notices follow it.
 pub async fn classify(db: &DatabaseConnection, table: &str, id: Uuid, to: Domain, reason: &str, by: Uuid) -> AppResult<()> {
+    if !Domain::OPERATIONAL.contains(&to) {
+        return Err(AppError::bad("Estate work belongs to Construction or Maintenance. Financial projects are kept separately."));
+    }
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(AppError::bad("Say why this belongs to that workspace (kept in the history)."));

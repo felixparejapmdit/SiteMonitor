@@ -20,7 +20,7 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 | **Office Admin** | Office | Everything, including People, Access and Settings |
 | **Site Monitor** | Field staff | Today, Report, Schedule, Equipment, History, Crew, plus whatever Workforce tabs they're granted |
 
-- **Access matrix:** 27 permissions × people.
+- **Access matrix:** 27 permissions × people at the audit date (52 today; the current list is in `docs/FEATURES.md`).
   - Each role has defaults; the admin can add or remove single permissions per person, with a review step before saving and a change log.
   - The server checks the matrix on every action. Nobody can remove their own "Change access", and at least one active person always keeps it.
 - **The 27 permissions:**
@@ -77,7 +77,6 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
 - **Crew:**
   - Morning roster with −5 / −1 / +1 / +5 steppers.
   - Mid-day reallocation of crew between jobs.
-  - Zone suggestions come from the map.
 - **Schedule:** a staff view of the same calendar.
 - **Notifications** and **real-time updates** over WebSocket: changes show on every open screen.
 
@@ -120,7 +119,7 @@ All of it is Rust: Axum + SeaORM + PostgreSQL on the backend, Dioxus WebAssembly
   - Encode by Group Slip, Grid or Card.
   - Quick-fill and job-order printing.
 - **Monthly Attendance**
-- **OT Calculator** and **OT Entries:** Service 5's own screens. OT can also be logged by pasting a list of names.
+- **OT Calculator** and **OT Entries:** Service 5's own screens.
 - **Org Chart:** rebuilt; edit trade group and role; print job orders.
 - **History Log:** snapshots and the change history.
 - **Dependability:** reliability and versatility ranking, reliability badges, worker dossier.

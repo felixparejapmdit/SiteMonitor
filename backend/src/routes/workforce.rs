@@ -18,7 +18,7 @@ use shared::*;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::services::workforce::{self, Person};
+use crate::services::workforce::{self, ListPerson, Person};
 use crate::state::{AppState, CurrentUser};
 
 /// Health details stay with the clinic: the Medical column is blank without "Clinic ledger".
@@ -37,11 +37,16 @@ fn text(p: &Value, k: &str) -> String {
     }
 }
 
+/// People who see every worker: anyone not zone-scoped, and whoever manages the workforce.
+fn unscoped(user: &CurrentUser) -> bool {
+    !user.0.role.zone_scoped() || user.0.can(Permission::ManageWorkforce)
+}
+
 /// Which workers a Site Monitor may see and update: those whose Service 5 area
 /// is mapped to one of their zones, or whose project group works on a job in
 /// those zones. Everyone else sees everyone. `None` = no limit.
-async fn visible_ids(state: &AppState, user: &CurrentUser, people: &[Person]) -> AppResult<Option<HashSet<Uuid>>> {
-    if user.0.role != UserRole::SiteMonitor || user.0.can(Permission::ManageWorkforce) {
+async fn visible_ids(state: &AppState, user: &CurrentUser, people: &[ListPerson]) -> AppResult<Option<HashSet<Uuid>>> {
+    if unscoped(user) {
         return Ok(None);
     }
     let parents: HashMap<Uuid, Option<Uuid>> = crate::entities::spatial_area::Entity::find().all(&state.db).await?.into_iter().map(|a| (a.id, a.parent_id)).collect();
@@ -57,15 +62,29 @@ async fn visible_ids(state: &AppState, user: &CurrentUser, people: &[Person]) ->
         .filter_map(|v| v["id"].as_str().map(str::to_string))
         .collect();
     Ok(Some(people.iter().filter(|x| {
-        zone_of(&x.p, "workAreaId").is_some_and(mine)
-            || (x.p["deployableToJobsites"].as_bool() == Some(false) && zone_of(&x.p, "assignedZoneId").is_some_and(mine))
-            || areas.contains(&text(&x.p, "area")) || groups.contains(&text(&x.p, "projectGroup"))
-    }).map(|x| x.id).collect()))
+        let p = x.profile();
+        zone_of(p, "workAreaId").is_some_and(mine)
+            || (p["deployableToJobsites"].as_bool() == Some(false) && zone_of(p, "assignedZoneId").is_some_and(mine))
+            || areas.contains(&text(p, "area")) || groups.contains(&text(p, "projectGroup"))
+    }).map(ListPerson::id).collect()))
 }
 
+/// Everyone this person may see, and whether that is limited to their zones (`visible_ids`).
+pub(super) async fn visible_people(state: &AppState, user: &CurrentUser) -> AppResult<(Vec<ListPerson>, bool)> {
+    let people = workforce::list_people(&state.db).await?;
+    Ok(match visible_ids(state, user, &people).await? {
+        Some(ids) => (people.into_iter().filter(|x| ids.contains(&x.id())).collect(), true),
+        None => (people, false),
+    })
+}
+
+/// Refuses a zone-scoped person a worker outside their zones (only that worker is read).
 async fn require_visible(state: &AppState, user: &CurrentUser, id: Uuid) -> AppResult<()> {
-    let people = workforce::people(&state.db).await?;
-    match visible_ids(state, user, &people).await? {
+    if unscoped(user) {
+        return Ok(());
+    }
+    let target: Vec<ListPerson> = workforce::list_person(&state.db, id).await?.into_iter().collect();
+    match visible_ids(state, user, &target).await? {
         Some(ids) if !ids.contains(&id) => Err(AppError::forbidden("That person isn't in your zones. Ask the Office Admin to map their area to a zone.")),
         _ => Ok(()),
     }
@@ -85,6 +104,14 @@ const PROFILE_FIELDS: &[&str] = &[
 /// Clinic details inside attendance history entries (kept for the clinic only).
 const HEALTH_ENTRY_FIELDS: &[&str] = &["chiefComplaint", "diagnosis", "medicalLogId", "vitals"];
 const HEALTH_FIELDS: &[&str] = &["bloodType", "medicalNotes", "maintenanceMeds", "healthClearance", "medical", "healthAndClearance"];
+/// All that "Visitations" may change in a profile without "Manage workforce": group membership.
+const VISITATION_FIELDS: &[&str] = &["visitationGroup", "visitationRole"];
+
+/// The first field a visitations-only save names beyond the group and role, if any. Never
+/// compared with the stored value, so a refusal can't confirm a guess at a hidden field.
+fn beyond_visitations(body: &Value) -> Option<&str> {
+    body.as_object()?.keys().map(String::as_str).find(|k| !VISITATION_FIELDS.contains(k))
+}
 
 async fn person(state: &AppState, id: Uuid) -> AppResult<Person> {
     workforce::person(&state.db, id).await?.ok_or_else(|| AppError::not_found("worker"))
@@ -105,7 +132,7 @@ async fn patch(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
 }
 
 /// `patch` for a caller that already holds `PATCH_LOCK`.
-async fn patch_locked(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
+pub(super) async fn patch_locked(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Person> {
     let mut x = person(state, id).await?;
     let mut patch = patch.clone();
     if let Some(fields) = patch.as_object_mut() {
@@ -118,7 +145,27 @@ async fn patch_locked(state: &AppState, id: Uuid, patch: &Value) -> AppResult<Pe
         }
     }
     workforce::save_person(&state.db, id, &x.p).await?;
+    refresh_portals(state, Some(id)).await;
     Ok(x)
+}
+
+/// Live refresh for the portals of the active accounts linked to `worker`, or of every
+/// active Maytungkulin after a change to many workers (None). Never fails the edit.
+pub(super) async fn refresh_portals(state: &AppState, worker: Option<Uuid>) {
+    use crate::entities::user;
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let whose = match worker {
+        Some(w) => user::Column::WorkerId.eq(w),
+        None => user::Column::Role.eq(crate::convert::enc(&UserRole::Maytungkulin)),
+    };
+    match user::Entity::find().filter(whose).filter(user::Column::IsActive.eq(true)).all(&state.db).await {
+        Ok(accounts) => {
+            for a in accounts {
+                state.hub.changed_for(a.id, &[DataScope::Workforce]).await;
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "portal refresh skipped"),
+    }
 }
 
 /// Canonical zone IDs are checked at the write boundary; the whole deployment
@@ -164,7 +211,10 @@ async fn validate_deployment(state: &AppState, fields: &mut Map<String, Value>, 
 pub async fn photo(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<axum::response::Response> {
     use axum::response::IntoResponse;
     can_read_workforce(&user)?;
-    let url = text(&person(&state, id).await?.p, "photoUrl");
+    require_visible(&state, &user, id).await?;
+    let p = person(&state, id).await?.p;
+    // Older Service 5 records keep the picture in `photo`.
+    let url = ["photoUrl", "photo"].iter().map(|k| text(&p, k)).find(|u| u.starts_with("data:image/")).unwrap_or_default();
     let (head, data) = url.split_once(',').ok_or_else(|| AppError::not_found("photo"))?;
     let mime = head.strip_prefix("data:").and_then(|h| h.strip_suffix(";base64")).filter(|m| m.starts_with("image/")).ok_or_else(|| AppError::not_found("photo"))?;
     use base64::Engine;
@@ -197,8 +247,15 @@ pub async fn profile(State(state): State<AppState>, user: CurrentUser, Path(id):
 }
 
 /// `PUT /api/workers/{id}/profile` — saves personal details; other fields are ignored.
+/// "Visitations" alone changes only someone's visitation group and role.
 pub async fn save_profile(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(body): Json<Value>) -> AppResult<Json<Worker>> {
-    user.require(Permission::ManageWorkforce)?;
+    require_any(&user, &[Permission::ManageWorkforce, Permission::ManageVisitations])?;
+    if !user.0.can(Permission::ManageWorkforce) {
+        require_visible(&state, &user, id).await?;
+        if let Some(k) = beyond_visitations(&body) {
+            return Err(AppError::forbidden(format!("Changing \u{201c}{k}\u{201d} needs \u{201c}Manage workforce\u{201d}. Visitations change only the visitation group and role.")));
+        }
+    }
     let clinic = user.0.can(Permission::ManageClinic);
     let mut fields = Map::new();
     for (k, v) in body.as_object().into_iter().flatten() {
@@ -216,8 +273,8 @@ pub async fn save_profile(State(state): State<AppState>, user: CurrentUser, Path
     if let Some(a) = fields.get("aNumber").map(|a| a.as_str().map(str::to_string).unwrap_or_else(|| a.to_string())) {
         let a = a.trim().trim_matches('"').to_string();
         if !a.is_empty() {
-            if let Some(other) = workforce::people(&state.db).await?.into_iter().find(|x| x.id != id && text(&x.p, "aNumber") == a) {
-                return Err(AppError::bad(format!("A# {a} already belongs to {}.", text(&other.p, "name"))));
+            if let Some(other) = workforce::list_people(&state.db).await?.into_iter().find(|x| x.id() != id && text(x.profile(), "aNumber") == a) {
+                return Err(AppError::bad(format!("A# {a} already belongs to {}.", text(other.profile(), "name"))));
             }
         }
         fields.insert("aNumber".into(), json!(a));
@@ -396,17 +453,20 @@ fn counts(items: impl Iterator<Item = String>, blank: &str) -> Vec<(String, u32)
     v
 }
 
-/// `GET /api/workforce/summary` — the workforce dashboard.
+/// `GET /api/workforce/summary` — the workforce dashboard (a Site Monitor's zones only).
 pub async fn summary(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<WorkforceSummary>> {
     can_read_workforce(&user)?;
-    let active: Vec<Worker> = workforce::people(&state.db).await?.iter().map(workforce::worker_of).filter(|w| !w.archived).collect();
+    let (people, scoped) = visible_people(&state, &user).await?;
+    // The attendance log names people by A#, so a zone-limited trend counts theirs only.
+    let theirs: Option<HashSet<String>> = scoped.then(|| people.iter().map(|x| text(x.profile(), "aNumber")).collect());
+    let active: Vec<Worker> = people.iter().map(ListPerson::worker).filter(|w| !w.archived).collect();
     let trades = counts(active.iter().map(|w| w.trade.clone()), "No trade");
     let departments = counts(active.iter().map(|w| w.department.clone()), "No department");
     let since = (chrono::Local::now().date_naive() - chrono::Duration::days(13)).format("%Y-%m-%d").to_string();
     let mut days: BTreeMap<String, (HashSet<String>, HashSet<String>)> = BTreeMap::new();
     for e in workforce::list_records(&state.db, "attendance_log").await? {
         let d = text(&e, "date");
-        if d < since {
+        if d < since || theirs.as_ref().is_some_and(|a| !a.contains(&text(&e, "aNumber"))) {
             continue;
         }
         let slot = days.entry(d).or_default();
@@ -429,36 +489,43 @@ pub async fn summary(State(state): State<AppState>, user: CurrentUser) -> AppRes
 
 /// `GET /api/workforce/family-roster` — everyone's personal details for the
 /// printed reports (family roster, records update forms). Health details only
-/// with "Clinic ledger".
+/// with "Clinic ledger"; any other workforce grant gets names and numbers only.
+/// A Site Monitor or Office Staff gets their zones' people (`visible_ids`).
 pub async fn family_roster(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<Value>>> {
-    require_any(&user, &[Permission::ManageWorkforce, Permission::PrintWorkforce])?;
+    can_read_workforce(&user)?;
+    let full = user.0.can(Permission::ManageWorkforce) || user.0.can(Permission::PrintWorkforce);
     let clinic = user.0.can(Permission::ManageClinic);
-    let mut out: Vec<Value> = workforce::people(&state.db)
-        .await?
+    let (people, _) = visible_people(&state, &user).await?;
+    let mut out: Vec<Value> = people
         .into_iter()
         .filter_map(|x| {
-            let w = workforce::worker_of(&x);
+            let w = x.worker();
             if w.archived {
                 return None;
             }
-            let mut p = x.p;
+            let id = x.id();
+            let mut p = if full { x.into_profile() } else { json!({}) };
             let m = p.as_object_mut()?;
             for k in ["attendanceHistory", "assignmentHistory", "photoUrl"] {
                 m.remove(k);
+            }
+            // An older record's `photo` is only its data URL header in the list copy; the link below replaces it.
+            if m.get("photo").and_then(Value::as_str).is_some_and(|s| s.starts_with("data:")) {
+                m.remove("photo");
             }
             if !clinic {
                 for k in HEALTH_FIELDS {
                     m.remove(*k);
                 }
             }
-            m.insert("id".into(), json!(x.id));
+            m.insert("id".into(), json!(id));
             m.insert("name".into(), json!(w.name));
             m.insert("aNumber".into(), json!(w.a_number));
             m.insert("group".into(), json!(w.project_group));
             m.insert("trade".into(), json!(w.trade));
             // Service 5's print templates show photos; send a link, not the picture itself.
-            if w.has_photo {
-                m.insert("photoUrl".into(), json!(format!("/api/workers/{}/photo", x.id)));
+            if full && w.has_photo {
+                m.insert("photoUrl".into(), json!(format!("/api/workers/{id}/photo")));
             }
             Some(p)
         })
@@ -470,10 +537,8 @@ pub async fn family_roster(State(state): State<AppState>, user: CurrentUser) -> 
 /// `GET /api/workers` — everyone who manages crew can see the list.
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<Worker>>> {
     can_read_workforce(&user)?;
-    let people = workforce::people(&state.db).await?;
-    let visible = visible_ids(&state, &user, &people).await?;
-    let mut out: Vec<Worker> =
-        people.iter().filter(|x| visible.as_ref().is_none_or(|v| v.contains(&x.id))).map(|x| for_user(workforce::worker_of(x), &user)).collect();
+    let (people, _) = visible_people(&state, &user).await?;
+    let mut out: Vec<Worker> = people.iter().map(|x| for_user(x.worker(), &user)).collect();
     out.sort_by_key(|w| (w.archived, w.name.to_lowercase()));
     Ok(Json(out))
 }
@@ -494,8 +559,8 @@ async fn check(state: &AppState, req: &SaveWorkerRequest, id: Option<Uuid>) -> A
     }
     let a = req.a_number.trim();
     if !a.is_empty() {
-        if let Some(other) = workforce::people(&state.db).await?.into_iter().find(|x| Some(x.id) != id && text(&x.p, "aNumber") == a) {
-            return Err(AppError::bad(format!("A# {a} already belongs to {}.", text(&other.p, "name"))));
+        if let Some(other) = workforce::list_people(&state.db).await?.into_iter().find(|x| Some(x.id()) != id && text(x.profile(), "aNumber") == a) {
+            return Err(AppError::bad(format!("A# {a} already belongs to {}.", text(other.profile(), "name"))));
         }
     }
     let mut fields = json!({
@@ -551,10 +616,10 @@ async fn announce(state: &AppState, headers: Option<&HeaderMap>) {
     state.hub.changed_from(&[DataScope::Workforce], origin).await;
 }
 
-/// Any workforce module (or managing crew) needs the people list and the shared lists.
+/// Any workforce module (or managing crew, or the clinic) needs the people list and the shared lists.
 const WORKFORCE_MODULES: &[Permission] = &[
     Permission::ManageWorkforce, Permission::ManageCrew, Permission::ViewWorkforceReports, Permission::ManageDuty, Permission::ManageOvertime,
-    Permission::ManageVisitations, Permission::ManageSignatories, Permission::PrintWorkforce, Permission::BackupWorkforce,
+    Permission::ManageVisitations, Permission::ManageSignatories, Permission::PrintWorkforce, Permission::BackupWorkforce, Permission::ManageClinic,
 ];
 
 fn can_read_workforce(user: &CurrentUser) -> AppResult<()> {
@@ -562,6 +627,23 @@ fn can_read_workforce(user: &CurrentUser) -> AppResult<()> {
         return Ok(());
     }
     user.require(Permission::ManageCrew)
+}
+
+/// Marking attendance and moving people: the workforce modules, but not the clinic alone.
+fn can_update_crew(user: &CurrentUser) -> AppResult<()> {
+    if WORKFORCE_MODULES.iter().any(|p| *p != Permission::ManageClinic && user.0.can(*p)) {
+        return Ok(());
+    }
+    user.require(Permission::ManageCrew)
+}
+
+/// Backups, imports and snapshots hold every worker, so they stay with the office.
+fn whole_estate(user: &CurrentUser) -> AppResult<()> {
+    user.require(Permission::BackupWorkforce)?;
+    if user.0.role.zone_scoped() {
+        return Err(AppError::forbidden("Workforce backups, imports and snapshots cover the whole estate, so they are for the office."));
+    }
+    Ok(())
 }
 
 fn require_any(user: &CurrentUser, perms: &[Permission]) -> AppResult<()> {
@@ -588,7 +670,7 @@ fn today() -> String {
 
 /// `PUT /api/workers/{id}/status` — marks today's attendance and logs it.
 pub async fn set_status(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, headers: HeaderMap, Json(req): Json<WorkerStatusRequest>) -> AppResult<Json<Worker>> {
-    can_read_workforce(&user)?;
+    can_update_crew(&user)?;
     require_visible(&state, &user, id).await?;
     let w = one(&state, &user, id).await?;
     if w.status == req.status {
@@ -610,7 +692,7 @@ pub async fn set_status(State(state): State<AppState>, user: CurrentUser, Path(i
 /// `PUT /api/workers/{id}/reassign` (Shift+R) — moves someone to another group,
 /// area or department; each change goes in the assignment log.
 pub async fn reassign(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>, Json(req): Json<ReassignRequest>) -> AppResult<Json<Worker>> {
-    can_read_workforce(&user)?;
+    can_update_crew(&user)?;
     require_visible(&state, &user, id).await?;
     let w = one(&state, &user, id).await?;
     let changes = [("projectGroup", &w.project_group, req.project_group.trim()), ("area", &w.area, req.area.trim()), ("department", &w.department, req.department.trim())];
@@ -641,7 +723,7 @@ pub async fn groups(State(state): State<AppState>, user: CurrentUser) -> AppResu
         .filter_map(|v| Some((v["id"].as_str()?.to_string(), Uuid::parse_str(v["work_item_id"].as_str()?).ok()?)))
         .collect();
     let mut by: BTreeMap<String, WorkGroup> = BTreeMap::new();
-    for w in workforce::people(&state.db).await?.iter().map(workforce::worker_of).filter(|w| !w.archived && !w.project_group.is_empty()) {
+    for w in workforce::list_people(&state.db).await?.iter().map(ListPerson::worker).filter(|w| !w.archived && !w.project_group.is_empty()) {
         let g = by.entry(w.project_group.clone()).or_insert_with(|| WorkGroup { name: w.project_group.clone(), total: 0, present: 0, absent: 0, on_pass: 0, work_item_id: None });
         g.total += 1;
         match w.status {
@@ -673,6 +755,21 @@ pub async fn link_group(State(state): State<AppState>, user: CurrentUser, Json(r
     if name.is_empty() {
         return Err(AppError::bad("Choose a project group."));
     }
+    // The project it joins and the one it leaves: their workspace, and zones for zone-limited staff.
+    let leaving = workforce::list_records(&state.db, "group_links")
+        .await?
+        .into_iter()
+        .find(|v| v["id"].as_str() == Some(name))
+        .and_then(|v| Uuid::parse_str(v["work_item_id"].as_str()?).ok());
+    for job in req.work_item_id.into_iter().chain(leaving) {
+        // A removed project no longer holds the group; one in a hidden workspace still does.
+        let removed = Some(job) == leaving
+            && Some(job) != req.work_item_id
+            && crate::entities::work_item::Entity::find_by_id(job).one(&state.db).await?.is_none();
+        if !removed {
+            user.require_job(&state.db, job).await?;
+        }
+    }
     match req.work_item_id {
         Some(job) => {
             workforce::put_record(&state.db, "group_links", name, json!({ "work_item_id": job }), None).await?;
@@ -694,6 +791,10 @@ fn check_collection(user: &CurrentUser, collection: &str, write: bool) -> AppRes
             return Err(AppError::bad("The medical audit trail can't be edited."));
         }
         return user.require(Permission::ManageClinic);
+    }
+    if write && collection == "group_links" {
+        // `link_group` checks the projects joined and left (D-27); this route would skip that.
+        return Err(AppError::forbidden("Link a project group to its job on the Project Groups page."));
     }
     if write {
         user.require(module_of(collection))
@@ -773,7 +874,7 @@ pub async fn import(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> AppResult<Json<WorkforceImportReport>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     if bytes.is_empty() {
         return Err(AppError::bad("The file was empty. Please choose the backup again."));
     }
@@ -785,6 +886,7 @@ pub async fn import(
     let resolutions: Map<String, Value> = serde_json::from_str(&req.resolutions).unwrap_or_default();
     let report = workforce::import(&state.db, data, req.mode, req.allow_empty, &resolutions).await?;
     announce(&state, None).await;
+    refresh_portals(&state, None).await;
     tracing::info!(by = %user.0.name, file = %req.file_name, detected = %report.detected, workers = report.workers, "workforce import");
     Ok(Json(report))
 }
@@ -792,7 +894,7 @@ pub async fn import(
 /// `POST /api/workforce/import/preview` — Service 5's merge review: what merging the
 /// file would bring (new people, new attendance, newer sections) and the collisions to decide.
 pub async fn import_preview(State(state): State<AppState>, user: CurrentUser, headers: HeaderMap, bytes: Bytes) -> AppResult<Json<Value>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     if bytes.is_empty() {
         return Err(AppError::bad("The file was empty. Please choose the backup again."));
     }
@@ -810,7 +912,7 @@ pub async fn import_preview(State(state): State<AppState>, user: CurrentUser, he
 /// `GET /api/workforce/export` — one file with every workforce record, encrypted
 /// with the passphrase in `x-backup-passphrase` (`.agwcz`, the format Service 5 uses).
 pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ExportQuery>, headers: HeaderMap) -> AppResult<Json<Value>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     let mut all = workforce::export(&state.db).await?;
     // Selective backup (Service 5's backup picker): keep only the chosen lists.
     if let (Some(keep), Some(m)) = (q.collections.as_deref().filter(|c| !c.is_empty()), all.as_object_mut()) {
@@ -870,6 +972,7 @@ pub async fn start_day(State(state): State<AppState>, user: CurrentUser, headers
         workforce::save_person(&state.db, x.id, &x.p).await?;
     }
     announce(&state, Some(&headers)).await;
+    refresh_portals(&state, None).await;
     Ok(Json(json!({ "applied": applied })))
 }
 
@@ -897,6 +1000,7 @@ pub async fn delete_workers(State(state): State<AppState>, user: CurrentUser, he
         deleted += state.db.execute(stmt("DELETE FROM workers WHERE id = $1", vec![(*id).into()])).await?.rows_affected();
     }
     announce(&state, Some(&headers)).await;
+    refresh_portals(&state, None).await;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -905,13 +1009,13 @@ fn stmt(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
 }
 
 /// Who was on which project each day: (date, project, A#, name, status, task),
-/// the newest record per person and day winning.
-fn roster_rows(days: Vec<(String, Vec<Value>)>) -> Vec<Value> {
+/// the newest record per person and day winning. `theirs`: only these A#s.
+fn roster_rows(days: Vec<(String, Vec<Value>)>, theirs: Option<&HashSet<String>>) -> Vec<Value> {
     let mut best: BTreeMap<(String, String), Value> = BTreeMap::new();
     for (d, workers) in days {
         for w in workers {
             let (p, a) = (text(&w, "project"), text(&w, "aNumber"));
-            if p.is_empty() || a.is_empty() {
+            if p.is_empty() || a.is_empty() || theirs.is_some_and(|t| !t.contains(&a)) {
                 continue;
             }
             let status = if text(&w, "dailyStatus").is_empty() { text(&w, "status") } else { text(&w, "dailyStatus") };
@@ -936,13 +1040,14 @@ pub async fn dependability(State(state): State<AppState>, user: CurrentUser) -> 
         Value::String(x) => chrono::DateTime::parse_from_rfc3339(x).map(|d| d.timestamp_millis()).unwrap_or(0),
         _ => chrono::NaiveDate::parse_from_str(date.get(..10).unwrap_or(""), "%Y-%m-%d").map(|d| d.and_hms_opt(8, 0, 0).unwrap().and_utc().timestamp_millis()).unwrap_or(0),
     };
-    let out = workforce::people(&state.db)
+    let out = visible_people(&state, &user)
         .await?
+        .0
         .into_iter()
         .map(|x| {
-            let w = workforce::worker_of(&x);
-            let live = |k: &str| text(&x.p, k);
-            let mut records: Vec<Value> = match x.p["attendanceHistory"].as_array().filter(|h| !h.is_empty()) {
+            let w = x.worker();
+            let live = |k: &str| text(x.profile(), k);
+            let mut records: Vec<Value> = match x.profile()["attendanceHistory"].as_array().filter(|h| !h.is_empty()) {
                 Some(h) => h
                     .iter()
                     .map(|e| {
@@ -963,7 +1068,7 @@ pub async fn dependability(State(state): State<AppState>, user: CurrentUser) -> 
                     .collect(),
             };
             records.sort_by_key(|r| std::cmp::Reverse(r["timestamp"].as_i64().unwrap_or(0)));
-            json!({ "id": x.id, "name": w.name, "aNumber": w.a_number, "trade": w.trade, "hasPhoto": w.has_photo, "archived": w.archived, "records": records })
+            json!({ "id": x.id(), "name": w.name, "aNumber": w.a_number, "trade": w.trade, "hasPhoto": w.has_photo, "archived": w.archived, "records": records })
         })
         .collect();
     Ok(Json(out))
@@ -976,14 +1081,17 @@ pub async fn project_history(State(state): State<AppState>, user: CurrentUser) -
         .into_iter()
         .map(|(at, data)| (at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(), data["workers"].as_array().cloned().unwrap_or_default()))
         .collect();
-    let now: Vec<Value> = workforce::people(&state.db).await?.into_iter().filter(|x| !workforce::worker_of(x).archived).map(|x| x.p).collect();
+    let (people, scoped) = visible_people(&state, &user).await?;
+    // Snapshots name people by A#, so a zone-limited reader gets their people's rows only (as `summary`).
+    let theirs: Option<HashSet<String>> = scoped.then(|| people.iter().map(|x| text(x.profile(), "aNumber")).collect());
+    let now: Vec<Value> = people.into_iter().filter(|x| !x.worker().archived).map(ListPerson::into_profile).collect();
     days.push((today(), now));
-    Ok(Json(roster_rows(days)))
+    Ok(Json(roster_rows(days, theirs.as_ref())))
 }
 
 /// `GET /api/workforce/snapshots`
 pub async fn snapshots(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<WorkforceSnapshotInfo>>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     let rows = state.db.query_all(stmt("SELECT id, taken_at, reason, workers FROM workforce_snapshots ORDER BY taken_at DESC", vec![])).await?;
     Ok(Json(
         rows.iter()
@@ -1001,7 +1109,7 @@ pub async fn snapshots(State(state): State<AppState>, user: CurrentUser) -> AppR
 
 /// `POST /api/workforce/snapshots` — "take a snapshot now".
 pub async fn take_snapshot(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<WorkforceSnapshotInfo>>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     workforce::snapshot(&state.db, "manual").await?;
     snapshots(State(state), user).await
 }
@@ -1009,12 +1117,13 @@ pub async fn take_snapshot(State(state): State<AppState>, user: CurrentUser) -> 
 /// `POST /api/workforce/snapshots/{id}/restore` — puts the workforce data back
 /// as it was (the current data is snapshotted first, and empty parts never wipe).
 pub async fn restore_snapshot(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<WorkforceImportReport>> {
-    user.require(Permission::BackupWorkforce)?;
+    whole_estate(&user)?;
     let data = workforce::snapshot_data(&state.db, id).await?.ok_or_else(|| AppError::not_found("snapshot"))?;
     let mut n = workforce::normalize(data)?;
     n.label = "Snapshot restore".into();
     let report = workforce::import(&state.db, n, ImportMode::Replace, false, &serde_json::Map::new()).await?;
     announce(&state, None).await;
+    refresh_portals(&state, None).await;
     Ok(Json(report))
 }
 
@@ -1053,16 +1162,51 @@ mod tests {
         assert!(staged(&Value::Null, today).is_none());
     }
 
+    fn someone(role: &str, permissions: &[&str]) -> CurrentUser {
+        CurrentUser(serde_json::from_value(json!({ "id": Uuid::nil(), "name": "", "role": role, "phone": "", "username": "", "assigned_area_ids": [], "permissions": permissions })).unwrap())
+    }
+
+    #[test]
+    fn single_grants_reach_only_their_part() {
+        // Visitations alone: the group and role only. Any other field is refused whatever its
+        // value, so a 200 or 403 can't confirm a guess at a field this grant can't read.
+        assert_eq!(beyond_visitations(&json!({ "visitationGroup": "B", "visitationRole": "Member" })), None);
+        assert_eq!(beyond_visitations(&json!({ "visitationGroup": "B", "phone": "0917 000 0000" })), Some("phone"));
+        assert_eq!(beyond_visitations(&json!({ "bloodType": "A+" })), Some("bloodType"));
+        assert_eq!(beyond_visitations(&json!({ "healthClearance": null })), Some("healthClearance"));
+        // Project links go through `link_group`, which checks the projects; the generic list route refuses them.
+        let office = someone("OfficeAdmin", &["ManageWorkforce"]);
+        assert!(matches!(check_collection(&office, "group_links", true), Err(AppError::Forbidden(_))));
+        assert!(check_collection(&office, "group_links", false).is_ok());
+        assert!(check_collection(&office, "area_zones", true).is_ok());
+        // The clinic reads the people and lists but doesn't mark attendance; backups stay with the office.
+        let clinic = someone("OfficeStaff", &["ManageClinic"]);
+        assert!(can_read_workforce(&clinic).is_ok());
+        assert!(can_update_crew(&clinic).is_err());
+        assert!(can_update_crew(&someone("OfficeStaff", &["ManageDuty"])).is_ok());
+        assert!(can_update_crew(&someone("SiteMonitor", &["ManageCrew"])).is_ok());
+        assert!(whole_estate(&someone("OfficeAdmin", &["BackupWorkforce"])).is_ok());
+        assert!(whole_estate(&someone("OfficeStaff", &["BackupWorkforce"])).is_err());
+        assert!(whole_estate(&someone("SiteMonitor", &["BackupWorkforce"])).is_err());
+        assert!(whole_estate(&someone("OfficeAdmin", &[])).is_err());
+    }
+
     #[test]
     fn roster_keeps_the_newest_record_per_person_and_day() {
-        let rows = roster_rows(vec![
+        let days = vec![
             ("2026-11-19".into(), vec![json!({ "aNumber": 1, "name": "A", "project": "Hall", "dailyStatus": "Absent" })]),
             ("2026-11-19".into(), vec![json!({ "aNumber": "1", "name": "A", "project": "Hall", "dailyStatus": "Present" }), json!({ "aNumber": "2", "name": "B", "project": "" })]),
-            ("2026-11-20".into(), vec![json!({ "aNumber": "1", "name": "A", "project": "Pool", "status": "Passes" })]),
-        ]);
-        assert_eq!(rows.len(), 2);
+            ("2026-11-20".into(), vec![json!({ "aNumber": "1", "name": "A", "project": "Pool", "status": "Passes" }), json!({ "aNumber": "3", "name": "C", "project": "Pool" })]),
+        ];
+        let rows = roster_rows(days.clone(), None);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["date"], "2026-11-20");
         assert_eq!(rows[0]["status"], "Passes");
-        assert_eq!(rows[1]["status"], "Present");
+        assert_eq!(rows[2]["status"], "Present");
+        // A zone-limited reader gets their people's rows only.
+        let theirs = HashSet::from(["3".to_string()]);
+        let rows = roster_rows(days, Some(&theirs));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "C");
     }
 }

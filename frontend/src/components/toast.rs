@@ -42,6 +42,18 @@ pub fn ToastHost() -> Element {
                                 p { class: "text-sm text-muted mt-0.5 leading-snug", "{body}" }
                             }
                         }
+                        if let Some(a) = t.action.clone() {
+                            button {
+                                class: "btn-secondary text-xs",
+                                "data-testid": "toast-action",
+                                onclick: move |_| {
+                                    (a.run)();
+                                    let id = t.id;
+                                    spawn(async move { dismiss_toast(toasts, id).await });
+                                },
+                                "{a.label}"
+                            }
+                        }
                         button {
                             class: "text-muted hover:text-ink transition-colors -mr-1",
                             "aria-label": "Dismiss",

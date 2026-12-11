@@ -6,7 +6,7 @@
  * Snapshot. Seeded with "Load sample data" (16 people with duty, OT, etc.).
  */
 import { Page } from "@playwright/test";
-import { expect, openAs, resetDatabase, test } from "./helpers";
+import { CONFIRM, expect, openAs, resetDatabase, test } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
@@ -15,7 +15,7 @@ test.beforeAll(async ({ browser }) => {
   resetDatabase();
   const page = await browser.newPage();
   await openAs(page, "OfficeAdmin", "/");
-  const res = await page.request.post("/api/settings/sample-data");
+  const res = await page.request.post("/api/settings/sample-data", { data: CONFIRM.sampleData });
   expect(res.ok(), await res.text()).toBeTruthy();
   await page.close();
 });
@@ -110,7 +110,7 @@ test("Reassign Volunteers: several people to a project, logged, with the notice"
 
 test("dashboard rosters, org chart trade roles, archived personnel", async ({ page, request }) => {
   const problems = watch(page);
-  await openAs(page, "OfficeAdmin", "/workforce");
+  await openAs(page, "OfficeAdmin", "/workforce/dashboard");
   await page.getByTestId("wf-donut-Absent").click();
   await expect(page.getByTestId("roster-modal")).toContainText("Paolo Garcia");
   await page.keyboard.press("Escape");

@@ -17,6 +17,8 @@ pub struct Model {
     pub dismissed: bool,
     pub dedupe_key: Option<String>,
     pub domain: Option<String>,
+    /// A personal notice: only this account sees it (migration 24). `None` = the whole audience role.
+    pub recipient_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

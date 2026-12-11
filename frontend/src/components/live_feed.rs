@@ -102,7 +102,7 @@ pub fn PhotoStrip(items: Vec<ActivityItem>) -> Element {
                         rsx! {
                             Link { key: "{a.id}", to: Route::Project { id: a.work_item_id },
                                 class: "relative shrink-0 w-64 sm:w-72 aspect-video rounded-xl overflow-hidden snap-start group bg-hover border border-line",
-                                img { src: "{a.image_url.clone().unwrap_or_default()}", alt: "{a.title}", class: "w-full h-full object-cover transition-transform duration-700 group-hover:scale-105" }
+                                img { src: "{a.image_url.clone().unwrap_or_default()}", alt: "{a.title}", loading: "lazy", decoding: "async", class: "w-full h-full object-cover transition-transform duration-700 group-hover:scale-105" }
                                 div { class: "absolute inset-x-0 bottom-0 px-3 py-2.5 bg-gradient-to-t from-black/75 via-black/30 to-transparent text-white",
                                     p { class: "text-sm font-medium truncate", "{job}" }
                                     p { class: "text-xs opacity-80", "{util::relative(a.at)}" }
@@ -200,7 +200,7 @@ pub fn LiveFeed(items: Vec<ActivityItem>) -> Element {
                             li { key: "{a.id}", class: "rise-in",
                                 Link { to: Route::Project { id: a.work_item_id }, class: "flex gap-3 px-4 py-3 hover:bg-hover/50 transition-colors", "data-testid": "feed-item",
                                     match a.image_url.clone() {
-                                        Some(src) => rsx! { img { src: "{src}", alt: "", class: "w-14 aspect-video object-cover rounded-md border border-line shrink-0" } },
+                                        Some(src) => rsx! { img { src: "{src}", alt: "", loading: "lazy", decoding: "async", class: "w-14 aspect-video object-cover rounded-md border border-line shrink-0" } },
                                         None => rsx! { span { class: "w-8 h-8 rounded-full flex items-center justify-center shrink-0 {tint}", Icon { name: icon, size: 14 } } },
                                     }
                                     div { class: "min-w-0 flex-1",

@@ -23,15 +23,33 @@ enum Filter {
     Archived,
 }
 
+/// Rows a long people list draws before "Show more"; search and filters still cover everyone.
+pub const ROWS_AT_ONCE: usize = 200;
+/// How long the Personnel search waits for typing to pause.
+const SEARCH_PAUSE_MS: u32 = 150;
+
+/// "Show N more" under a list drawn `ROWS_AT_ONCE` at a time.
+#[component]
+pub fn ShowMore(total: usize, limit: Signal<usize>, testid: &'static str) -> Element {
+    let mut limit = limit;
+    rsx! {
+        if total > limit() {
+            button { class: "btn-secondary w-full no-print", "data-testid": "{testid}",
+                onclick: move |_| limit += ROWS_AT_ONCE,
+                "Show {(total - limit()).min(ROWS_AT_ONCE)} more ({limit()} of {total} shown)"
+            }
+        }
+    }
+}
+
 #[component]
 pub fn PersonnelView() -> Element {
     let app = use_app();
     let can_edit = app.can(Permission::ManageWorkforce);
-    let workers = use_resource(|| async {
-        let _ = REFRESH();
-        api::get::<Vec<Worker>>("/workers").await
-    });
+    let workers = use_resource(move || async move { crate::views::workforce_ops::workers_list(app).await });
+    // The search box filters once typing pauses: each pass rebuilds the list and its print table.
     let mut query = use_signal(String::new);
+    let mut typed = use_signal(|| 0u32);
     let mut filter = use_signal(|| Filter::All);
     let mut editing = use_signal(|| None::<Option<Worker>>);
     let mut reassigning = use_signal(|| None::<Worker>);
@@ -46,6 +64,8 @@ pub fn PersonnelView() -> Element {
     let mut action = use_signal(|| None::<Bulk>);
     let mut new_day = use_signal(|| false);
     let mut show_cols = use_signal(|| false);
+    // Rows drawn at once: a thousand people would block the page for ~200 ms (Phase 03).
+    let limit = use_signal(|| ROWS_AT_ONCE);
     // Extra details shown on each row (Service 5's "Columns"), remembered on this device.
     let mut cols = use_signal(|| util::storage_get(COLS_KEY).unwrap_or_else(|| "task,project".into()).split(',').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>());
 
@@ -83,6 +103,7 @@ pub fn PersonnelView() -> Element {
     let chosen: Vec<Worker> = all.iter().filter(|w| picked().contains(&w.id)).cloned().collect();
     let all_picked = !shown.is_empty() && shown.iter().all(|w| picked().contains(&w.id));
     let shown_ids: Vec<Uuid> = shown.iter().map(|w| w.id).collect();
+    let total = shown.len();
     let cols_now = cols();
     let clinic = app.can(Permission::ManageClinic);
     let column_choices: Vec<(&'static str, &'static str)> = EXTRA.iter().copied().filter(|(k, _)| *k != "medical" || clinic).collect();
@@ -187,8 +208,18 @@ pub fn PersonnelView() -> Element {
                 r#type: "search",
                 autofocus: true,
                 placeholder: "Search by name, A#, trade, area or group",
-                value: "{query}",
-                oninput: move |e| query.set(e.value()),
+                // Not tied to `query`, so a late filter pass never undoes what is being typed.
+                oninput: move |e| {
+                    let (text, n) = (e.value(), *typed.peek() + 1);
+                    typed.set(n);
+                    async move {
+                        gloo_timers::future::TimeoutFuture::new(SEARCH_PAUSE_MS).await;
+                        // Only the last keystroke's text is applied.
+                        if *typed.peek() == n {
+                            query.set(text);
+                        }
+                    }
+                },
             }
             div { class: "flex flex-wrap items-center gap-2 no-print", "data-testid": "personnel-filters",
                 FilterSelect { id: "f-trade", label: "Trade", all: "All trades", options: trades, value: f_trade(), on_change: move |v| f_trade.set(v) }
@@ -243,11 +274,11 @@ pub fn PersonnelView() -> Element {
                                 for id in &shown_ids { if e.checked() { p.insert(*id); } else { p.remove(id); } }
                             }
                         }
-                        "Select all {shown.len()} shown"
+                        "Select all {shown.len()} that match"
                     }
                 }
                 ul { class: "card divide-y divide-line no-print", "data-testid": "worker-list",
-                    for w in shown {
+                    for w in shown.into_iter().take(limit()) {
                         li {
                             key: "{w.id}",
                             class: "flex flex-wrap items-center gap-3 px-4 py-3 focus:outline-none focus-visible:bg-hover",
@@ -276,8 +307,17 @@ pub fn PersonnelView() -> Element {
                             }
                             div { class: "flex-1 min-w-0",
                                 p { class: "font-medium truncate",
-                                    "{w.name}"
-                                    if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                    if can_edit {
+                                        // The name and A# open the same editor as Edit info.
+                                        button { class: "text-left hover:underline", "data-testid": "worker-name-edit", title: "Edit info",
+                                            onclick: { let w = w.clone(); move |_| editing.set(Some(Some(w.clone()))) },
+                                            "{w.name}"
+                                            if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                        }
+                                    } else {
+                                        "{w.name}"
+                                        if !w.a_number.is_empty() { span { class: "text-muted font-normal ml-2 tabular", "A# {w.a_number}" } }
+                                    }
                                 }
                                 p { class: "text-sm text-muted truncate",
                                     {[w.trade.as_str(), w.area.as_str(), w.project_group.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ")}
@@ -310,7 +350,7 @@ pub fn PersonnelView() -> Element {
                                     let w4 = w.clone();
                                     rsx! {
                                         button { class: "btn-icon btn-ghost", "aria-label": "Profile of {w.name}", title: "Personal details", "data-testid": "profile-worker", onclick: move |_| profiling.set(Some(w4.clone())), Icon { name: "info" } }
-                                        button { class: "btn-icon btn-ghost", "aria-label": "Edit {w.name}", "data-testid": "edit-worker", onclick: move |_| editing.set(Some(Some(w2.clone()))), Icon { name: "edit" } }
+                                        button { class: "btn-ghost h-9 px-2", "aria-label": "Edit info for {w.name}", title: "Edit info", "data-testid": "edit-worker", onclick: move |_| editing.set(Some(Some(w2.clone()))), Icon { name: "edit" } span { class: "hidden sm:inline", "Edit info" } }
                                     }
                                 }
                             }
@@ -319,6 +359,7 @@ pub fn PersonnelView() -> Element {
                 }
             }
         }
+        ShowMore { total, limit, testid: "show-more-workers" }
         if let Some(target) = editing() {
             WorkerModal { worker: target, on_close: move |_| editing.set(None) }
         }
@@ -370,9 +411,26 @@ pub fn extra_value(w: &Worker, k: &str) -> String {
     }
 }
 
-/// One CSV cell, quoted when it holds a comma, quote or line break.
+/// One CSV cell, quoted when it holds a comma, quote or line break. A cell a
+/// spreadsheet would run as a formula (`=`, `+`, `-`, `@`, tab, CR) gets a leading `'`.
 pub fn csv_cell(v: &str) -> String {
-    if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
+    let v = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
+    if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_cell;
+
+    #[test]
+    fn formulas_are_written_as_text() {
+        assert_eq!(csv_cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_cell("+63 912"), "'+63 912");
+        assert_eq!(csv_cell("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_cell("-5"), "'-5");
+        assert_eq!(csv_cell("Ana, Jun"), "\"Ana, Jun\"");
+        assert_eq!(csv_cell("plain"), "plain");
+    }
 }
 
 #[component]
@@ -654,6 +712,62 @@ pub fn StartDayModal(on_close: EventHandler<()>) -> Element {
                     button { class: "btn-primary", "data-testid": "start-day-confirm", disabled: busy(), onclick: go, if busy() { Spinner {} } "Start new day" }
                 }
             }
+        }
+    }
+}
+
+/// "Update Worker Info": find anyone by name, A#, trade or group, then edit them in the usual editor.
+/// Only offered with ManageWorkforce, the permission the editor and the server already require.
+#[component]
+pub fn UpdateWorkerInfo(people: Vec<Worker>) -> Element {
+    let mut picking = use_signal(|| false);
+    let mut q = use_signal(String::new);
+    let mut editing = use_signal(|| None::<Worker>);
+    let needle = q().trim().to_lowercase();
+    let matches: Vec<Worker> = people
+        .iter()
+        .filter(|w| needle.is_empty() || [&w.name, &w.a_number, &w.trade, &w.project_group].iter().any(|f| f.to_lowercase().contains(&needle)))
+        .take(50)
+        .cloned()
+        .collect();
+    rsx! {
+        button { class: "btn-secondary h-9", "data-testid": "qa-update-worker",
+            onclick: move |_| {
+                q.set(String::new());
+                picking.set(true);
+            },
+            Icon { name: "edit" }
+            "Update Worker Info"
+        }
+        if picking() {
+            Modal { title: "Update worker info", on_close: move |_| picking.set(false),
+                div { class: "p-5 space-y-3",
+                    h2 { class: "font-semibold text-lg", "Update worker info" }
+                    div {
+                        label { class: "label", r#for: "uwi-q", "Find a worker" }
+                        input { id: "uwi-q", class: "field", r#type: "search", autofocus: true, placeholder: "Name, A#, trade or group", "data-testid": "uwi-search",
+                            value: "{q}", oninput: move |e| q.set(e.value()) }
+                    }
+                    if matches.is_empty() {
+                        p { class: "hint", "No one matches." }
+                    } else {
+                        ul { class: "max-h-80 overflow-y-auto divide-y divide-line", "data-testid": "uwi-list",
+                            for w in matches {
+                                li { key: "{w.id}",
+                                    button { class: "w-full text-left px-2 py-2 rounded hover:bg-hover", "data-testid": "uwi-pick",
+                                        onclick: { let w = w.clone(); move |_| { picking.set(false); editing.set(Some(w.clone())); } },
+                                        p { class: "font-medium", "{w.name}" }
+                                        p { class: "text-xs text-muted", {[format!("A# {}", w.a_number), w.trade.clone(), w.project_group.clone()].into_iter().filter(|s| !s.is_empty() && s != "A# ").collect::<Vec<_>>().join(" · ")} }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(w) = editing() {
+            WorkerModal { worker: Some(w), on_close: move |_| editing.set(None) }
         }
     }
 }

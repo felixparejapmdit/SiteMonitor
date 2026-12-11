@@ -2,7 +2,7 @@
  * Settings → Estate data: clear everything, or load the sample estate.
  * People, their sign-ins and settings always survive.
  */
-import { BASE_URL, DEMO_PASSWORD, api, completeSetup, expect, openAs, resetDatabase, resetDatabaseEmpty, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, DEMO_PASSWORD, api, completeSetup, expect, openAs, resetDatabase, resetDatabaseEmpty, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.beforeAll(() => resetDatabase());
@@ -12,8 +12,8 @@ let sampleProjects = 0;
 
 test("only people who may change settings can clear or replace the estate", async ({ request }) => {
   const jun = await userFor(request, "SiteMonitor", "Jun");
-  expect((await api(request, jun).post("/settings/clear-data")).status()).toBe(403);
-  expect((await api(request, jun).post("/settings/sample-data")).status()).toBe(403);
+  expect((await api(request, jun).post("/settings/clear-data", CONFIRM.clearData)).status()).toBe(403);
+  expect((await api(request, jun).post("/settings/sample-data", CONFIRM.sampleData)).status()).toBe(403);
   sampleProjects = (await json(await request.get("/api/work-items"))).length;
   expect(sampleProjects).toBeGreaterThan(5);
 });
@@ -45,12 +45,14 @@ test("clear data leaves an empty estate on a blank map, and everyone keeps their
   const after = await json(await request.get("/api/users"));
   expect(after.map((u: any) => u.id).sort()).toEqual(before.map((u: any) => u.id).sort());
   expect(after.every((u: any) => u.assigned_area_ids.length === 0)).toBeTruthy();
-  // The workforce goes too: people, every list, and snapshots.
+  // The workforce goes too: people and every list. Snapshots stay, with one
+  // taken just before, so the cleared workforce can be brought back (Phase 02).
   expect(await json(await request.get("/api/workers"))).toEqual([]);
   for (const list of ["duty_schedules", "ot_entries", "signatories", "visitations", "attendance_log"]) {
     expect(await json(await request.get(`/api/workforce/records/${list}`)), list).toEqual([]);
   }
-  expect(await json(await request.get("/api/workforce/snapshots"))).toEqual([]);
+  const snapshots = await json(await request.get("/api/workforce/snapshots"));
+  expect(snapshots[0]).toMatchObject({ reason: "before Clear data", workers: 1 });
 });
 
 test("load sample data brings the sample estate back, worked by the people already here", async ({ page, request }) => {

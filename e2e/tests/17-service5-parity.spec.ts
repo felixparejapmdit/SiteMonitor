@@ -271,7 +271,7 @@ test("personnel: Excel export and CV / biodata profiles", async ({ page }) => {
 });
 
 test("dashboard: stale task alerts can mark everyone flagged at once", async ({ page, request }) => {
-  await openAs(page, "OfficeAdmin", "/workforce");
+  await openAs(page, "OfficeAdmin", "/workforce/dashboard");
   await expect(page.getByTestId("wf-stale")).toContainText("Ramos, Elena");
   await page.getByTestId("stale-all-OnPass").click();
   await expect.poll(async () => (await byA(request, "501")).status).toBe("OnPass");

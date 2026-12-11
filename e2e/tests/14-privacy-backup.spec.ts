@@ -4,7 +4,7 @@
  * between machines as passphrase-encrypted packages that keep local sign-ins.
  */
 import { request as pwRequest } from "@playwright/test";
-import { BASE_URL, auditData, expect, openAs, resetDatabase, test, userFor, setClinic } from "./helpers";
+import { BASE_URL, CONFIRM, auditData, expect, openAs, resetDatabase, test, userFor, setClinic } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
@@ -55,11 +55,11 @@ test("a database package is encrypted, needs its passphrase, and restores everyt
   const usersBefore = await (await request.get("/api/users")).json();
   const ana = (await (await request.get("/api/workers")).json()).find((w: any) => w.a_number === "901");
   await request.post("/api/workers/delete", { data: { ids: [ana.id] } });
-  await request.post("/api/settings/clear-data");
+  expect((await request.post("/api/settings/clear-data", { data: CONFIRM.clearData })).status()).toBe(204);
   expect((await (await request.get("/api/work-items")).json()).length).toBe(0);
 
   // …a wrong passphrase changes nothing…
-  const upload = (pass: string) => request.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(pass) } });
+  const upload = (pass: string) => request.post("/api/settings/restore", { data: Buffer.from(file), headers: { "content-type": "application/octet-stream", ...hexPass(pass), ...CONFIRM.restore } });
   const wrong = await upload("not the passphrase");
   expect(wrong.status()).toBe(400);
   expect((await wrong.json()).message).toContain("Wrong passphrase");

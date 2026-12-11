@@ -10,11 +10,13 @@ use uuid::Uuid;
 
 use super::{worker_name, MaintGate, EPOCH};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::use_app;
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 3] = ["To encode", "Review", "All encoded"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-inspections";
+pub const TABS: [&str; 3] = ["To encode", "Review", "All encoded"];
 
 #[derive(serde::Deserialize, Clone, PartialEq)]
 struct ForForm {
@@ -22,6 +24,15 @@ struct ForForm {
     template: ChecklistTemplate,
     area_label: String,
     sheet: Option<InspectionSheet>,
+}
+
+/// The list a tab shows, filtered on the server before its cap.
+fn list_path(tab: &str) -> &'static str {
+    match tab {
+        "Review" => "/maintenance/inspections?status=Submitted",
+        "All encoded" => "/maintenance/inspections",
+        _ => "/maintenance/inspections?pending=true",
+    }
 }
 
 #[component]
@@ -32,28 +43,22 @@ pub fn InspectionsPage() -> Element {
 #[component]
 fn InspectionsView() -> Element {
     let app = use_app();
-    let mut tab = use_signal(|| "To encode");
+    let tab = move || current_tab(PAGE, &TABS);
     let mut open = use_signal(|| None::<Uuid>);
     let mut reload = use_signal(|| 0u32);
     let returned = use_resource(move || async move {
         let _ = (EPOCH(), reload());
         api::get::<Vec<FormRow>>("/maintenance/forms?status=Returned").await.ok()
     });
+    // Each tab's rows, filtered on the server before its cap. "To encode" also
+    // lists forms whose latest revision is a draft or was returned for correction.
     let inspections = use_resource(move || async move {
         let _ = (EPOCH(), reload());
-        api::get::<Vec<InspectionRow>>("/maintenance/inspections").await.ok()
+        let t = tab();
+        api::get::<Vec<InspectionRow>>(list_path(t)).await.ok().map(|rows| (t, rows))
     });
-    let all = inspections().flatten().unwrap_or_default();
-    // Forms whose latest revision is a draft or was returned for correction are
-    // also "to encode" (older revisions keep their status for the history).
-    let mut latest: HashMap<Uuid, &InspectionRow> = HashMap::new();
-    for r in all.iter() {
-        let e = latest.entry(r.inspection.form_id).or_insert(r);
-        if r.inspection.revision > e.inspection.revision {
-            *e = r;
-        }
-    }
-    let pending: Vec<InspectionRow> = latest.values().filter(|r| matches!(r.inspection.status, InspectionStatus::Draft | InspectionStatus::ReturnedForCorrection)).map(|r| (*r).clone()).collect();
+    // None while another tab's rows are still showing.
+    let listed: Option<Vec<InspectionRow>> = inspections().flatten().filter(|(t, _)| *t == tab()).map(|(_, rows)| rows);
     let can_encode = app.can(Permission::EncodeInspections);
     rsx! {
         div { class: "space-y-5 rise-in",
@@ -64,15 +69,15 @@ fn InspectionsView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Inspections",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "in-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             match tab() {
                 "To encode" => rsx! {
                     section { class: "card p-4 space-y-3", "data-testid": "to-encode",
-                        match returned().flatten() {
+                        match returned().flatten().zip(listed) {
                             None => rsx! { Spinner {} },
-                            Some(forms) => {
+                            Some((forms, pending)) => {
                                 let mut rows: Vec<(Uuid, String, String, String)> = forms.iter().map(|f| (f.form.id, f.form.serial.clone(), f.area_label.clone(), "Returned".to_string())).collect();
                                 for r in pending.iter() {
                                     // One row per form: a returned form with a draft shows the draft's status.
@@ -103,8 +108,10 @@ fn InspectionsView() -> Element {
                         }
                     }
                 },
-                "Review" => rsx! { InspectionList { rows: all.iter().filter(|r| r.inspection.status == InspectionStatus::Submitted).cloned().collect::<Vec<_>>(), on_open: move |f| open.set(Some(f)) } },
-                _ => rsx! { InspectionList { rows: all.clone(), on_open: move |f| open.set(Some(f)) } },
+                _ => match listed {
+                    None => rsx! { section { class: "card p-4", Spinner {} } },
+                    Some(rows) => rsx! { InspectionList { rows, on_open: move |f| open.set(Some(f)) } },
+                },
             }
         }
         if let Some(form_id) = open() {
@@ -353,5 +360,17 @@ fn Encoder(form_id: Uuid, on_close: EventHandler<()>) -> Element {
                 p { class: "text-xs text-muted", "Inspector on paper: {worker_name(&people, inspector())}. Encoded under your own account; the paper serial is kept with every line." }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tab_asks_the_server_for_its_own_rows() {
+        assert_eq!(list_path("To encode"), "/maintenance/inspections?pending=true");
+        assert_eq!(list_path("Review"), "/maintenance/inspections?status=Submitted");
+        assert_eq!(list_path("All encoded"), "/maintenance/inspections");
     }
 }

@@ -27,16 +27,23 @@ impl Tone {
 }
 
 impl UserRole {
-    pub const ALL: [UserRole; 3] = [UserRole::VipClient, UserRole::OfficeAdmin, UserRole::SiteMonitor];
+    pub const ALL: [UserRole; 5] = [UserRole::VipClient, UserRole::OfficeAdmin, UserRole::OfficeStaff, UserRole::SiteMonitor, UserRole::Maytungkulin];
     pub fn label(self) -> &'static str {
         match self {
             UserRole::VipClient => "Estate Owner",
             UserRole::OfficeAdmin => "Office Admin",
             UserRole::SiteMonitor => "Site Monitor",
+            UserRole::OfficeStaff => "Office Staff",
+            UserRole::Maytungkulin => "Maytungkulin",
         }
     }
+    /// The estate team: everyone but the owner and the workers' own portal accounts.
     pub fn is_staff(self) -> bool {
-        !matches!(self, UserRole::VipClient)
+        matches!(self, UserRole::OfficeAdmin | UserRole::SiteMonitor | UserRole::OfficeStaff)
+    }
+    /// Limited to the zones the office assigned them (and the zones inside those).
+    pub fn zone_scoped(self) -> bool {
+        matches!(self, UserRole::SiteMonitor | UserRole::OfficeStaff)
     }
 }
 

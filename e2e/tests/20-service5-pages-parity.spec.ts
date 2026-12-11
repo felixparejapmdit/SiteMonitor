@@ -48,10 +48,11 @@ test.beforeAll(async () => {
 const frame = (page: Page, name: string) => page.frameLocator(`[data-testid="s5-page-${name}"]`);
 const ready = async (page: Page, name: string) => expect(frame(page, name).locator("body[data-ready='1']")).toBeAttached({ timeout: 20_000 });
 
-test("sidebar: Assignments is in Workforce records, right after the Dashboard", async ({ page }) => {
+test("sidebar: Assignments is the first tab of Workforce records (the Dashboard has its own page)", async ({ page }) => {
   await openAs(page, "OfficeAdmin", "/workforce");
   const tabs = await page.locator("[data-testid^=tab-]").allTextContents();
-  expect(tabs.slice(0, 2).map((t) => t.trim())).toEqual(["Dashboard", "Assignments"]);
+  expect(tabs[0].trim()).toEqual("Assignments");
+  expect(tabs.map((t) => t.trim())).not.toContain("Dashboard");
   await page.getByTestId("tab-Assignments").click();
   await expect(page.getByText("Daily assignments")).toBeVisible();
 });

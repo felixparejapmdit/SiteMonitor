@@ -13,20 +13,42 @@ use crate::services::offline_queue::{self, OfflineMutation};
 use crate::state::{AppState, ToastTone};
 use crate::util;
 
-pub const ALL_SCOPES: [DataScope; 9] = [
-    DataScope::Map,
-    DataScope::WorkItems,
-    DataScope::Assets,
-    DataScope::Decisions,
-    DataScope::Agenda,
-    DataScope::Notifications,
-    DataScope::Photos,
-    DataScope::Settings,
-    DataScope::Users,
-];
+pub const ALL_SCOPES: [DataScope; 15] = DataScope::ALL;
+
+/// Bumped when infraction cases change; the IDM pages refetch on it. Nothing of a case is cached here.
+pub static INFRACTIONS_EPOCH: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Bumped when construction plans, teams or templates change; the progress pages refetch on it.
+pub static CONSTRUCTION_EPOCH: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// What an account loads, and refreshes when it reconnects. The server refuses the rest:
+/// a Maytungkulin's portal reads only its own notices, and hears Workforce only to refetch
+/// itself (see `load`); staff with no workspace get neither the estate map nor the equipment.
+pub fn scopes_for(user: Option<&shared::User>) -> Vec<DataScope> {
+    let Some(u) = user else { return ALL_SCOPES.to_vec() };
+    if u.role == shared::UserRole::Maytungkulin {
+        return vec![DataScope::Notifications, DataScope::Workforce];
+    }
+    ALL_SCOPES.into_iter().filter(|scope| match scope {
+        DataScope::Financial => u.can(shared::Permission::AccessFinancial),
+        DataScope::Infractions => u.can(shared::Permission::ViewInfractions),
+        DataScope::Construction => u.can(shared::Permission::ViewConstructionProgress),
+        DataScope::Map | DataScope::Assets => u.sees_domain(None),
+        _ => true,
+    }).collect()
+}
+
+/// [`scopes_for`] the signed-in account.
+pub fn my_scopes(app: AppState) -> Vec<DataScope> {
+    scopes_for(app.current_user.peek().as_ref())
+}
 
 /// Fetches one slice of data into the cache. Failures keep the old data.
 pub async fn load(app: AppState, scope: DataScope) {
+    // Whoever asks (a live update, a page), nothing the server refuses this account is requested.
+    if !my_scopes(app).contains(&scope) {
+        return;
+    }
     let AppState {
         mut map,
         mut work_items,
@@ -102,12 +124,27 @@ pub async fn load(app: AppState, scope: DataScope) {
             }
             detail_epoch += 1;
         }
+        DataScope::Financial => {
+            *crate::views::financial::EPOCH.write() += 1;
+        }
         DataScope::Maintenance => {
             *crate::views::maint::EPOCH.write() += 1;
         }
+        DataScope::JobOrders => {
+            *crate::views::job_orders::EPOCH.write() += 1;
+        }
+        DataScope::Infractions => {
+            *INFRACTIONS_EPOCH.write() += 1;
+        }
+        DataScope::Construction => {
+            *CONSTRUCTION_EPOCH.write() += 1;
+        }
         DataScope::Workforce => {
+            // The portal refetches on REFRESH; a Maytungkulin reads no workforce lists.
             *crate::views::personnel::REFRESH.write() += 1;
-            *crate::views::workforce_ops::RECORDS.write() += 1;
+            if app.role() != Some(shared::UserRole::Maytungkulin) {
+                *crate::views::workforce_ops::RECORDS.write() += 1;
+            }
         }
         DataScope::Settings => {
             if let Ok(v) = api::get::<shared::EstateSettings>("/settings").await {
@@ -120,11 +157,11 @@ pub async fn load(app: AppState, scope: DataScope) {
         DataScope::Users => {
             if let Ok(v) = api::get::<Vec<shared::User>>("/users").await {
                 let mut users = app.users;
-                let mut current = app.current_user;
+                let current = app.current_user;
                 // Keep the acting user's name/role in step with edits made by the office.
                 let me = current.peek().as_ref().and_then(|c| v.iter().find(|u| u.id == c.id).cloned());
                 if me.is_some() && *current.peek() != me {
-                    current.set(me);
+                    crate::refresh_identity(app, me.clone().unwrap());
                 }
                 if *users.peek() != v {
                     users.set(v);
@@ -189,24 +226,27 @@ pub async fn mutate<B: Serialize, T: DeserializeOwned>(
     let label = label.into();
     let body = serde_json::to_value(body).unwrap_or(serde_json::Value::Null);
     let staff = app.is_staff();
+    // The same key goes with the queued copy: if this attempt was saved but its
+    // reply timed out, the replay gets that reply instead of saving again.
+    let key = api::new_request_key();
     if staff && !*app.is_online.peek() {
-        return queue(app, label, method, path, body).await;
+        return queue(app, label, method, path, body, key).await;
     }
-    match api::send_raw(method, &path, Some(&body)).await {
+    match api::send_keyed(method, &path, Some(&body), Some(&key)).await {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(v) => Outcome::Saved(v),
             Err(_) => Outcome::Failed("Saved, but the reply was unexpected. Please refresh.".into()),
         },
-        Err(ApiFail::Network) if staff => queue(app, label, method, path, body).await,
+        Err(ApiFail::Network) if staff => queue(app, label, method, path, body, key).await,
         Err(e) => Outcome::Failed(e.message()),
     }
 }
 
-async fn queue<T>(app: AppState, label: String, method: &str, path: String, body: serde_json::Value) -> Outcome<T> {
+async fn queue<T>(app: AppState, label: String, method: &str, path: String, body: serde_json::Value, idempotency_key: String) -> Outcome<T> {
     let Some(user_id) = app.user_id() else {
         return Outcome::Failed("Please choose who you are first.".into());
     };
-    let m = OfflineMutation { key: 0.0, label: label.clone(), method: method.into(), path, body, user_id, queued_at: Utc::now() };
+    let m = OfflineMutation { key: 0.0, label: label.clone(), method: method.into(), path, body, user_id, idempotency_key, queued_at: Utc::now(), refused: None };
     match offline_queue::enqueue(&m).await {
         Ok(()) => {
             refresh_pending(app).await;
@@ -217,8 +257,65 @@ async fn queue<T>(app: AppState, label: String, method: &str, path: String, body
             );
             Outcome::Queued
         }
-        Err(e) => Outcome::Failed(format!("Couldn't save offline: {e}")),
+        Err(e) => Outcome::Failed(save_error(&e)),
     }
+}
+
+/// The words for a failed offline save. A plain-HTTP address can't encrypt the queue, so nothing is stored.
+fn save_error(e: &str) -> String {
+    if e == offline_queue::NO_CRYPTO {
+        "Saving without signal needs the secure (https) address. Nothing was saved; try again when you have signal.".into()
+    } else {
+        format!("Couldn't save offline: {e}")
+    }
+}
+
+/// What a replay does with the server's answer (network failures are handled apart: stop).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The session ended: stop and let the sign-in page take over.
+    Stop,
+    /// No access any more: the entry goes and its contents never stay.
+    Drop,
+    /// Anything else: keep it, with the server's words, for the person to retry or discard.
+    Keep,
+}
+
+pub fn on_refusal(status: u16) -> Refusal {
+    match status {
+        401 => Refusal::Stop,
+        403 => Refusal::Drop,
+        _ => Refusal::Keep,
+    }
+}
+
+/// Splits the queue into entries still to send and entries the server refused.
+pub fn split(list: &[OfflineMutation]) -> (Vec<&OfflineMutation>, Vec<&OfflineMutation>) {
+    list.iter().partition(|m| m.refused.is_none())
+}
+
+/// Entries waiting to be sent (not refused).
+pub fn waiting_count(app: AppState) -> usize {
+    split(&app.pending_offline_mutations.read()).0.len()
+}
+
+/// The signed-in person's refused entries, oldest first.
+pub fn refused_mine(app: AppState) -> Vec<OfflineMutation> {
+    let me = app.user_id();
+    split(&app.pending_offline_mutations.read()).1.into_iter().filter(|m| Some(m.user_id) == me).cloned().collect()
+}
+
+/// Clears the server's refusal and sends the entry again.
+pub async fn retry(app: AppState, mut m: OfflineMutation) {
+    m.refused = None;
+    let _ = offline_queue::update(&m).await;
+    refresh_pending(app).await;
+    flush(app).await;
+}
+
+pub async fn discard(app: AppState, key: f64) {
+    let _ = offline_queue::remove(key).await;
+    refresh_pending(app).await;
 }
 
 pub async fn refresh_pending(app: AppState) {
@@ -242,10 +339,11 @@ pub async fn flush(app: AppState) -> bool {
     if let Ok(list) = offline_queue::list().await {
         for m in list {
             // Each person's queued work is only sent from their own session.
-            if Some(m.user_id) != app.user_id() {
+            if Some(m.user_id) != app.user_id() || m.refused.is_some() {
                 continue;
             }
-            match api::send_raw(&m.method, &m.path, Some(&m.body)).await {
+            let key = Some(m.idempotency_key.as_str()).filter(|k| !k.is_empty());
+            match api::send_keyed(&m.method, &m.path, Some(&m.body), key).await {
                 Ok(_) => {
                     let _ = offline_queue::remove(m.key).await;
                     delivered += 1;
@@ -254,11 +352,21 @@ pub async fn flush(app: AppState) -> bool {
                     network_ok = false;
                     break;
                 }
-                Err(ApiFail::Server(401, _)) => break,
-                Err(ApiFail::Server(_, msg)) => {
-                    let _ = offline_queue::remove(m.key).await;
-                    app.toast(ToastTone::Error, format!("Couldn't sync \u{201c}{}\u{201d}", m.label), Some(msg));
-                }
+                Err(ApiFail::Server(status, msg)) => match on_refusal(status) {
+                    Refusal::Stop => break,
+                    Refusal::Drop => {
+                        let _ = offline_queue::remove(m.key).await;
+                        app.toast(ToastTone::Error, format!("\u{201c}{}\u{201d} wasn't sent: you no longer have access.", m.label), None);
+                    }
+                    Refusal::Keep => {
+                        // If it can't be marked (an old plain entry on a plain-HTTP address can't be sealed again),
+                        // drop it with the server's words rather than replay it on every pass.
+                        if offline_queue::update(&OfflineMutation { refused: Some(msg.clone()), ..m.clone() }).await.is_err() {
+                            let _ = offline_queue::remove(m.key).await;
+                            app.toast(ToastTone::Error, format!("Couldn't sync \u{201c}{}\u{201d}", m.label), Some(msg));
+                        }
+                    }
+                },
             }
             refresh_pending(app).await;
         }
@@ -271,7 +379,7 @@ pub async fn flush(app: AppState) -> bool {
             format!("Sent {} you saved offline", util::plural(delivered, "update")),
             Some("Everything you did without signal is now with the team.".into()),
         );
-        load_many(app, &ALL_SCOPES).await;
+        load_many(app, &my_scopes(app)).await;
     }
     network_ok
 }
@@ -287,15 +395,79 @@ pub async fn connectivity_loop(app: AppState) {
             is_online.set(online);
             if online {
                 app.toast(ToastTone::Success, "Back online", None);
-                load_many(app, &ALL_SCOPES).await;
+                load_many(app, &my_scopes(app)).await;
             }
         }
         if cool_down > 0 {
             cool_down -= 1;
-        } else if online && !app.pending_offline_mutations.peek().is_empty() && !flush(app).await {
+        } else if online && app.pending_offline_mutations.peek().iter().any(|m| m.refused.is_none()) && !flush(app).await {
             // Signal is still too weak; try again in ~10 seconds.
             cool_down = 7;
         }
         TimeoutFuture::new(1500).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::access::AccessOverrides;
+    use shared::{Permission, User, UserRole};
+
+    fn person(role: UserRole, granted: Vec<Permission>, revoked: Vec<Permission>) -> User {
+        let mut u: User = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(), "name": "", "role": role, "phone": "", "username": "", "assigned_area_ids": []
+        }))
+        .unwrap();
+        u.permissions = AccessOverrides { granted, revoked }.effective(role);
+        u
+    }
+
+    fn entry(refused: Option<&str>) -> OfflineMutation {
+        OfflineMutation {
+            key: 0.0, label: "x".into(), method: "POST".into(), path: "/x".into(), body: serde_json::Value::Null,
+            user_id: uuid::Uuid::nil(), idempotency_key: String::new(), queued_at: Utc::now(), refused: refused.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_refused_replay_is_kept_unless_it_is_a_401_or_403() {
+        assert_eq!(on_refusal(401), Refusal::Stop);
+        assert_eq!(on_refusal(403), Refusal::Drop);
+        for status in [400, 404, 409, 422, 500, 503] {
+            assert_eq!(on_refusal(status), Refusal::Keep, "{status}");
+        }
+        let list = vec![entry(None), entry(Some("Not found")), entry(None)];
+        let (waiting, refused) = split(&list);
+        assert_eq!((waiting.len(), refused.len()), (2, 1));
+        // Entries saved before this field existed read as waiting.
+        let mut old = serde_json::to_value(entry(None)).unwrap();
+        old.as_object_mut().unwrap().remove("refused");
+        assert_eq!(serde_json::from_value::<OfflineMutation>(old).unwrap().refused, None);
+    }
+
+    #[test]
+    fn saving_without_webcrypto_says_why() {
+        assert!(save_error(offline_queue::NO_CRYPTO).starts_with("Saving without signal needs the secure (https) address. Nothing was saved"));
+        assert_eq!(save_error("disk full"), "Couldn't save offline: disk full");
+    }
+
+    #[test]
+    fn each_account_loads_only_what_the_server_gives_it() {
+        let all: Vec<_> = ALL_SCOPES.into_iter().filter(|s| !matches!(s, DataScope::Financial | DataScope::Infractions | DataScope::Construction)).collect();
+        assert_eq!(scopes_for(None), ALL_SCOPES.to_vec(), "before sign-in, start_session passes the list itself");
+        for role in [UserRole::VipClient, UserRole::OfficeAdmin, UserRole::SiteMonitor] {
+            assert_eq!(scopes_for(Some(&person(role, vec![], vec![]))), all, "{role:?} keeps everything");
+        }
+        let financial = scopes_for(Some(&person(UserRole::OfficeStaff, vec![Permission::AccessFinancial], vec![])));
+        assert!(financial.contains(&DataScope::Financial));
+        assert!(!financial.contains(&DataScope::Map) && !financial.contains(&DataScope::Assets));
+        let bare = scopes_for(Some(&person(UserRole::OfficeStaff, vec![], vec![])));
+        assert!(!bare.contains(&DataScope::Map) && !bare.contains(&DataScope::Assets), "no workspace: no map, no equipment");
+        assert_eq!(bare.len(), all.len() - 2, "the rest come back empty, not refused");
+        assert_eq!(scopes_for(Some(&person(UserRole::OfficeStaff, vec![Permission::AccessConstruction], vec![]))), all);
+        let unplaced = person(UserRole::SiteMonitor, vec![], vec![Permission::AccessConstruction, Permission::AccessMaintenance]);
+        assert_eq!(scopes_for(Some(&unplaced)), bare, "the same for any staff whose workspaces were taken away");
+        assert_eq!(scopes_for(Some(&person(UserRole::Maytungkulin, vec![], vec![]))), vec![DataScope::Notifications, DataScope::Workforce]);
     }
 }

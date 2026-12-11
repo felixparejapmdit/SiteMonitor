@@ -158,7 +158,7 @@ pub fn PhotoAnnotator(
                 for c in callouts.iter().cloned() {
                     button {
                         key: "{c.id}",
-                        class: if selected() == Some(c.id) { format!("{} ring-2 ring-white scale-110", pin_class(c.status)) } else { pin_class(c.status).to_string() },
+                        class: if selected() == Some(c.id) { format!("{} ring-2 pin-ring scale-110", pin_class(c.status)) } else { pin_class(c.status).to_string() },
                         style: "left:{c.x_percent}%;top:{c.y_percent}%;",
                         "data-testid": "pin-{c.status:?}",
                         "aria-label": "Photo note: {c.client_comment}",

@@ -1,0 +1,70 @@
+{
+  "_meta": { "version": 2, "categories": ["synthetic"] },
+  "exportedAt": "2026-12-04T08:00:00.000Z",
+  "extraSection": { "note": "synthetic unknown top-level key" },
+  "zones": [
+    { "id": "z1", "name": "Zone One", "level": "L1", "order": 1, "overdue_threshold_days": 30, "warning_threshold_days": 14 },
+    { "id": 2, "name": "Zone Two", "level": "L2", "order": 2, "overdue_threshold_days": null, "warning_threshold_days": null },
+    { "id": "z3", "name": "Zone Three", "level": "L2", "order": 3, "overdue_threshold_days": 60, "warning_threshold_days": 30 }
+  ],
+  "rooms": { "z1": ["R-101", "R-102"], "Zone Two": ["R-201"], "nowhere": ["R-901"] },
+  "activityTypes": [
+    { "id": "a1", "name": "Inspect", "icon": "eye", "order": 1 },
+    { "id": "a2", "name": "Clean", "icon": "brush", "order": 2 },
+    { "id": 3, "name": "Repair", "icon": "wrench", "order": 3 },
+    { "id": "a1", "name": "Inspect again", "icon": "eye", "order": 4 }
+  ],
+  "taskPresets": [
+    { "id": "p1", "activity_type_id": "a1", "label": "Check filter", "order": 1 },
+    { "id": "p2", "activity_type_id": "a2", "label": "Wipe surfaces", "order": 1 },
+    { "id": "p3", "activity_type_id": 3, "label": "Replace part", "order": 1 },
+    { "id": "p4", "activity_type_id": "a9", "label": "Preset with a missing activity", "order": 2 }
+  ],
+  "technicians": [ { "active": true, "name": "Tech A" }, { "active": false, "name": "Tech B" } ],
+  "guards": [ { "active": true, "name": "Guard B" }, { "active": true, "name": "Guard C" } ],
+  "legacyEquipment": [
+    { "id": "e1", "zone_id": "z1", "room": "R-101", "label": "Unit one", "category": "hvac", "brand": "Acme", "serial_or_batch": "SN-1", "quantity": null, "status": "ok", "install_date": "2024-01-15", "eol_date": "2029-01-15", "lifespan_days": 1825, "installed_by": "Tech A", "notes": "synthetic note", "parts": [] },
+    { "id": "e2", "zone_id": "z1", "room": " r-102 ", "label": "Filters", "category": "consumable", "brand": "Acme", "serial_or_batch": "LOT-9", "quantity": 12, "status": "ok", "install_date": "2025-03-01", "eol_date": "2026-03-01", "lifespan_days": 365, "installed_by": "", "notes": "", "parts": [{ "name": "gasket" }] },
+    { "id": 3, "zone_id": 2, "room": "R-201", "label": "Unit three", "category": "hvac", "status": "retired", "install_date": "2020-06-01", "eol_date": "2025-06-01", "lifespan_days": 1825, "parts": [] },
+    { "id": "e4", "zone_id": "z3", "label": "Unit four", "category": "lighting", "status": "ok", "install_date": "2024-02-02", "eol_date": "2030-02-02", "lifespan_days": 2000, "parts": [], "extra_flag": true },
+    { "id": "e5", "zone_id": "z3", "room": "R-901", "label": "Unit five", "category": "lighting", "status": "ok", "install_date": "2024-02-03", "eol_date": "2030-02-03", "lifespan_days": 2000, "parts": [] }
+  ],
+  "workOrders": [
+    { "id": "w1", "zone_id": "z1", "zone_wide": false, "activity_type_id": "a1", "status": "completed", "scheduled_date": "2026-11-01", "start_time": "08:00", "end_time": "10:00", "completed_at": "2026-11-01T10:00:00+08:00", "created_at": "2026-10-30T08:00:00", "estimated_minutes": 120, "notes": "Replaced filter; small leak noticed", "rooms": ["R-101"], "technician_names": ["Tech A"] },
+    { "id": "w2", "zone_id": "z1", "zone_wide": false, "activity_type_id": "a9", "status": "completed", "scheduled_date": "2026-11-02", "start_time": "09:00", "end_time": "11:00", "completed_at": "2026-11-02T11:00:00Z", "created_at": "2026-10-31T08:00:00Z", "estimated_minutes": 60, "notes": "Routine", "rooms": ["R-102", "R-999"], "technician_names": ["Tech A", "Nobody X"] },
+    { "id": "w3", "zone_id": "ghost_zone", "zone_wide": true, "activity_type_id": 3, "status": "pending", "scheduled_date": "2026-12-20", "start_time": null, "end_time": null, "completed_at": null, "created_at": "2026-12-01T08:00:00Z", "estimated_minutes": null, "notes": null, "rooms": [] },
+    { "id": 4, "zone_id": 2, "zone_wide": false, "activity_type_id": "a2", "status": "completed", "scheduled_date": "2026-11-05", "start_time": "13:00", "end_time": "14:00", "completed_at": "not a time", "created_at": "2026-11-04T08:00:00Z", "estimated_minutes": 30, "notes": "Routine", "rooms": ["R-201"], "technician_names": ["Tech B"] }
+  ],
+  "workOrderTasks": [
+    { "id": "t1", "work_order_id": "w1", "label": "Check filter", "order": 1, "status": "done", "equipment_id": "e1", "equipment_label": "Unit one", "equipment_action": "inspected", "equipment_action_custom": null },
+    { "id": "t2", "work_order_id": "w1", "label": "Wipe", "order": 2, "status": "done", "equipment_id": null, "equipment_label": null, "equipment_action": null, "equipment_action_custom": null },
+    { "id": "t3", "work_order_id": "w2", "label": "Open item", "order": 1, "status": "pending", "equipment_id": null, "equipment_label": null, "equipment_action": null, "equipment_action_custom": null },
+    { "id": "t4", "work_order_id": "w2", "label": "Done item", "order": 2, "status": "done", "equipment_id": "e1", "equipment_label": "Unit one", "equipment_action": "other", "equipment_action_custom": "custom action" },
+    { "id": "t5", "work_order_id": "w77", "label": "Orphan", "order": 1, "status": "done", "equipment_id": null, "equipment_label": null, "equipment_action": null, "equipment_action_custom": null },
+    { "id": "t6", "work_order_id": "w3", "label": "Unknown asset", "order": 1, "status": "pending", "equipment_id": "e404", "equipment_label": "Gone", "equipment_action": "replaced", "equipment_action_custom": null },
+    { "id": "t7", "work_order_id": "w3", "label": "Quantity item", "order": 2, "status": "pending", "equipment_id": "e2", "equipment_label": "Filters", "equipment_action": "replaced", "equipment_action_custom": null },
+    { "id": 8, "work_order_id": 4, "label": "Number ids", "order": 1, "status": "done", "equipment_id": 3, "equipment_label": "Unit three", "equipment_action": null, "equipment_action_custom": null }
+  ],
+  "approvals": [
+    { "id": "ap1", "work_order_id": "w1", "approved": true, "requested_at": "2026-10-31T08:00:00Z", "requested_guard": "Guard B", "responded_at": "2026-10-31T09:00:00Z", "responder": "Guard B", "notes": "ok", "reminder_at": null, "reminder_dismissed": true },
+    { "id": "ap2", "work_order_id": "w2", "approved": null, "requested_at": "2026-11-01T08:00:00Z", "requested_guard": "Guard Z", "responded_at": null, "responder": null, "notes": null, "reminder_at": "2026-11-02T07:00:00Z", "reminder_dismissed": false },
+    { "id": "ap3", "work_order_id": "w3", "approved": false, "requested_at": "2026-12-02T08:00:00Z", "requested_guard": "Guard C", "responded_at": "2026-12-02T09:00:00Z", "responder": "Guard C", "notes": "denied", "reminder_at": null, "reminder_dismissed": false },
+    { "id": 4, "work_order_id": "4", "approved": true, "requested_at": "2026-11-04T08:00:00Z", "requested_guard": "Guard B", "responded_at": "2026-11-04T09:00:00Z", "responder": "Guard B", "notes": "", "reminder_at": null, "reminder_dismissed": true }
+  ],
+  "reminders": [
+    { "id": "r1", "approval_id": "ap1", "work_order_id": "w1", "created_at": "2026-10-31T08:00:00Z", "fire_at": "2026-11-01T07:00:00Z", "dismissed": true },
+    { "id": "r2", "approval_id": "ap2", "work_order_id": "w2", "created_at": "2026-11-01T08:00:00Z", "fire_at": "2020-01-01T00:00:00Z", "dismissed": false },
+    { "id": "r3", "approval_id": "ap3", "work_order_id": "w3", "created_at": "2026-12-02T08:00:00Z", "fire_at": "2099-01-01T00:00:00Z", "dismissed": false }
+  ],
+  "plannedTasks": [
+    { "id": "pl1", "zone_id": "z1", "zone_wide": false, "activity_type_id": "a1", "status": "open", "scheduled_date": "2027-01-10", "start_time": "08:00", "end_time": "09:00", "created_at": "2026-12-01T08:00:00Z", "estimated_minutes": 60, "notes": "planned", "rooms": ["R-101"], "task_labels": ["Check filter"], "technician_names": ["Tech B"] },
+    { "id": "pl2", "zone_id": "z3", "zone_wide": true, "activity_type_id": "a2", "status": "open", "scheduled_date": "2027-01-11", "start_time": null, "end_time": null, "created_at": "2026-12-01T08:00:00Z", "estimated_minutes": null, "notes": null, "rooms": [], "task_labels": [], "technician_names": [] },
+    { "id": "pl3", "zone_id": "z1", "zone_wide": false, "activity_type_id": "a2", "status": "open", "scheduled_date": "2027-01-12", "start_time": "10:00", "end_time": "11:00", "created_at": "2026-12-01T08:00:00Z", "estimated_minutes": 45, "notes": "", "rooms": ["R-102"], "task_labels": ["Wipe surfaces"], "technician_names": ["Tech A"] }
+  ],
+  "replacementRequests": [
+    { "id": "rq1", "device_id": "e1", "part_id": "pt1", "part_name": "Gasket", "scope": "part", "reason": "worn", "decision": "approved", "submitted_at": "2026-11-10T08:00:00Z", "submitted_by": "Tech A", "responded_at": "2026-11-11T08:00:00Z", "responded_by": "Guard B", "response_notes": "go ahead", "forwarded_at": "2026-11-12T08:00:00Z", "forwarded_by": "Guard B", "po_confirmed": true, "po_confirmed_at": "2026-11-13T08:00:00Z", "po_reference": "PO-1" },
+    { "id": "rq2", "device_id": "e404", "part_id": null, "part_name": null, "scope": "device", "reason": "gone", "decision": null, "submitted_at": "2026-11-20T08:00:00Z", "submitted_by": "Tech B", "responded_at": null, "responded_by": null, "response_notes": null, "forwarded_at": null, "forwarded_by": null, "po_confirmed": false, "po_confirmed_at": null, "po_reference": null }
+  ],
+  "replacementFollowUps": [],
+  "settings": { "supervisor_name": "", "_reminderChecking": false, "lastBackupSerial": "BK-0001", "_activityLogBackfilled": true, "_activityLogAdditionalBackfilled": true, "_activityLogRoomRepaired": true }
+}

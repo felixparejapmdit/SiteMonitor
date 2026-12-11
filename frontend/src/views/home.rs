@@ -22,6 +22,10 @@ use crate::Route;
 #[component]
 pub fn HomeView() -> Element {
     let app = use_app();
+    // No workspace: the server gives no map, equipment or projects, so nothing waits for them.
+    if app.lacks_workspace() {
+        return rsx! { NoWorkspaceHome {} };
+    }
     if app.work_items.read().is_none() && app.map.read().is_none() {
         return rsx! { SkeletonPage {} };
     }
@@ -195,6 +199,7 @@ fn StaffHome() -> Element {
         .unwrap_or(0);
     let flat = app.flat_areas();
     let today = Local::now().format("%A, %B %-d").to_string();
+    let crew_page = crate::views::reads_workforce(app);
 
     let mut active: Vec<WorkItem> = items.into_iter().filter(|w| w.status.is_active()).collect();
     active.sort_by_key(|w| (w.status != WorkStatus::Halted, w.current_target_deadline));
@@ -214,7 +219,7 @@ fn StaffHome() -> Element {
             if app.can(Permission::ManageMap) || app.can(Permission::ManageProjects) {
                 SetupChecklist { on_new_project: move |_| new_project.set(true) }
             }
-            if user.as_ref().is_some_and(|u| u.role == UserRole::SiteMonitor && u.assigned_area_ids.is_empty()) {
+            if user.as_ref().is_some_and(|u| u.role.zone_scoped() && u.assigned_area_ids.is_empty()) {
                 div { class: "rounded-xl bg-tag-amber-bg px-5 py-4 text-sm text-tag-amber-text", "data-testid": "no-zones",
                     p { class: "font-semibold", "You don't have any zones yet" }
                     p { class: "mt-0.5", "Ask the Office Admin to assign your zones in People. Until then you can look around, but not update jobs." }
@@ -235,7 +240,10 @@ fn StaffHome() -> Element {
 
             // -------------------------------------------- at a glance
             div { class: "grid grid-cols-2 lg:grid-cols-4 gap-3",
-                StatTile { label: "Crew on site", value: crew.to_string(), hint: format!("across {}", util::plural(active_jobs, "job")), to: Route::Crew {} }
+                // The Crew page needs a workforce permission.
+                if crew_page {
+                    StatTile { label: "Crew on site", value: crew.to_string(), hint: format!("across {}", util::plural(active_jobs, "job")), to: Route::Crew {} }
+                }
                 StatTile { label: "Owner notes to answer", value: open_notes.len().to_string(), hint: "pinned on photos".to_string(), to: Route::Home {}, alert: !open_notes.is_empty() }
                 StatTile {
                     label: if is_admin { "Reports to review" } else { "Waiting for the owner" },
@@ -252,7 +260,9 @@ fn StaffHome() -> Element {
                 QuickAction { icon: "truck", label: "Move equipment", to: Route::Equipment {} }
                 QuickAction { icon: "wrench", label: "Report breakdown", to: Route::Equipment {} }
                 QuickAction { icon: "flag", label: "Report an issue", to: Route::Decisions {} }
-                QuickAction { icon: "users", label: "Move workers", to: Route::Crew {} }
+                if crew_page {
+                    QuickAction { icon: "users", label: "Move workers", to: Route::Crew {} }
+                }
             }
 
             if flagged > 0 {
@@ -273,7 +283,7 @@ fn StaffHome() -> Element {
                             Link { key: "{n.callout.id}", to: Route::Project { id: n.photo.work_item_id }, class: "card card-hover p-3 flex items-center gap-3",
                                 div { class: "relative w-24 aspect-video rounded-md overflow-hidden bg-hover shrink-0",
                                     img { src: "{n.photo.image_url}", alt: "", class: "w-full h-full object-cover", loading: "lazy" }
-                                    span { class: "absolute w-2.5 h-2.5 -ml-[5px] -mt-[5px] rounded-full bg-pin-amber ring-2 ring-white", style: "left:{n.callout.x_percent}%;top:{n.callout.y_percent}%" }
+                                    span { class: "absolute w-2.5 h-2.5 -ml-[5px] -mt-[5px] rounded-full bg-pin-amber ring-2 pin-ring", style: "left:{n.callout.x_percent}%;top:{n.callout.y_percent}%" }
                                 }
                                 div { class: "flex-1 min-w-0",
                                     p { class: "text-[15px] line-clamp-2", "\u{201c}{n.callout.client_comment}\u{201d}" }
@@ -287,16 +297,7 @@ fn StaffHome() -> Element {
             }
 
             // -------------------------------------------- notices
-            if !other_notices.is_empty() {
-                section {
-                    h2 { class: "section-title mb-3", "data-testid": "notices-title", "Notices ({other_notices.len()} open)" }
-                    div { class: "space-y-2",
-                        for n in other_notices.into_iter().take(6) {
-                            NoticeRow { key: "{n.id}", notice: n }
-                        }
-                    }
-                }
-            }
+            NoticeList { notices: other_notices }
 
             // -------------------------------------------- map + jobs
             {
@@ -383,6 +384,8 @@ fn SetupChecklist(on_new_project: EventHandler<()>) -> Element {
     let app = use_app();
     let real_map = app.map.read().as_ref().is_some_and(|m| m.base_map.orthographic_image_url != "/seed/blank-map.svg");
     let zones = app.flat_areas().iter().any(|a| !a.area.is_archived);
+    // Site Monitors only: they update the jobs on site. An Office Staff's zones only narrow
+    // what their grants reach, so placing one still leaves nobody to update the work.
     let monitors_placed = app.users.read().iter().any(|u| u.role == UserRole::SiteMonitor && u.is_active && !u.assigned_area_ids.is_empty());
     let equipment = app.assets.read().as_ref().is_some_and(|a| !a.assets.is_empty());
     let projects = app.work_items.read().as_ref().is_some_and(|w| !w.is_empty());
@@ -446,6 +449,49 @@ fn QuickAction(icon: &'static str, label: &'static str, to: Route) -> Element {
         Link { to, class: "card card-hover h-20 flex flex-col items-center justify-center gap-1.5 text-sm font-medium",
             Icon { name: icon, size: 20 }
             "{label}"
+        }
+    }
+}
+
+/// Staff with no workspace yet: their notices, and how to get a workspace.
+#[component]
+fn NoWorkspaceHome() -> Element {
+    let app = use_app();
+    let first_name = app.current_user.read().as_ref().map(|u| u.name.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+    let notices: Vec<Notification> = app.notifications.read().iter().filter(|n| n.kind != NotificationKind::MorningRosterPrompt).cloned().collect();
+    let today = Local::now().format("%A, %B %-d").to_string();
+    rsx! {
+        div { class: "space-y-8 rise-in",
+            header { class: "space-y-1",
+                p { class: "eyebrow", "{today}" }
+                h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Good to see you, {first_name}" }
+            }
+            NoticeList { notices }
+            div { class: "card", "data-testid": "no-workspace",
+                EmptyState {
+                    icon: "map",
+                    title: "You don't have a workspace yet",
+                    body: "Ask the Office Admin to give you \u{201c}Construction workspace\u{201d} or \u{201c}Maintenance workspace\u{201d}. Projects, the estate map and equipment show here once you have one.",
+                }
+            }
+        }
+    }
+}
+
+/// The open notices (the first six).
+#[component]
+fn NoticeList(notices: Vec<Notification>) -> Element {
+    if notices.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        section {
+            h2 { class: "section-title mb-3", "data-testid": "notices-title", "Notices ({notices.len()} open)" }
+            div { class: "space-y-2",
+                for n in notices.into_iter().take(6) {
+                    NoticeRow { key: "{n.id}", notice: n }
+                }
+            }
         }
     }
 }

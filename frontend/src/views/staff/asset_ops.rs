@@ -33,11 +33,11 @@ pub fn EquipmentView() -> Element {
     let mut dialog = use_signal(|| None::<Dialog>);
     let mut search = use_signal(String::new);
 
-    // Field staff start in their first assigned zone.
+    // Staff kept to their zones start in their first one.
     use_hook(move || {
         if zone.peek().is_none() {
             if let Some(u) = app.current_user.peek().as_ref() {
-                if u.role == UserRole::SiteMonitor {
+                if u.role.zone_scoped() {
                     zone.set(u.assigned_area_ids.first().copied());
                 }
             }
@@ -152,7 +152,9 @@ pub fn EquipmentView() -> Element {
                                             p { class: "text-[15px] text-muted", "{a.name}" }
                                             p { class: "text-xs text-muted", "{a.mobility.label()} · last at {util::area_name(&flat, a.current_area_id)}" }
                                         }
-                                        button { class: "btn-secondary h-10 px-4", onclick: move |_| dialog.set(Some(Dialog::Edit(Some(rid)))), Icon { name: "edit" } "Edit" }
+                                        if app.can_work_in(a.current_area_id) {
+                                            button { class: "btn-secondary h-10 px-4", onclick: move |_| dialog.set(Some(Dialog::Edit(Some(rid)))), Icon { name: "edit" } "Edit" }
+                                        }
                                     }
                                 }
                             }
@@ -256,7 +258,7 @@ fn AssetCard(asset: Asset, parts: Vec<Asset>, on_action: EventHandler<Dialog>) -
                     } else if asset.mobility == MobilityType::ModularComponent {
                         button { class: "btn-secondary h-10", onclick: move |_| on_action.call(Dialog::Attach(id)), Icon { name: "link" } "Install in…" }
                     }
-                    if app.can(Permission::ManageEquipment) {
+                    if app.can(Permission::ManageEquipment) && app.can_work_in(asset.current_area_id) {
                         button { class: "btn-ghost h-10", "data-testid": "edit-equipment", onclick: move |_| on_action.call(Dialog::Edit(Some(id))), Icon { name: "edit" } "Edit" }
                     }
                 }
@@ -531,7 +533,7 @@ fn AttachDialog(asset_id: Uuid, all: Vec<Asset>, on_close: EventHandler<()>) -> 
     let mut parent = use_signal(|| None::<Uuid>);
     let mut busy = use_signal(|| false);
     let part = all.iter().find(|a| a.id == asset_id).cloned();
-    let hosts: Vec<Asset> = all.iter().filter(|a| a.id != asset_id && a.mobility != MobilityType::ModularComponent).cloned().collect();
+    let hosts: Vec<Asset> = all.iter().filter(|a| a.id != asset_id && a.mobility != MobilityType::ModularComponent && app.can_work_in(a.current_area_id)).cloned().collect();
     rsx! {
         Modal { title: "Install part", on_close: move |_| on_close.call(()),
             div { class: "space-y-5",
@@ -578,7 +580,7 @@ pub fn ChoiceButton(active: bool, #[props(into)] label: String, #[props(into)] h
     rsx! {
         button {
             r#type: "button",
-            class: if active { "rounded-lg border-2 border-ink bg-surface px-3 py-2.5 text-left transition-colors" } else { "rounded-lg border-2 border-line bg-surface px-3 py-2.5 text-left hover:border-[#d6d6d3] transition-colors" },
+            class: if active { "rounded-lg border-2 border-ink bg-surface px-3 py-2.5 text-left transition-colors" } else { "rounded-lg border-2 border-line bg-surface px-3 py-2.5 text-left choice-hover transition-colors" },
             "aria-pressed": active,
             onclick: move |e| onclick.call(e),
             p { class: "text-sm font-medium", "{label}" }
@@ -648,7 +650,7 @@ fn EquipmentDialog(asset: Option<Asset>, zones: Vec<FlatArea>, on_close: EventHa
                     select { id: "equip-zone", class: "field", "data-testid": "equip-zone", disabled: installed,
                         onchange: move |e| area.set(Uuid::parse_str(&e.value()).ok()),
                         option { value: "", selected: area().is_none(), "Choose a location…" }
-                        for z in zones.iter() {
+                        for z in zones.iter().filter(|z| app.can_work_in(z.area.id)) {
                             option { key: "{z.area.id}", value: "{z.area.id}", selected: area() == Some(z.area.id), "{\"\u{2003}\".repeat(z.depth)}{z.area.name}" }
                         }
                     }

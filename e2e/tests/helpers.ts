@@ -1,15 +1,21 @@
 import { execFileSync } from "node:child_process";
+import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { APIRequestContext, Page, expect, request as pwRequest, test as base } from "@playwright/test";
 
 export { expect };
 
 const ROOT = join(__dirname, "..", "..");
 
+/** The test build of the backend (resets and audits), never a running installation's `target/release`. */
+export const TEST_BACKEND =
+  process.env.SITEMONITOR_TEST_BACKEND ??
+  join(resolve(ROOT, process.env.CARGO_TARGET_DIR ?? "target"), "release", process.platform === "win32" ? "backend.exe" : "backend");
+
 /** Drops and re-seeds the database so every spec starts from the same estate. */
 export function resetDatabase() {
-  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+  const exe = TEST_BACKEND;
   if (existsSync(exe)) {
     // The suite works on the sample estate (a fresh install starts empty).
     execFileSync(exe, ["reset-sample"], { cwd: ROOT, stdio: "pipe" });
@@ -18,7 +24,7 @@ export function resetDatabase() {
   }
 }
 
-export type Role = "VipClient" | "OfficeAdmin" | "SiteMonitor";
+export type Role = "VipClient" | "OfficeAdmin" | "SiteMonitor" | "OfficeStaff" | "Maytungkulin";
 
 export interface User {
   id: string;
@@ -114,6 +120,17 @@ export function api(request: APIRequestContext, user: User) {
   };
 }
 
+/**
+ * What the server needs before it replaces data: Clear data and Load sample
+ * data name themselves in the body, a restore in a header. Without it: 400,
+ * and nothing changes.
+ */
+export const CONFIRM = {
+  clearData: { confirm: "clear-data" },
+  sampleData: { confirm: "sample-data" },
+  restore: { "x-confirm": "restore" },
+} as const;
+
 export async function workItemByTitle(request: APIRequestContext, title: string) {
   const items = await (await request.get("/api/work-items")).json();
   const w = items.find((x: { title: string }) => x.title === title);
@@ -170,9 +187,16 @@ export function pngBuffer(width = 800, height = 600): Buffer {
 
 export const toast = (page: Page) => page.getByTestId("toast");
 
-/** Counts personnel data readable in the database without the key (`backend audit-data`). */
-export function auditData(): { workers: number; workers_plain: number; records: number; records_plain: number; snapshots_plain: number } {
-  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+/**
+ * Counts personnel data readable in the database without the key (`backend
+ * audit-data`): workers, workforce records and snapshots, profile change
+ * requests, and kept write replies (`replies` counts those with a body).
+ */
+export function auditData(): {
+  workers: number; workers_plain: number; records: number; records_plain: number; snapshots_plain: number;
+  profile_requests: number; profile_requests_plain: number; replies: number; replies_plain: number;
+} {
+  const exe = TEST_BACKEND;
   const out = existsSync(exe)
     ? execFileSync(exe, ["audit-data"], { cwd: ROOT, encoding: "utf8" })
     : execFileSync("cargo", ["run", "-q", "-p", "backend", "--release", "--", "audit-data"], { cwd: ROOT, encoding: "utf8" });
@@ -192,7 +216,7 @@ export async function setClinic(on: boolean) {
 
 /** A fresh install (`backend reset`): empty estate and workforce, and no accounts until first-time setup. */
 export function resetDatabaseEmpty() {
-  const exe = process.env.SITEMONITOR_TEST_BACKEND ?? join(ROOT, "target", "release", process.platform === "win32" ? "backend.exe" : "backend");
+  const exe = TEST_BACKEND;
   execFileSync(existsSync(exe) ? exe : "cargo", existsSync(exe) ? ["reset"] : ["run", "-p", "backend", "--release", "--", "reset"], { cwd: ROOT, stdio: "pipe" });
 }
 
@@ -223,3 +247,23 @@ export async function completeSetup(username = "first.admin", name = "First Admi
   await ctx.dispose();
   return { ...body.user, token: body.token };
 }
+
+/** The .agwcz envelope of an encrypted database package. */
+type Envelope = { salt: string; iv: string; iterations: number; data: string };
+export const openPackage = (env: Envelope, pass: string) => {
+  const key = pbkdf2Sync(pass, Buffer.from(env.salt, "base64"), env.iterations, 32, "sha256");
+  const data = Buffer.from(env.data, "base64");
+  const d = createDecipheriv("aes-256-gcm", key, Buffer.from(env.iv, "base64"));
+  d.setAuthTag(data.subarray(data.length - 16));
+  return JSON.parse(Buffer.concat([d.update(data.subarray(0, data.length - 16)), d.final()]).toString("utf8"));
+};
+export const sealPackage = (pkg: unknown, pass: string) => {
+  const plain = Buffer.from(JSON.stringify(pkg), "utf8");
+  const [salt, iv, iterations] = [randomBytes(16), randomBytes(12), 1_000];
+  const c = createCipheriv("aes-256-gcm", pbkdf2Sync(pass, salt, iterations, 32, "sha256"), iv);
+  const data = Buffer.concat([c.update(plain), c.final(), c.getAuthTag()]);
+  return {
+    _isAgwcEncrypted: true, format: "agwcz", version: 1, algo: "AES-GCM", kdf: "PBKDF2-HMAC-SHA256", iterations,
+    salt: salt.toString("base64"), iv: iv.toString("base64"), sha256: createHash("sha256").update(plain).digest("hex"), data: data.toString("base64"),
+  };
+};

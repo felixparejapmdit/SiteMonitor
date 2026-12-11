@@ -84,6 +84,9 @@ pub struct WorkItemDetail {
     /// Assets currently inside this work item's area (and its sub-zones).
     pub zone_assets: Vec<Asset>,
     pub handover: Option<ExecutiveHandoverReport>,
+    /// The Financial project this one names (Phase 17). `None` unless the caller holds Financial View, so nothing shows that a link exists.
+    #[serde(default)]
+    pub financial: Option<crate::financial::FinancialLink>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -495,6 +498,39 @@ pub struct HealthResponse {
     pub version: String,
 }
 
+/// `POST /api/settings/clear-data` and `/api/settings/sample-data` name the
+/// action they confirm (`"clear-data"`, `"sample-data"`); without it the server
+/// refuses (400) and changes nothing. A restore sends `x-confirm: restore`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfirmRequest {
+    pub confirm: String,
+}
+
+/// One kept database package, as `GET /api/settings/backup-status` lists it. Never a path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupFile {
+    /// `daily`, `before-restore`, `before-clear-data` or `before-sample-data`.
+    pub label: String,
+    pub taken_at: DateTime<Utc>,
+    pub bytes: u64,
+}
+
+/// `GET /api/settings/backup-status`: is the daily package on, did it run, is there room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupStatus {
+    pub daily_on: bool,
+    pub daily_time: String,
+    pub keep: u32,
+    /// The next daily run; `None` while the daily package is off.
+    pub next_run: Option<DateTime<Utc>>,
+    /// The scheduler ticked in the last 3 minutes.
+    pub scheduler_alive: bool,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// The newest package of each label found.
+    pub latest: Vec<BackupFile>,
+}
+
 // ----------------------------------------------------------------- people
 
 /// `POST /api/users` and `PUT /api/users/{id}` (Office Admin).
@@ -510,6 +546,9 @@ pub struct SaveUserRequest {
     /// New accounts only: the first password, which the person must change.
     #[serde(default)]
     pub initial_password: Option<String>,
+    /// Maytungkulin only: the worker record this account belongs to (ignored for other roles).
+    #[serde(default)]
+    pub worker_id: Option<Uuid>,
 }
 
 // ----------------------------------------------------------------- sign-in
@@ -624,6 +663,17 @@ pub struct SaveWorkItemRequest {
     pub personnel: ProjectPersonnel,
     /// Construction projects only; weights must add up to 100.
     pub phases: Vec<PhaseInput>,
+    /// The version the form was loaded from (`WorkItem::version`). A different current version is a
+    /// conflict. Older clients send none and are checked under the same row lock (compatibility).
+    #[serde(default)]
+    pub version: Option<i32>,
+    /// Construction projects only (D1). `None` keeps the current one (a new project: Construction).
+    #[serde(default)]
+    pub category: Option<crate::construction::ProjectCategory>,
+    /// New construction projects only: the active template (`GET /api/construction/templates`) whose
+    /// phases the form carries; its activities are added under them. Needs "Plan activities & templates".
+    #[serde(default)]
+    pub template_id: Option<Uuid>,
 }
 
 // ----------------------------------------------------------------- equipment
@@ -679,5 +729,12 @@ pub struct DomainView {
 /// `PUT /api/auth/workspace`: remember the workspace this person is using.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceRequest {
+    pub domain: Domain,
+}
+
+/// `GET /api/financial`: entry to the native Financial workspace.
+/// The shell exposes no project or monetary records before their own modules.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FinancialWorkspace {
     pub domain: Domain,
 }

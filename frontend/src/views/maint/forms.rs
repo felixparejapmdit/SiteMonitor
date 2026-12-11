@@ -12,11 +12,13 @@ use uuid::Uuid;
 
 use super::{esc, print_foot, print_head, sm_f01_html, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
-use crate::components::ui::{EmptyState, Icon, Modal, Spinner};
+use crate::components::ui::{EmptyState, Icon, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::{use_app, AppState};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 5] = ["Inspections", "Register", "Zone consolidation", "Checklists", "Schedules"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-forms";
+pub const TABS: [&str; 5] = ["Inspections", "Register", "Zone consolidation", "Checklists", "Schedules"];
 
 #[component]
 pub fn FormsPage() -> Element {
@@ -25,7 +27,7 @@ pub fn FormsPage() -> Element {
 
 #[component]
 fn FormsView() -> Element {
-    let mut tab = use_signal(|| "Inspections");
+    let tab = move || current_tab(PAGE, &TABS);
     let mut preview = use_signal(|| None::<String>);
     rsx! {
         div { class: "space-y-5 rise-in",
@@ -36,7 +38,7 @@ fn FormsView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Paper forms",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "mf-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             match tab() {

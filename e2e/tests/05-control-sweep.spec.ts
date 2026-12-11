@@ -7,7 +7,9 @@ import { Page } from "@playwright/test";
 import { Role, expect, openAs, resetDatabase, signInPage, test, workItemByTitle } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
-test.setTimeout(40 * 60_000); // hundreds of controls, each clicked on a fresh page
+// Hundreds of controls, each clicked on a fresh page. The limit only stops a runaway run (the check is "no findings");
+// 60 minutes because OfficeAdmin's 532 controls need about 40 on a slowed machine (Phase 18).
+test.setTimeout(60 * 60_000);
 test.beforeAll(() => resetDatabase());
 
 const CONTROLS = "main button:visible, main a[href]:visible, main select:visible, main input[type=checkbox]:visible, [role=dialog] button:visible";

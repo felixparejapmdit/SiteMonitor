@@ -29,6 +29,8 @@ PACKAGE_FILES = (
     "Dockerfile", "docker-compose.yml", ".dockerignore", ".env.nas.example",
     "Cargo.toml", "Cargo.lock", "backend/Cargo.toml", "shared/Cargo.toml",
     "frontend/Cargo.toml", "docker/entrypoint.sh",
+    # Synthetic samples the backend embeds for reset-sample (backend/src/seed.rs); no real data.
+    "backend/tests/fixtures/residential_synthetic.json", "backend/tests/fixtures/bmp_v33_synthetic.json",
 )
 SOURCE_DIRECTORIES = ("backend/src", "shared/src", "frontend/src")
 WEB_EXTENSIONS = {
@@ -291,6 +293,9 @@ def generated_environment(args: argparse.Namespace, image: str) -> str:
         "SITEMONITOR_IMAGE": image,
         "SITEMONITOR_PORT": str(args.app_port),
         "SITEMONITOR_BIND_IP": args.bind_ip,
+        # DSM's reverse proxy reaches the container from Docker's bridge network.
+        "SITEMONITOR_TRUSTED_PROXIES": "127.0.0.0/8,172.16.0.0/12",
+        "SITEMONITOR_ALLOWED_ORIGINS": "",
         "SITEMONITOR_SECURE_COOKIES": "1" if args.secure_cookies else "0",
         "TZ": "Asia/Singapore",
     }
@@ -550,8 +555,12 @@ def parser() -> argparse.ArgumentParser:
     arguments.add_argument("--key", type=Path, help="SSH private key path; passwords are only read using a hidden prompt.")
     arguments.add_argument("--directory", type=remote_directory, default="/volume1/docker/sitemonitor")
     arguments.add_argument("--app-port", type=port_number, default=8737, help="Published app port on the first deployment.")
-    arguments.add_argument("--bind-ip", default="0.0.0.0", help="Published bind IP on the first deployment.")
-    arguments.add_argument("--secure-cookies", action="store_true", help="Enable Secure cookies in a newly created NAS .env (requires HTTPS).")
+    arguments.add_argument("--bind-ip", default="127.0.0.1",
+                           help="Published bind IP on the first deployment: 127.0.0.1 lets only DSM's HTTPS reverse proxy in; "
+                                "0.0.0.0 also opens plain http://<nas>:<port> to the LAN.")
+    arguments.add_argument("--secure-cookies", action="store_true",
+                           help="Make every cookie Secure in a newly created NAS .env (cookies set over HTTPS are Secure anyway; "
+                                "this stops sign-in over plain HTTP).")
     arguments.add_argument("--accept-new-host-key", action="store_true", help="Explicitly trust and save a previously unknown SSH host key.")
     arguments.add_argument("--host-key-fingerprint", help="Expected SHA256 SSH fingerprint for a new host.")
     arguments.add_argument("--build-timeout", type=int, default=3600, help="Maximum NAS image build seconds.")

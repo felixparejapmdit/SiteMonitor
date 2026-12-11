@@ -1,0 +1,8 @@
+{
+  "version": "3.1",
+  "scope": "all",
+  "projects": [{ "id": "proj_old_1", "name": "Older backup (Synthetic)", "status": "active", "createdAt": 1785542400000 }],
+  "boq_items": [],
+  "purchases": [],
+  "incomes": []
+}

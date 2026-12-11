@@ -5,7 +5,6 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use shared::api::ProgressUpdate;
-use shared::labels::{displayed_progress, weighted_progress};
 use shared::ws::{DataScope, WsEvent};
 use shared::*;
 use uuid::Uuid;
@@ -13,7 +12,7 @@ use uuid::Uuid;
 use crate::convert::{self, enc, to_json};
 use crate::entities::{executive_handover_report, prelude::*, project_phase, site_photo, timeline_event_record, work_item};
 use crate::error::{AppError, AppResult};
-use crate::services::{all_areas, log_timeline, subtree_ids};
+use crate::services::{all_areas, construction, log_timeline, subtree_ids};
 use crate::state::AppState;
 
 /// Marks a phase complete, recalculates weighted progress and, when every
@@ -30,12 +29,15 @@ pub async fn complete_phase(
         .one(&txn)
         .await?
         .ok_or_else(|| AppError::not_found("project"))?;
-    let item = convert::work_item(item_row.clone());
+    let item = convert::work_item(item_row.clone()).ok_or_else(|| convert::unreadable("project"))?;
     if item.status == WorkStatus::CompletedAndArchived {
         return Err(AppError::bad("This project is already completed and archived."));
     }
     if item.status == WorkStatus::Cancelled {
         return Err(AppError::bad("This project was cancelled, so its phases can't change."));
+    }
+    if construction::mode_of(&item_row) == shared::construction::ProgressMode::Activities {
+        return Err(AppError::bad("This project counts progress by activities. Record the work on its activities instead."));
     }
 
     if !phase.is_completed {
@@ -69,8 +71,7 @@ pub async fn complete_phase(
             .into_iter()
             .map(convert::phase)
             .collect();
-        let raw = weighted_progress(&phases);
-        let shown = displayed_progress(raw, false);
+        let shown = construction::recalc(&txn, item.id).await?;
         log_timeline(
             &txn,
             item.id,
@@ -84,7 +85,6 @@ pub async fn complete_phase(
 
         let all_done = !phases.is_empty() && phases.iter().all(|p| p.is_completed);
         let mut active = item_row.into_active_model();
-        active.calculated_progress = Set(shown as i32);
         if all_done {
             active.status = Set(enc(&WorkStatus::PendingSignOff));
             let after = latest_photo_url(&txn, item.id).await?;
@@ -112,7 +112,8 @@ pub async fn complete_phase(
     }
     txn.commit().await?;
 
-    let updated = WorkItems::find_by_id(item.id).one(&state.db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
+    let updated = WorkItems::find_by_id(item.id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    let updated = convert::work_item(updated).ok_or_else(|| convert::unreadable("project"))?;
     let handover_created = updated.status == WorkStatus::PendingSignOff;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Photos]).await;
     Ok(ProgressUpdate { item: updated, handover_created })
@@ -127,7 +128,7 @@ pub async fn complete_task(
     user: &User,
 ) -> AppResult<WorkItem> {
     let row = WorkItems::find_by_id(work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("task"))?;
-    let item = convert::work_item(row.clone());
+    let item = convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("task"))?;
     if item.stream == WorkStream::CapitalProject {
         return Err(AppError::bad("Construction projects are completed phase by phase."));
     }
@@ -183,7 +184,7 @@ pub async fn complete_task(
     let saved = active.update(&txn).await?;
     txn.commit().await?;
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map, DataScope::Photos]).await;
-    Ok(convert::work_item(saved))
+    convert::work_item(saved).ok_or_else(|| convert::unreadable("task"))
 }
 
 async fn latest_photo_url<C: sea_orm::ConnectionTrait>(db: &C, work_item_id: Uuid) -> AppResult<Option<String>> {
@@ -197,7 +198,8 @@ async fn latest_photo_url<C: sea_orm::ConnectionTrait>(db: &C, work_item_id: Uui
 
 /// Builds (or rebuilds) the Executive Handover Report for a work item.
 pub async fn compile_handover<C: sea_orm::ConnectionTrait>(db: &C, work_item_id: Uuid) -> AppResult<ExecutiveHandoverReport> {
-    let item = WorkItems::find_by_id(work_item_id).one(db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
+    let item = WorkItems::find_by_id(work_item_id).one(db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    let item = convert::work_item(item).ok_or_else(|| convert::unreadable("project"))?;
     let photos: Vec<SitePhoto> = SitePhotos::find()
         .filter(site_photo::Column::WorkItemId.eq(work_item_id))
         .order_by_asc(site_photo::Column::UploadedAt)
@@ -224,7 +226,7 @@ pub async fn compile_handover<C: sea_orm::ConnectionTrait>(db: &C, work_item_id:
         .all(db)
         .await?
         .into_iter()
-        .map(convert::timeline)
+        .filter_map(convert::timeline)
         .collect();
     let total_delay_days: u16 = delays.iter().map(|d| d.days_delayed).sum();
     let summary: Vec<String> = delays
@@ -247,7 +249,7 @@ pub async fn compile_handover<C: sea_orm::ConnectionTrait>(db: &C, work_item_id:
         .all(db)
         .await?
         .into_iter()
-        .map(convert::asset)
+        .filter_map(convert::asset)
         .filter(|a| a.mobility == MobilityType::FixedInfrastructure && zone.contains(&a.current_area_id) && !a.is_retired)
         .collect();
 
@@ -290,7 +292,7 @@ pub async fn compile_handover<C: sea_orm::ConnectionTrait>(db: &C, work_item_id:
 /// The owner accepts the handover: 100% and archived (Phase 2 §3.1 step 4).
 pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<ExecutiveHandoverReport> {
     let row = WorkItems::find_by_id(work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
-    let item = convert::work_item(row.clone());
+    let item = convert::work_item(row.clone()).ok_or_else(|| convert::unreadable("project"))?;
     if item.status != WorkStatus::PendingSignOff {
         return Err(AppError::bad("This project isn't ready for sign-off yet."));
     }
@@ -301,13 +303,15 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
         .into_iter()
         .map(|p| p.id)
         .collect();
-    let open = PhotoCallOuts::find()
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(convert::callout)
-        .filter(|c| photo_ids.contains(&c.photo_id) && c.status != CallOutStatus::Resolved)
-        .count();
+    // A gate, not a list: a note whose status can't be read refuses the sign-off.
+    let mut open = 0;
+    for c in PhotoCallOuts::find().all(&state.db).await?.into_iter().filter(|c| photo_ids.contains(&c.photo_id)) {
+        match convert::try_dec(&c.status) {
+            Some(CallOutStatus::Resolved) => {}
+            Some(_) => open += 1,
+            None => return Err(convert::unreadable("photo note")),
+        }
+    }
     if open > 0 {
         return Err(AppError::bad(format!(
             "There {} still {open} open photo note{} on this project. The site team will resolve {} first.",
@@ -316,6 +320,8 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
             if open == 1 { "it" } else { "them" },
         )));
     }
+    // The construction controls (B5): deficiencies, failed inspections, critical alerts.
+    crate::services::schedule::sign_off_gate(&state.db, work_item_id).await?;
 
     let txn = state.db.begin().await?;
     let report = match ExecutiveHandoverReports::find()
@@ -338,10 +344,12 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
     let report = r.update(&txn).await?;
 
     let mut active: work_item::ActiveModel = row.into_active_model();
-    active.calculated_progress = Set(100);
     active.status = Set(enc(&WorkStatus::CompletedAndArchived));
     active.active_worker_count = Set(0);
-    let saved = active.update(&txn).await?;
+    active.update(&txn).await?;
+    // Signed off: every phase is done, so this stores 100% (and the accepted percentage).
+    construction::recalc(&txn, work_item_id).await?;
+    let saved = WorkItems::find_by_id(work_item_id).one(&txn).await?.ok_or_else(|| AppError::not_found("project"))?;
     log_timeline(
         &txn,
         work_item_id,
@@ -354,7 +362,9 @@ pub async fn sign_off(state: &AppState, work_item_id: Uuid) -> AppResult<Executi
     .await?;
     txn.commit().await?;
 
-    state.hub.to_staff(WsEvent::ProjectSignedOff(convert::work_item(saved))).await;
+    if let Some(signed_off) = convert::work_item(saved) {
+        state.hub.to_staff_in(&state.db, signed_off.domain, signed_off.area_id, WsEvent::ProjectSignedOff(signed_off)).await;
+    }
     state.hub.changed(&[DataScope::WorkItems, DataScope::Map]).await;
     Ok(convert::handover(report))
 }

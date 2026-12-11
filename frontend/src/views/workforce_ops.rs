@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Local, NaiveDate};
 use dioxus::prelude::*;
+use futures::future::{self, FutureExt, LocalBoxFuture, Shared};
 use serde_json::{json, Value};
 use shared::api::*;
 use shared::*;
@@ -23,14 +24,77 @@ use crate::views::personnel::REFRESH as WORKERS_CHANGED;
 /// Bumped after any record change so every list reloads.
 pub static RECORDS: GlobalSignal<u32> = Signal::global(|| 0);
 
+/// Whose list it is and which `WORKERS_CHANGED` it was loaded at: the server cuts
+/// the list by role, permissions and zones, so only that exact account reuses it.
+type WorkersKey = (uuid::Uuid, UserRole, Vec<Permission>, Vec<uuid::Uuid>, u32);
+type WorkersLoad = Shared<LocalBoxFuture<'static, Result<Vec<Worker>, api::ApiFail>>>;
+
+/// The one workers list every screen shares, with one request in flight. A map
+/// rename reloads it too: sync bumps `WORKERS_CHANGED` when the map changes.
+static WORKERS: GlobalSignal<Option<(WorkersKey, WorkersLoad)>> = Signal::global(|| None);
+/// Bumped when a saved person was put into the cached list (see `patch_worker`).
+static WORKERS_PATCHED: GlobalSignal<u32> = Signal::global(|| 0);
+
 pub fn use_workers() -> Resource<Vec<Worker>> {
     let app = use_app();
-    use_resource(move || async move {
-        let _ = WORKERS_CHANGED();
-        // A map rename changes the current workforce labels too.
-        let _ = app.map.read().clone();
-        api::get::<Vec<Worker>>("/workers").await.unwrap_or_default()
-    })
+    use_resource(move || async move { workers_list(app).await.unwrap_or_default() })
+}
+
+/// Everyone this account may see, from the shared cache. A failed load isn't
+/// kept, so the next screen asks again.
+pub async fn workers_list(app: AppState) -> Result<Vec<Worker>, api::ApiFail> {
+    let _ = WORKERS_PATCHED();
+    let key = app.current_user.read().as_ref().map(|me| (me.id, me.role, me.permissions.clone(), me.assigned_area_ids.clone(), WORKERS_CHANGED()));
+    let Some(key) = key else {
+        // Nobody signed in (e.g. the session just ended): forget the last person's list.
+        *WORKERS.write() = None;
+        return Ok(Vec::new());
+    };
+    let live = app.current_user.read().as_ref().is_some_and(hears_workforce);
+    let cached = WORKERS.peek().as_ref().filter(|(k, load)| *k == key && reusable(live, load)).map(|(_, load)| load.clone());
+    let load = cached.unwrap_or_else(|| {
+        let load = async { api::get::<Vec<Worker>>("/workers").await }.boxed_local().shared();
+        *WORKERS.write() = Some((key, load.clone()));
+        load
+    });
+    let result = load.clone().await;
+    if result.is_err() && WORKERS.peek().as_ref().is_some_and(|(_, l)| l.ptr_eq(&load)) {
+        *WORKERS.write() = None;
+    }
+    result
+}
+
+/// Whether the server sends this account Workforce changes (`ws::hears`): a
+/// Maytungkulin and staff without any workspace hear only notices.
+fn hears_workforce(me: &User) -> bool {
+    !(me.role == UserRole::Maytungkulin || (me.role.is_staff() && me.workspaces().is_empty()))
+}
+
+/// Whether a cached list may be reused. Without live updates nothing marks a
+/// finished list stale, so only a load still in flight is shared (each visit asks again).
+fn reusable(live: bool, load: &WorkersLoad) -> bool {
+    live || load.peek().is_none()
+}
+
+/// Puts a save reply's person (already cut for this account) into the cached
+/// list instead of reloading everyone; before the list has loaded, it reloads.
+pub fn patch_worker(w: Worker) {
+    let id = w.id;
+    let patched = WORKERS.peek().as_ref().and_then(|(key, load)| {
+        let mut list = load.peek()?.clone().ok()?;
+        *list.iter_mut().find(|x| x.id == id)? = w;
+        let load = future::ready(Ok(list)).boxed_local().shared();
+        // Resolved now, so the next save can patch it too.
+        let _ = load.clone().now_or_never();
+        Some((key.clone(), load))
+    });
+    match patched {
+        Some(entry) => {
+            *WORKERS.write() = Some(entry);
+            *WORKERS_PATCHED.write() += 1;
+        }
+        None => *WORKERS_CHANGED.write() += 1,
+    }
 }
 
 /// All live map zones, including empty sub-zones, plus any imported area text.
@@ -384,25 +448,79 @@ fn call_args(args: &Value) -> String {
     args.as_array().map(|a| a.iter().map(Value::to_string).collect::<Vec<_>>().join(",")).unwrap_or_default()
 }
 
+/// What the preview frame must show: the call, the job-order batch's fingerprint
+/// (changed job orders redraw it) and how many redraws a 409 asked for.
+fn frame_key(call: &str, batch: Option<&shared::job_orders::JobOrderBatch>, redraws: u32) -> String {
+    format!("{call}#{}#{redraws}", batch.map_or("", |b| b.fingerprint.as_str()))
+}
+
 /// Service 5's on-screen print view (job orders, visit sheets): its own page
-/// layout in a frame, and "Print now" prints exactly that.
+/// layout in a frame, and "Print now" prints exactly that (job orders: once allowed).
+/// With a job-order `batch`, the server checks it first and only a yes prints.
 #[component]
-pub fn S5Preview(report: &'static str, args: Value) -> Element {
+pub fn S5Preview(report: &'static str, args: Value, #[props(default = true)] can_print: bool, #[props(default)] batch: Option<shared::job_orders::JobOrderBatch>) -> Element {
+    let app = use_app();
     let call = format!("{report}({})", call_args(&args));
-    let shown = call.clone();
-    use_effect(use_reactive!(|shown| {
-        let _ = document::eval(&format!(
-            "(function go(n) {{
-                if (!window.S5Print) {{ if (n < 100) setTimeout(function () {{ go(n + 1); }}, 100); return; }}
-                S5Print.{shown}.then(function (html) {{ var f = document.getElementById('s5-preview'); if (f) f.srcdoc = html || ''; }});
-            }})(0);"
-        ));
+    let mut redraws = use_signal(|| 0u32);
+    let want = frame_key(&call, batch.as_ref(), redraws());
+    // The key the frame has finished loading; "Print now" waits until it is `want`.
+    let mut drawn = use_signal(String::new);
+    let ready = drawn() == want;
+    use_effect(use_reactive!(|call, want| {
+        drawn.set(String::new());
+        let token = Value::from(want.clone()).to_string();
+        spawn(async move {
+            // Only the newest draw fills the frame, and it answers once that page has loaded.
+            let mut done = document::eval(&format!(
+                "(function go(n) {{
+                    if (!window.S5Print) {{ if (n < 100) setTimeout(function () {{ go(n + 1); }}, 100); else dioxus.send(false); return; }}
+                    var f = document.getElementById('s5-preview');
+                    if (f) f.dataset.want = {token};
+                    S5Print.{call}.then(function (html) {{
+                        var f = document.getElementById('s5-preview');
+                        if (!f || f.dataset.want !== {token}) return dioxus.send(false);
+                        f.addEventListener('load', function () {{ dioxus.send(f.dataset.want === {token}); }}, {{ once: true }});
+                        f.srcdoc = html || '';
+                    }}, function () {{ dioxus.send(false); }});
+                }})(0);"
+            ));
+            if matches!(done.recv::<bool>().await, Ok(true)) {
+                drawn.set(want);
+            }
+        });
     }));
     rsx! {
-        div { class: "flex justify-end no-print",
-            button { class: "btn-primary", "data-testid": "s5-print-now",
-                onclick: move |_| { let _ = document::eval("S5Print.printFrame(document.getElementById('s5-preview'))"); },
-                Icon { name: "archive" } "Print now"
+        if can_print {
+            div { class: "flex justify-end no-print",
+                button { class: "btn-primary", "data-testid": "s5-print-now", disabled: !ready,
+                    onclick: {
+                        let want = want.clone();
+                        move |_| {
+                            let batch = batch.clone();
+                            let shown = want.clone();
+                            async move {
+                                if let Some(b) = batch {
+                                    let body = serde_json::to_value(&b).unwrap_or(Value::Null);
+                                    if let Err(e) = api::send_raw("POST", "/job-orders/print", Some(&body)).await {
+                                        // 409: the job orders changed since they were drawn: reload the people and draw again.
+                                        if matches!(e, api::ApiFail::Server(409, _)) {
+                                            *WORKERS_CHANGED.write() += 1;
+                                            redraws += 1;
+                                        }
+                                        return app.error(e.message());
+                                    }
+                                }
+                                // A change that arrived while the server checked redraws the frame: never print that one.
+                                if *drawn.peek() != shown {
+                                    return app.error("The job orders changed. Check the preview, then print again.");
+                                }
+                                let _ = document::eval("S5Print.printFrame(document.getElementById('s5-preview'))");
+                            }
+                        }
+                    },
+                    if ready { Icon { name: "archive" } } else { Spinner {} }
+                    "Print now"
+                }
             }
         }
         iframe { id: "s5-preview", title: "Print preview", "data-testid": "s5-preview", class: "w-full rounded-md border border-line bg-white", style: "height: 78vh;" }
@@ -419,6 +537,25 @@ fn status_tone(s: WorkerStatus) -> Tone {
 
 // ------------------------------------------------------------ workforce hub
 
+/// The workforce dashboard, its own page below the overview: counts and birthdays, the paired panels
+/// and stale tasks, then the charts.
+#[component]
+pub fn WorkforceDashboardView() -> Element {
+    rsx! {
+        div { class: "space-y-5 rise-in",
+            header { class: "space-y-1",
+                h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Dashboard" }
+                p { class: "text-[15px] text-muted", "The workforce at a glance: counts, birthdays, panels, stale tasks and charts." }
+            }
+            div { class: "space-y-4",
+                crate::views::workforce_more::DashboardTab {}
+                crate::views::workforce_extra::DashboardMore {}
+                crate::views::workforce_pages::DashboardCharts {}
+            }
+        }
+    }
+}
+
 #[component]
 pub fn WorkforceView() -> Element {
     let tabs = crate::views::page_tabs(use_app(), "workforce");
@@ -427,19 +564,11 @@ pub fn WorkforceView() -> Element {
         div { class: "space-y-5 rise-in",
             header { class: "space-y-1",
                 h1 { class: "text-2xl sm:text-3xl font-semibold tracking-tight", "Workforce" }
-                p { class: "text-[15px] text-muted", "The workforce dashboard, departments, ID cards, project groups, visitations, reassignments, attendance lists, update forms and archived personnel." }
+                p { class: "text-[15px] text-muted", "Assignments, departments, ID cards, project groups, visitations, reassignments, attendance lists, update forms and archived personnel." }
             }
             PageTabs { page: "workforce", tabs: tabs.clone() }
             match tab {
-                // Counts and birthdays, the paired panels and stale tasks, then the charts.
-                "Dashboard" => rsx! {
-                    div { class: "space-y-4",
-                        crate::views::workforce_more::DashboardTab {}
-                        crate::views::workforce_extra::DashboardMore {}
-                        crate::views::workforce_pages::DashboardCharts {}
-                    }
-                },
-                "Assignments" => rsx! { crate::views::assignments::AssignmentsView {} },
+                "Assignments" => rsx! { crate::views::assignments::AssignmentsView { key: "{tab}" } },
                 "Departments" => rsx! { S5Page { page: "departments" } },
                 "ID Cards" => rsx! { crate::views::workforce_print::PrintTab { initial: "id" } },
                 "Project Groups" => rsx! { GroupsTab {} },
@@ -447,7 +576,9 @@ pub fn WorkforceView() -> Element {
                 "Reassign Volunteers" => rsx! { crate::views::workforce_pages::ReallocationPanel {} },
                 "Attendance Gen" => rsx! { crate::views::workforce_sheets::AttendanceGenerator {} },
                 "Update Forms" => rsx! { crate::views::workforce_sheets::UpdateFormsPrint {} },
-                "Archived Personnel" => rsx! { crate::views::assignments::AssignmentsView { initial_status: "archived" } },
+                // Its own key: the same view as Assignments, mounted afresh so it opens on the archived list.
+                "Archived Personnel" => rsx! { crate::views::assignments::AssignmentsView { key: "{tab}", initial_status: "archived" } },
+                "Profile Requests" => rsx! { crate::views::portal::ProfileReview {} },
                 _ => rsx! { crate::views::workforce_more::AreasTab {} },
             }
         }
@@ -463,7 +594,13 @@ fn GroupsTab() -> Element {
     });
     let workers = use_workers();
     let sigs = use_records("signatories");
-    let jobs: Vec<WorkItem> = app.work_items.read().clone().unwrap_or_default().into_iter().filter(|w| w.status.is_active()).collect();
+    // Every job, whichever workspace is open (a group may work on either); the
+    // server still limits the list by workspace grants and zones.
+    let all_jobs = use_resource(move || async move {
+        let _ = app.detail_epoch.read();
+        api::get::<Vec<WorkItem>>("/work-items").await.unwrap_or_default()
+    });
+    let jobs: Vec<WorkItem> = all_jobs.read().clone().unwrap_or_default().into_iter().filter(|w| w.status.is_active()).collect();
     let can_link = app.can(Permission::ManageWorkforce);
     let meta = use_records("project_groups_meta");
     let meta_map: Value = meta.read().clone().unwrap_or_default().into_iter().next().unwrap_or(json!({}));
@@ -721,8 +858,8 @@ fn OrgChartTab() -> Element {
     };
     let save = move |w: Worker, group: String, role: String| async move {
         match api::put::<_, Worker>(&format!("/workers/{}/profile", w.id), &json!({ "tradeGroup": group, "tradeRole": role })).await {
-            Ok(_) => {
-                *WORKERS_CHANGED.write() += 1;
+            Ok(w) => {
+                patch_worker(w);
                 app.success("Saved");
             }
             Err(e) => app.error(e.message()),
@@ -1435,7 +1572,7 @@ pub fn StatusButtons(worker: Worker) -> Element {
                         let id = worker.id;
                         async move {
                             match sync::mutate::<_, Worker>(app, "Attendance", "PUT", format!("/workers/{id}/status"), &WorkerStatusRequest { status: st, reason: String::new() }).await {
-                                Outcome::Saved(_) => *WORKERS_CHANGED.write() += 1,
+                                Outcome::Saved(w) => patch_worker(w),
                                 Outcome::Queued => {}
                                 Outcome::Failed(e) => app.error(e),
                             }
@@ -1501,5 +1638,67 @@ mod tests {
         let g = month_grid(&log, "7", WorkerStatus::Present, 2026, 1);
         assert_eq!(g.len(), 31);
         assert_eq!(&g[..6].iter().collect::<String>(), "PPAAPP");
+    }
+
+    #[test]
+    fn a_saved_person_is_patched_into_the_shared_list_or_everyone_reloads() {
+        let person = |n: u128, status: &str| -> Worker {
+            serde_json::from_value(json!({
+                "id": uuid::Uuid::from_u128(n), "a_number": n.to_string(), "name": format!("Person {n}"), "phone": "", "trade": "", "department": "", "area": "",
+                "project_group": "", "group_role": "", "status": status, "archived": false, "updated_at": chrono::Utc::now(),
+            }))
+            .unwrap()
+        };
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_runtime(|| {
+            let counts = || (*WORKERS_CHANGED.peek(), *WORKERS_PATCHED.peek());
+            let cached = || WORKERS.peek().as_ref().and_then(|(_, l)| l.peek().cloned()).map(|r| r.unwrap().iter().map(|w| w.status).collect::<Vec<_>>());
+            // Nothing loaded yet: everyone reloads.
+            patch_worker(person(1, "Absent"));
+            assert_eq!(counts(), (1, 0));
+            let key: WorkersKey = (uuid::Uuid::from_u128(9), UserRole::OfficeAdmin, vec![], vec![], 1);
+            let list = future::ready(Ok(vec![person(1, "Present"), person(2, "Present")])).boxed_local().shared();
+            let _ = list.clone().now_or_never();
+            *WORKERS.write() = Some((key, list));
+            // Two saves in a row: both patched in place, no reload.
+            patch_worker(person(2, "Absent"));
+            patch_worker(person(1, "OnPass"));
+            assert_eq!(counts(), (1, 2));
+            assert_eq!(cached(), Some(vec![WorkerStatus::OnPass, WorkerStatus::Absent]));
+            // Someone the list doesn't hold: everyone reloads.
+            patch_worker(person(3, "Present"));
+            assert_eq!(counts(), (2, 2));
+        });
+    }
+
+    fn account(role: UserRole, granted: Vec<Permission>, revoked: Vec<Permission>) -> User {
+        let mut u: User = serde_json::from_value(json!({ "id": uuid::Uuid::nil(), "name": "", "role": role, "phone": "", "username": "", "assigned_area_ids": [] })).unwrap();
+        u.permissions = shared::access::AccessOverrides { granted, revoked }.effective(role);
+        u
+    }
+
+    #[test]
+    fn a_finished_workers_list_is_reused_only_by_accounts_that_hear_changes() {
+        assert!(hears_workforce(&account(UserRole::OfficeAdmin, vec![], vec![])));
+        assert!(hears_workforce(&account(UserRole::OfficeStaff, vec![Permission::AccessFinancial, Permission::ManageClinic], vec![])));
+        let nurse = account(UserRole::OfficeStaff, vec![Permission::ManageClinic], vec![]);
+        assert!(!hears_workforce(&nurse), "no workspace: the server sends only notices");
+        assert!(!hears_workforce(&account(UserRole::SiteMonitor, vec![], vec![Permission::AccessConstruction, Permission::AccessMaintenance])));
+        let done: WorkersLoad = future::ready(Ok(vec![])).boxed_local().shared();
+        let _ = done.clone().now_or_never();
+        let loading: WorkersLoad = future::pending().boxed_local().shared();
+        assert!(reusable(true, &done) && reusable(true, &loading));
+        assert!(!reusable(false, &done), "without live updates each visit asks again");
+        assert!(reusable(false, &loading), "a load in flight is still shared");
+    }
+
+    #[test]
+    fn the_preview_redraws_when_the_batch_changes_or_after_a_409() {
+        let batch = |fp: &str| shared::job_orders::JobOrderBatch { fingerprint: fp.into(), ..Default::default() };
+        let drawn = frame_key("jobOrders({})", Some(&batch("f1")), 0);
+        assert_eq!(drawn, frame_key("jobOrders({})", Some(&batch("f1")), 0));
+        assert_ne!(drawn, frame_key("jobOrders({})", Some(&batch("f2")), 0), "a task changed: same call, new job orders");
+        assert_ne!(drawn, frame_key("jobOrders({})", Some(&batch("f1")), 1), "a 409 draws again");
+        assert_ne!(frame_key("visitSheets({})", None, 0), frame_key("visitSheets([])", None, 0));
     }
 }

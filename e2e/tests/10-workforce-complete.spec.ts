@@ -100,7 +100,7 @@ test("profile editor: personal details, health fields and a photo", async ({ pag
 });
 
 test("dashboard, tomorrow's assignments, and bulk update by pasted names", async ({ page, request }) => {
-  await openAs(page, "OfficeAdmin", "/workforce");
+  await openAs(page, "OfficeAdmin", "/workforce/dashboard");
   await expect(page.getByTestId("wf-dashboard")).toContainText("Total active");
   await expect(page.getByTestId("wf-kpi")).toHaveText([/Total active\s*\d+/, /Present on site\s*\d+/, /Absent\s*\d+/, /On pass\s*\d+/]);
   // Birthday celebrants of the next 7 days: photo, trade, the age they turn, and when.

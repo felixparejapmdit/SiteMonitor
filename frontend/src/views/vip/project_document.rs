@@ -112,10 +112,10 @@ pub fn TimelineBlock(mut entries: Vec<TimelineEntry>) -> Element {
                 li { key: "{i}", class: "relative pb-5 last:pb-0",
                     span {
                         class: match e.kind {
-                            EntryKind::Milestone => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-green-bg text-tag-green-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Delay(..) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-amber-bg text-tag-amber-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Crew(_) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-blue-bg text-tag-blue-text flex items-center justify-center ring-4 ring-white",
-                            EntryKind::Note => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-hover text-muted flex items-center justify-center ring-4 ring-white",
+                            EntryKind::Milestone => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-green-bg text-tag-green-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Delay(..) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-amber-bg text-tag-amber-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Crew(_) => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-tag-blue-bg text-tag-blue-text flex items-center justify-center ring-4 ring-surface",
+                            EntryKind::Note => "absolute -left-6 top-0.5 w-[19px] h-[19px] rounded-full bg-hover text-muted flex items-center justify-center ring-4 ring-surface",
                         },
                         Icon {
                             name: match e.kind {
@@ -403,9 +403,9 @@ fn Breadcrumbs(flat: Vec<FlatArea>, area_id: Uuid, #[props(default)] tail: Optio
 }
 
 #[component]
-fn DocSection(#[props(into)] title: String, #[props(default, into)] subtitle: String, children: Element) -> Element {
+fn DocSection(#[props(into)] title: String, #[props(default, into)] subtitle: String, #[props(default)] testid: Option<&'static str>, children: Element) -> Element {
     rsx! {
-        section { class: "pt-8 mt-8 border-t border-line",
+        section { class: "pt-8 mt-8 border-t border-line", "data-testid": testid,
             h2 { class: "section-title", "{title}" }
             if !subtitle.is_empty() {
                 p { class: "text-sm text-muted mt-0.5", "{subtitle}" }
@@ -626,7 +626,7 @@ pub fn ZonePage(id: Uuid) -> Element {
                 }
             }
 
-            DocSection { title: "Building projects", subtitle: "Construction projects with their weighted phases.",
+            DocSection { title: "Building projects", subtitle: "Construction projects with their weighted phases.", testid: "zone-projects",
                 if capital.is_empty() {
                     p { class: "text-sm text-muted", "No construction is underway here." }
                 } else {
@@ -638,7 +638,7 @@ pub fn ZonePage(id: Uuid) -> Element {
                 }
             }
 
-            DocSection { title: "Facility Maintenance & Repairs",
+            DocSection { title: "Facility Maintenance & Repairs", testid: "zone-maintenance",
                 if maintenance.is_empty() {
                     p { class: "text-sm text-muted", "No upkeep or repairs scheduled here." }
                 } else {
@@ -650,7 +650,7 @@ pub fn ZonePage(id: Uuid) -> Element {
                 }
             }
 
-            DocSection { title: "Team on site today", subtitle: "Today's crew on site and the people accountable.",
+            DocSection { title: "Team on site today", subtitle: "Today's crew on site and the people accountable.", testid: "zone-team",
                 if let Some(p) = lead {
                     LeadershipBlock { personnel: p, headcount, note }
                 } else {
@@ -686,6 +686,42 @@ pub fn ZonePage(id: Uuid) -> Element {
 }
 
 // ------------------------------------------------------------------ project page
+
+/// D9: the progress reports published for a construction project, newest first, the latest revision of
+/// each period. Verified figures only, as frozen at publication (the 99% hold included). Nothing shows when
+/// there are none.
+#[component]
+fn PublishedReports(id: Uuid) -> Element {
+    let list = use_resource(move || async move { api::get::<Vec<shared::construction::Publication>>(&format!("/construction/projects/{id}/publications")).await.unwrap_or_default() });
+    let mut seen = std::collections::HashSet::new();
+    // The server sends them newest period first, highest revision first within a period.
+    let reports: Vec<_> = list.read().clone().unwrap_or_default().into_iter().filter(|p| seen.insert((p.period, p.period_start))).take(12).collect();
+    if reports.is_empty() {
+        return rsx! {};
+    }
+    let day = |d: chrono::NaiveDate| d.format("%b %-d, %Y").to_string();
+    rsx! {
+        section { class: "mt-8 space-y-3", "data-testid": "published-reports",
+            p { class: "eyebrow", "Published progress reports" }
+            p { class: "hint", "Verified progress as published. The project shows 99% until its handover is signed off." }
+            ul { class: "card divide-y divide-line",
+                for p in reports {
+                    li { key: "{p.id}", class: "flex flex-wrap items-center gap-3 px-4 py-3", "data-testid": "published-report",
+                        span { class: "font-medium text-ink",
+                            "{p.period:?} report, "
+                            if p.period_start == p.period_end { "{day(p.period_start)}" } else { "{day(p.period_start)} to {day(p.period_end)}" }
+                        }
+                        if p.revision > 1 {
+                            Pill { tone: Tone::Amber, text: "Revised" }
+                        }
+                        span { class: "text-sm text-muted tabular", "{p.snapshot.progress}%" }
+                        Link { to: Route::ProjectReport { id, pid: p.id }, class: "btn-ghost h-8 px-3 ml-auto inline-flex items-center", "data-testid": "open-report", "Open" }
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[component]
 pub fn ProjectPage(id: Uuid) -> Element {
@@ -758,6 +794,13 @@ pub fn ProjectPage(id: Uuid) -> Element {
                 }
             }
 
+            // ------------------------------------------- published progress (D9)
+            // For the owner: staff read reports on the Construction pages, and asking for them here
+            // without the grant would only be refused.
+            if is_vip && item.stream == WorkStream::CapitalProject && app.can(Permission::AccessConstruction) {
+                PublishedReports { id }
+            }
+
             // ------------------------------------------- field tools (staff)
             if is_staff {
                 section { class: "mt-8 space-y-3", "data-testid": "field-tools",
@@ -815,7 +858,7 @@ pub fn ProjectPage(id: Uuid) -> Element {
                                         onclick: move |_| photo_index.set(i),
                                         img { src: "{p.photo.image_url}", alt: "", class: "w-full h-full object-cover", loading: "lazy" }
                                         if p.callouts.iter().any(|c| c.status != CallOutStatus::Resolved) {
-                                            span { class: "absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-pin-amber ring-2 ring-white" }
+                                            span { class: "absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-pin-amber ring-2 pin-ring" }
                                         }
                                     }
                                 }

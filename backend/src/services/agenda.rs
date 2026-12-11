@@ -47,7 +47,7 @@ pub async fn schedule_quiet_day(state: &AppState, req: QuietDayRequest) -> AppRe
     }
     .insert(&txn)
     .await?;
-    let occasion = convert::agenda(occasion);
+    let occasion = convert::agenda(occasion).ok_or_else(|| convert::unreadable("schedule item"))?;
 
     let candidates = EstateAgendaItems::find()
         .filter(estate_agenda_item::Column::StartTime.lt(req.end_time))
@@ -57,17 +57,18 @@ pub async fn schedule_quiet_day(state: &AppState, req: QuietDayRequest) -> AppRe
     let mut flagged = Vec::new();
     let mut paused = HashSet::new();
     for row in candidates {
-        let item = convert::agenda(row.clone());
+        let Some(item) = convert::agenda(row.clone()) else { continue };
         if item.event_type == AgendaEventType::VipSpecialOccasion || !item.intrusion_level.is_intrusive() {
             continue;
         }
         let mut active = row.into_active_model();
         active.is_flagged_conflict = Set(true);
-        let saved = convert::agenda(active.update(&txn).await?);
+        let saved = convert::agenda(active.update(&txn).await?).ok_or_else(|| convert::unreadable("schedule item"))?;
         if let Some(wid) = saved.work_item_id {
             if let Some(w) = WorkItems::find_by_id(wid).one(&txn).await? {
-                let status: WorkStatus = convert::dec(&w.status);
-                if matches!(status, WorkStatus::InProgress | WorkStatus::Planning) && paused.insert(wid) {
+                // A project whose status can't be read is left as it is (try_dec logged it).
+                let status: Option<WorkStatus> = convert::try_dec(&w.status);
+                if matches!(status, Some(WorkStatus::InProgress | WorkStatus::Planning)) && paused.insert(wid) {
                     let mut wa = w.into_active_model();
                     wa.status = Set(enc(&WorkStatus::Halted));
                     wa.update(&txn).await?;
@@ -96,7 +97,9 @@ pub async fn schedule_quiet_day(state: &AppState, req: QuietDayRequest) -> AppRe
             &txn,
             NewNotice {
                 audience: role,
-                kind: NotificationKind::General,
+                // No domain or work item, yet it names estate tasks: DeadlineWarning is the kind
+                // can_see_notice treats as estate (the kind column is CHECK-constrained).
+                kind: NotificationKind::DeadlineWarning,
                 work_item_id: None,
                 title: format!("Quiet Day booked: {}", occasion.title),
                 body: if flagged.is_empty() {
@@ -118,7 +121,7 @@ pub async fn schedule_quiet_day(state: &AppState, req: QuietDayRequest) -> AppRe
 
     state
         .hub
-        .to_staff(WsEvent::QuietDayActivated { occasion: occasion.clone(), flagged: flagged.clone() })
+        .to_staff(None, WsEvent::QuietDayActivated { occasion: occasion.clone(), flagged: flagged.clone() })
         .await;
     state
         .hub
@@ -141,17 +144,15 @@ pub async fn reschedule(state: &AppState, id: Uuid, start: DateTime<Utc>, end: D
     }
     let txn = state.db.begin().await?;
     let row = EstateAgendaItems::find_by_id(id).one(&txn).await?.ok_or_else(|| AppError::not_found("schedule item"))?;
-    let before = convert::agenda(row.clone());
+    let before = convert::agenda(row.clone()).ok_or_else(|| convert::unreadable("schedule item"))?;
     if before.event_type == AgendaEventType::VipSpecialOccasion {
         return Err(AppError::bad("Only the owner can change their special occasion."));
     }
-    let occasions: Vec<EstateAgendaItem> = EstateAgendaItems::find()
+    // Raw rows: the check reads only the times, so an unreadable intrusion level can't hide a Quiet Day.
+    let occasions = EstateAgendaItems::find()
         .filter(estate_agenda_item::Column::EventType.eq(enc(&AgendaEventType::VipSpecialOccasion)))
         .all(&txn)
-        .await?
-        .into_iter()
-        .map(convert::agenda)
-        .collect();
+        .await?;
     let still_conflicts = before.intrusion_level.is_intrusive()
         && occasions.iter().any(|o| overlaps(start, end, o.start_time, o.end_time));
 
@@ -159,7 +160,7 @@ pub async fn reschedule(state: &AppState, id: Uuid, start: DateTime<Utc>, end: D
     active.start_time = Set(start);
     active.end_time = Set(end);
     active.is_flagged_conflict = Set(still_conflicts);
-    let saved = convert::agenda(active.update(&txn).await?);
+    let saved = convert::agenda(active.update(&txn).await?).ok_or_else(|| convert::unreadable("schedule item"))?;
 
     if let Some(wid) = saved.work_item_id {
         let remaining = EstateAgendaItems::find()
@@ -170,8 +171,8 @@ pub async fn reschedule(state: &AppState, id: Uuid, start: DateTime<Utc>, end: D
             .len();
         if remaining == 0 {
             if let Some(w) = WorkItems::find_by_id(wid).one(&txn).await? {
-                let status: WorkStatus = convert::dec(&w.status);
-                if status == WorkStatus::Halted && before.is_flagged_conflict {
+                let status: Option<WorkStatus> = convert::try_dec(&w.status);
+                if status == Some(WorkStatus::Halted) && before.is_flagged_conflict {
                     let mut wa = w.into_active_model();
                     wa.status = Set(enc(&WorkStatus::InProgress));
                     wa.update(&txn).await?;

@@ -18,7 +18,7 @@
   --c-sidebar: 247 247 245;
   --c-hover: 241 241 239;
   --c-ink: 55 53 47;
-  --c-muted: 120 119 116;
+  --c-muted: 107 106 103;   /* 4.5:1 or more on every light background, tags and the map included (D-111) */
   --c-line: 237 237 237;
   --c-accent: 6 78 59;          /* #064E3B */
   --c-accent-ink: 6 78 59;
@@ -28,6 +28,7 @@
   --c-red-bg: 253 235 236;    --c-red-text: 158 42 43;
   --c-gray-bg: 241 241 239;   --c-gray-text: 90 90 87;
   --c-blue-bg: 231 240 248;   --c-blue-text: 43 90 133;
+  --c-scrim: 15 15 15;
   --glass: rgb(255 255 255);
   --glass-line: rgb(237 237 237);
   --map-label-bg: rgba(255, 255, 255, .9);
@@ -75,6 +76,8 @@
   .card-hover { transition: background-color .15s ease, box-shadow .2s ease, border-color .15s ease; }
   .card-hover:hover { box-shadow: 0 1px 3px rgba(15,15,15,.05); background: rgb(var(--c-hover) / .35); }
   /* Floating control on top of a map: crisp white in light, frosted glass in dark. */
+  /* The guide's spotlight: dims everything but the control it points at. */
+  .guide-spot { box-shadow: 0 0 0 9999px rgb(var(--c-scrim) / .45); outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; transition: left .2s ease, top .2s ease, width .2s ease, height .2s ease; }
   .glass { @apply rounded-lg border border-line shadow-float; background: rgb(var(--c-surface) / .92); backdrop-filter: blur(14px) saturate(150%); -webkit-backdrop-filter: blur(14px) saturate(150%); }
   .divider { @apply border-t border-line; }
   .pill { @apply inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap leading-5; }
@@ -124,6 +127,16 @@
   /* ---------- progress ---------- */
   .progress-track { @apply h-1.5 w-full rounded-full bg-hover overflow-hidden; }
   .progress-fill { @apply h-full rounded-full bg-accent; transition: width .6s cubic-bezier(.22,1,.36,1); }
+  /* Where a bar should be by now (only from a real baseline). */
+  .progress-track:has(.progress-planned) { @apply relative; }
+  .progress-planned { @apply absolute top-0 bottom-0 w-0.5 -ml-px bg-ink opacity-60; }
+
+  /* ---------- construction projects list (flat rows, thin bars) ---------- */
+  .project-list { @apply border-y border-line divide-y divide-line; }
+  .project-row { @apply py-3; }
+  .project-row-meta { @apply flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted; }
+  .disclosure-chevron { @apply inline-flex; transition: transform .15s ease; }
+  .disclosure-chevron.open { transform: rotate(90deg); }
 
   /* ---------- skeletons (first load only) ---------- */
   .skeleton { @apply rounded-md bg-hover; animation: shimmer 1.4s ease-in-out infinite; }
@@ -203,7 +216,8 @@
 
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes navOpen { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
-@keyframes riseIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* Opacity only: a running transform would hold a dialog opened during the entrance, which then jumps when it ends. */
+@keyframes riseIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes scaleIn { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: none; } }
 @keyframes toastIn { from { opacity: 0; transform: translateY(12px) scale(.98); } to { opacity: 1; transform: none; } }
 @keyframes toastOut { to { opacity: 0; transform: translateY(6px); } }
@@ -240,6 +254,15 @@
   body:has(.print-solo) *:has(.print-solo) { position: static !important; max-height: none !important; overflow: visible !important; transform: none !important; animation: none !important; padding: 0 !important; margin: 0 !important; box-shadow: none !important; background: #fff !important; }
   body:has(.print-solo) .print-solo, body:has(.print-solo) .print-solo * { visibility: visible !important; }
   .print-solo { display: block !important; }
+  /* Financial pages (Phase 16C): a project's open tab and the costing sheet print as plain tables at 9 pt, each table's
+     header repeated on every page, with no buttons, fields or tab bar. */
+  :is(.fin-print, .cost-sheet) table { font-size: 9pt; width: 100%; min-width: 0 !important; }
+  :is(.fin-print, .cost-sheet) thead { display: table-header-group; }
+  :is(.fin-print, .cost-sheet table) tr { break-inside: avoid; page-break-inside: avoid; }
+  :is(.fin-print, .cost-sheet) .overflow-x-auto { overflow: visible !important; }
+  :is(.fin-print, .cost-sheet) :is(.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, input, select, textarea, [role=tablist]) { display: none !important; }
+  .cost-thumb { width: 22mm !important; height: 22mm !important; }
+  .cost-group { break-inside: avoid; page-break-inside: avoid; }
 }
 .print-solo { display: none; }
 
@@ -270,7 +293,67 @@
 }
 @keyframes drawerIn { from { transform: translateX(-100%); } to { transform: none; } }
 @keyframes sheetIn { from { transform: translateY(100%); } to { transform: none; } }
-@media (prefers-reduced-motion: reduce) { .drawer-in, .sheet-in { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .drawer-in, .sheet-in { animation: none; } .guide-spot { transition: none; } }
+/* A row held down for the long-press menu (Financial, Phase 16D): a ring that says the press is being counted. */
+@layer components {
+  [data-pressing] { @apply ring-2 ring-inset ring-accent; }
+}
+
+/* ---------- fixed colours kept as shared classes (Phase 19, D-108) ---------- */
+/* Each keeps the exact colour the page used before it moved here. */
+@layer components {
+  /* Avatar tints: eight fixed pairs, one per person by name. */
+  .avatar-tint-0 { @apply bg-emerald-100 text-emerald-800; }
+  .avatar-tint-1 { @apply bg-sky-100 text-sky-800; }
+  .avatar-tint-2 { @apply bg-amber-100 text-amber-800; }
+  .avatar-tint-3 { @apply bg-rose-100 text-rose-800; }
+  .avatar-tint-4 { @apply bg-violet-100 text-violet-800; }
+  .avatar-tint-5 { @apply bg-teal-100 text-teal-800; }
+  .avatar-tint-6 { @apply bg-indigo-100 text-indigo-800; }
+  .avatar-tint-7 { @apply bg-orange-100 text-orange-800; }
+  /* Navigation icon hues (phone tab bar and More sheet). Golden Gate recolours them through .nav-hue below. */
+  .hue-emerald { @apply text-emerald-600; }
+  .hue-sky { @apply text-sky-600; }
+  .hue-amber { @apply text-amber-600; }
+  .hue-rose { @apply text-rose-600; }
+  .hue-violet { @apply text-violet-600; }
+  .hue-teal { @apply text-teal-600; }
+  .hue-stone { @apply text-stone-500; }
+  .hue-blue { @apply text-blue-600; }
+  .hue-indigo { @apply text-indigo-600; }
+  .hue-slate { @apply text-slate-500; }
+  .badge-count { @apply bg-rose-600 text-white; }
+  .banner-critical { @apply bg-red-700 text-white; }
+  .banner-action { @apply bg-white/15; }
+  .banner-action:hover { @apply bg-white/25; }
+  .warn-ink { @apply text-amber-600; }
+  .critical-note { @apply border-red-700 text-red-700; }
+  .pill-solid-red { @apply bg-tag-red-text text-white; }
+  /* White halo round a pin that sits on a photo. */
+  .pin-ring { @apply ring-white; }
+}
+.status-dot-offline { background: #e5a33d; }
+.status-dot-live { background: #34c38f; }
+.progress-fill.progress-amber { background: #d97706; }
+.progress-fill.progress-green { background: #346538; }
+.progress-fill.progress-red { background: #9e2a2b; }
+.compare-line { box-shadow: 0 0 0 1px rgba(0,0,0,.08); }
+.choice-hover:hover { border-color: #d6d6d3; }
+/* Agenda tones: the card's left edge and the legend swatch share one colour. */
+.agenda-red { --agenda: #e7a9ab; }
+.agenda-amber { --agenda: #e9c66c; }
+.agenda-green { --agenda: #9cc298; }
+.agenda-blue { --agenda: #8fb3d6; }
+.agenda-gray { --agenda: #d6d6d3; }
+.agenda-edge { border-left-color: var(--agenda); }
+.agenda-swatch { background-color: var(--agenda); }
+/* Workforce status donut: arc, legend swatch and track. */
+.status-present { --status: #16a34a; }
+.status-absent { --status: #dc2626; }
+.status-pass { --status: #d97706; }
+.donut-arc { stroke: var(--status); }
+.donut-track { stroke: #eee; }
+.status-swatch { background: var(--status); }
 
 /* ==========================================================================
    macOS Golden Gate: the second interface design (Settings → Appearance).
@@ -304,7 +387,7 @@ html[data-design="golden-gate"] {
   --c-sidebar: 236 236 236;       /* window background #ececec */
   --c-hover: 242 242 242;         /* fill: black 5% */
   --c-ink: 38 38 38;              /* label: black 85% */
-  --c-muted: 128 128 128;         /* secondary label: black 50% */
+  --c-muted: 104 104 104;         /* secondary label, darkened from black 50% to reach 4.5:1 (D-111) */
   --c-line: 230 230 230;          /* separator: black 10% */
   --c-accent: 0 122 255;          /* system blue, the default accent */
   --c-accent-ink: 0 64 221;       /* system blue, increased contrast (text) */
@@ -314,6 +397,7 @@ html[data-design="golden-gate"] {
   --c-red-bg: 255 226 224;    --c-red-text: 215 0 21;       /* system red #ff3b30 */
   --c-gray-bg: 238 238 239;   --c-gray-text: 108 108 112;   /* system gray #8e8e93 */
   --c-blue-bg: 217 235 255;   --c-blue-text: 0 64 221;      /* system blue #007aff */
+  --c-scrim: 15 15 15;
   --glass: rgb(250 250 250 / .77);
   --glass-line: rgb(0 0 0 / .14);
   --map-label-bg: rgb(255 255 255 / .9);
@@ -344,6 +428,7 @@ html[data-design="golden-gate"][data-appearance="dark"] {
   --c-red-bg: 75 38 36;       --c-red-text: 255 105 97;
   --c-gray-bg: 44 44 46;      --c-gray-text: 174 174 178;
   --c-blue-bg: 26 50 75;      --c-blue-text: 64 156 255;
+  --c-scrim: 15 15 15;
   --glass: rgb(38 38 38 / .77);
   --glass-line: rgb(255 255 255 / .12);
   --map-label-bg: rgb(30 30 30 / .85);
@@ -376,6 +461,7 @@ html[data-design="golden-gate"][data-appearance="dark"] {
     --c-red-bg: 75 38 36;       --c-red-text: 255 105 97;
     --c-gray-bg: 44 44 46;      --c-gray-text: 174 174 178;
     --c-blue-bg: 26 50 75;      --c-blue-text: 64 156 255;
+    --c-scrim: 15 15 15;
     --glass: rgb(38 38 38 / .77);
     --glass-line: rgb(255 255 255 / .12);
     --map-label-bg: rgb(30 30 30 / .85);
@@ -473,7 +559,7 @@ html[data-switching] :is(body, aside, header, main, nav, .app-shell, .card, .fie
   html[data-design="golden-gate"][data-appearance] {
     color-scheme: light;
     --c-page: 255 255 255; --c-surface: 255 255 255; --c-sidebar: 236 236 236; --c-hover: 242 242 242;
-    --c-ink: 38 38 38; --c-muted: 128 128 128; --c-line: 230 230 230;
+    --c-ink: 38 38 38; --c-muted: 104 104 104; --c-line: 230 230 230;
   }
 }
 
@@ -493,3 +579,11 @@ html[data-design="golden-gate"] .zone-sel { fill: rgb(var(--c-accent) / .28); }
 html[data-design="golden-gate"] .zone-draft { fill: rgb(var(--c-accent) / .18); }
 html[data-design="golden-gate"] .handle { border-color: rgb(var(--c-accent)); }
 html[data-design="golden-gate"] .poly-focus { fill: rgb(var(--c-ink) / .04); }
+
+/* Solid red pills and the critical banner (Phase 19): the banner takes Golden Gate's red like .btn-danger; in dark,
+   tag-red-text is a light red, so the pill's text turns dark for contrast. */
+html[data-design="golden-gate"] .banner-critical { background: rgb(var(--gg-red)); }
+html[data-design="golden-gate"][data-appearance="dark"] .pill-solid-red { color: rgb(var(--c-page)); }
+@media (prefers-color-scheme: dark) {
+  html[data-design="golden-gate"][data-appearance="auto"] .pill-solid-red { color: rgb(var(--c-page)); }
+}

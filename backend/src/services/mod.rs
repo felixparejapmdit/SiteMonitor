@@ -1,9 +1,29 @@
 //! Business logic and automation engines.
 
 pub mod agenda;
+pub mod construction;
+pub mod construction_daily;
 pub mod domains;
+pub mod financial_closeout;
+pub mod financial_import;
+pub mod financial_income;
+pub mod financial_links;
+pub mod financial_purchase;
+pub mod financial_restore;
+pub mod financial_search;
+pub mod financial_totals;
+pub mod financial_write;
+pub mod infractions;
+pub mod infractions_evidence;
+pub mod infractions_history;
+pub mod inventory;
+pub mod schedule;
+#[cfg(test)]
+mod infractions_tests;
 pub mod media;
 pub mod progress;
+pub mod residential_alerts;
+pub mod residential_import;
 pub mod package;
 pub mod scheduler;
 pub mod vault;
@@ -45,7 +65,7 @@ pub async fn log_timeline<C: ConnectionTrait>(
     }
     .insert(db)
     .await?;
-    Ok(convert::timeline(row))
+    convert::timeline(row).ok_or_else(|| convert::unreadable("history entry"))
 }
 
 /// Parameters for a stored in-app notice.
@@ -59,6 +79,28 @@ pub struct NewNotice {
     pub visible_from: DateTime<Utc>,
     /// When set, the notice is only created once for this key.
     pub dedupe_key: Option<String>,
+}
+
+/// A notice only `to` sees (a Maytungkulin's request was decided).
+pub async fn personal_notice<C: ConnectionTrait>(db: &C, to: &User, title: String, body: String) -> AppResult<()> {
+    notification::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        audience: Set(enc(&to.role)),
+        kind: Set(enc(&NotificationKind::General)),
+        work_item_id: Set(None),
+        title: Set(title),
+        body: Set(body),
+        lines: Set(to_json(&Vec::<String>::new())),
+        visible_from: Set(Utc::now()),
+        created_at: Set(Utc::now()),
+        dismissed: Set(false),
+        dedupe_key: Set(None),
+        domain: Set(None),
+        recipient_id: Set(Some(to.id)),
+    }
+    .insert(db)
+    .await?;
+    Ok(())
 }
 
 /// Stores a notice; returns `None` if one with the same dedupe key exists.
@@ -89,10 +131,11 @@ pub async fn create_notice<C: ConnectionTrait>(db: &C, notice: NewNotice) -> App
         dismissed: Set(false),
         dedupe_key: Set(notice.dedupe_key),
         domain: Set(domain),
+        recipient_id: Set(None),
     }
     .insert(db)
     .await?;
-    Ok(Some(convert::notification(row)))
+    Ok(Some(convert::notification(row).ok_or_else(|| convert::unreadable("notice"))?))
 }
 
 /// Ids of an area and every non-archived-or-archived descendant beneath it.
@@ -109,9 +152,9 @@ pub fn subtree_ids(all: &[SpatialArea], root: Uuid) -> Vec<Uuid> {
     out
 }
 
-/// Loads every area as shared models.
+/// Loads every area as shared models (skipping, logged, any it can't read).
 pub async fn all_areas<C: ConnectionTrait>(db: &C) -> AppResult<Vec<SpatialArea>> {
-    Ok(SpatialAreas::find().all(db).await?.into_iter().map(convert::area).collect())
+    Ok(SpatialAreas::find().all(db).await?.into_iter().filter_map(convert::area).collect())
 }
 
 /// Picks the first Office Admin to attribute automated actions to.

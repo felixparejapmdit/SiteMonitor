@@ -130,7 +130,7 @@ pub async fn open_callouts(State(state): State<AppState>, user: CurrentUser, axu
         .all(&state.db)
         .await?
         .into_iter()
-        .map(convert::callout)
+        .filter_map(convert::callout)
         .filter(|c| c.status != CallOutStatus::Resolved)
         .filter_map(|c| {
             let photo = photos.get(&c.photo_id)?.clone();
@@ -168,7 +168,8 @@ pub async fn create_callout(
     }
     let photo = SitePhotos::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("photo"))?;
     user.require_job(&state.db, photo.work_item_id).await?;
-    let item = WorkItems::find_by_id(photo.work_item_id).one(&state.db).await?.map(convert::work_item).ok_or_else(|| AppError::not_found("project"))?;
+    let item = WorkItems::find_by_id(photo.work_item_id).one(&state.db).await?.ok_or_else(|| AppError::not_found("project"))?;
+    let item = convert::work_item(item).ok_or_else(|| convert::unreadable("project"))?;
     let txn = state.db.begin().await?;
     let row = photo_call_out::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -183,7 +184,7 @@ pub async fn create_callout(
     }
     .insert(&txn)
     .await?;
-    let callout = convert::callout(row);
+    let callout = convert::callout(row).ok_or_else(|| convert::unreadable("photo note"))?;
     let on_hold = item.status == WorkStatus::PendingSignOff;
     if on_hold {
         log_timeline(
@@ -218,7 +219,7 @@ pub async fn create_callout(
         .await?;
     }
     txn.commit().await?;
-    state.hub.to_staff(WsEvent::CallOutCreated { callout: callout.clone(), work_item_id: item.id }).await;
+    state.hub.to_staff_in(&state.db, item.domain, item.area_id, WsEvent::CallOutCreated { callout: callout.clone(), work_item_id: item.id }).await;
     state.hub.changed(&[DataScope::Photos, DataScope::Map, DataScope::Notifications]).await;
     Ok(Json(callout))
 }
@@ -230,13 +231,13 @@ pub async fn review_callout(State(state): State<AppState>, user: CurrentUser, Pa
     if let Some(p) = SitePhotos::find_by_id(row.photo_id).one(&state.db).await? {
         user.require_job(&state.db, p.work_item_id).await?;
     }
-    let current: CallOutStatus = convert::dec(&row.status);
+    let current: CallOutStatus = convert::try_dec(&row.status).ok_or_else(|| convert::unreadable("photo note"))?;
     if current == CallOutStatus::Resolved {
-        return Ok(Json(convert::callout(row)));
+        return Ok(Json(convert::callout(row).ok_or_else(|| convert::unreadable("photo note"))?));
     }
     let mut a = row.into_active_model();
     a.status = Set(enc(&CallOutStatus::InReview));
-    let saved = convert::callout(a.update(&state.db).await?);
+    let saved = convert::callout(a.update(&state.db).await?).ok_or_else(|| convert::unreadable("photo note"))?;
     state.hub.changed(&[DataScope::Photos]).await;
     Ok(Json(saved))
 }
@@ -260,7 +261,7 @@ pub async fn resolve_callout(
     a.status = Set(enc(&CallOutStatus::Resolved));
     a.staff_reply = Set(Some(req.reply.trim().to_string()));
     a.resolved_at = Set(Some(Utc::now()));
-    let saved = convert::callout(a.update(&state.db).await?);
+    let saved = convert::callout(a.update(&state.db).await?).ok_or_else(|| convert::unreadable("photo note"))?;
     state.hub.to_vip(WsEvent::CallOutResolved(saved.clone())).await;
     state.hub.changed(&[DataScope::Photos, DataScope::Map]).await;
     Ok(Json(saved))

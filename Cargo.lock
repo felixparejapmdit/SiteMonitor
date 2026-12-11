@@ -272,6 +272,7 @@ dependencies = [
  "dotenvy",
  "futures",
  "image",
+ "libc",
  "pbkdf2",
  "rusqlite",
  "sea-orm",

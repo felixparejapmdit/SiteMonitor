@@ -1,6 +1,6 @@
 //! Computes the live health of every map polygon and builds the nested tree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use shared::api::AreaNode;
@@ -18,16 +18,17 @@ pub struct EstateSnapshot {
     pub assets: Vec<Asset>,
     pub decisions: Vec<DecisionAlert>,
     pub open_callouts_by_item: HashMap<Uuid, usize>,
-    pub flagged_agenda_by_area: HashMap<Uuid, usize>,
+    /// Agenda items flagged for a new date (only those with a zone).
+    pub flagged_agenda: Vec<EstateAgendaItem>,
 }
 
 impl EstateSnapshot {
     pub async fn load<C: ConnectionTrait>(db: &C) -> AppResult<Self> {
-        let areas = SpatialAreas::find().all(db).await?.into_iter().map(convert::area).collect();
-        let items = WorkItems::find().all(db).await?.into_iter().map(convert::work_item).collect();
+        let areas = SpatialAreas::find().all(db).await?.into_iter().filter_map(convert::area).collect();
+        let items = WorkItems::find().all(db).await?.into_iter().filter_map(convert::work_item).collect();
         // Retired equipment no longer affects a zone's status.
-        let assets = Assets::find().all(db).await?.into_iter().map(convert::asset).filter(|a: &Asset| !a.is_retired).collect();
-        let decisions = DecisionAlerts::find().filter(crate::entities::decision_alert::Column::WorkItemId.is_not_null()).all(db).await?.into_iter().map(convert::decision).collect();
+        let assets = Assets::find().all(db).await?.into_iter().filter_map(convert::asset).filter(|a: &Asset| !a.is_retired).collect();
+        let decisions = DecisionAlerts::find().filter(crate::entities::decision_alert::Column::WorkItemId.is_not_null()).all(db).await?.into_iter().filter_map(convert::decision).collect();
 
         let photos: HashMap<Uuid, Uuid> = SitePhotos::find()
             .all(db)
@@ -36,22 +37,26 @@ impl EstateSnapshot {
             .map(|p| (p.id, p.work_item_id))
             .collect();
         let mut open_callouts_by_item = HashMap::new();
-        for c in PhotoCallOuts::find().all(db).await?.into_iter().map(convert::callout) {
+        for c in PhotoCallOuts::find().all(db).await?.into_iter().filter_map(convert::callout) {
             if c.status != CallOutStatus::Resolved {
                 if let Some(item) = photos.get(&c.photo_id) {
                     *open_callouts_by_item.entry(*item).or_insert(0) += 1;
                 }
             }
         }
-        let mut flagged_agenda_by_area = HashMap::new();
-        for a in EstateAgendaItems::find().all(db).await?.into_iter().map(convert::agenda) {
-            if a.is_flagged_conflict {
-                if let Some(area) = a.area_id {
-                    *flagged_agenda_by_area.entry(area).or_insert(0) += 1;
-                }
-            }
-        }
-        Ok(Self { areas, items, assets, decisions, open_callouts_by_item, flagged_agenda_by_area })
+        let flagged_agenda =
+            EstateAgendaItems::find().all(db).await?.into_iter().filter_map(convert::agenda).filter(|a| a.is_flagged_conflict && a.area_id.is_some()).collect();
+        Ok(Self { areas, items, assets, decisions, open_callouts_by_item, flagged_agenda })
+    }
+
+    /// Zone status comes only from work this person may see in this workspace.
+    pub fn retain_visible(&mut self, user: &User, view: Option<Domain>) {
+        let shown = |d: Option<Domain>| user.sees_domain(d) && Domain::in_view(view, d);
+        self.items.retain(|w| shown(w.domain));
+        let kept: HashSet<Uuid> = self.items.iter().map(|w| w.id).collect();
+        self.decisions.retain(|d| kept.contains(&d.work_item_id));
+        self.open_callouts_by_item.retain(|id, _| kept.contains(id));
+        self.flagged_agenda.retain(|a| shown(a.domain));
     }
 
     /// Status + plain-language reason for a single area, ignoring children.
@@ -112,9 +117,10 @@ impl EstateSnapshot {
                 _ => {}
             }
         }
-        if let Some(n) = self.flagged_agenda_by_area.get(&area.id) {
+        let flagged = self.flagged_agenda.iter().filter(|a| a.area_id == Some(area.id)).count();
+        if flagged > 0 {
             raise(&mut status, AreaStatus::AttentionRequired);
-            reasons.push(plural(*n, "task needs a new date", "tasks need new dates"));
+            reasons.push(plural(flagged, "task needs a new date", "tasks need new dates"));
         }
         let active = self
             .items
@@ -235,5 +241,57 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn flagged(area: Uuid, event_type: &str, domain: Option<&str>) -> EstateAgendaItem {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "area_id": area, "work_item_id": null, "title": "", "description": "",
+            "event_type": event_type, "intrusion_level": "Silent", "start_time": "2026-12-01T08:00:00Z",
+            "end_time": "2026-12-01T09:00:00Z", "is_flagged_conflict": true, "domain": domain
+        }))
+        .unwrap()
+    }
+
+    fn person(permissions: Vec<Permission>) -> User {
+        let mut u: User = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": "", "role": "OfficeStaff", "phone": "", "username": "", "assigned_area_ids": []
+        }))
+        .unwrap();
+        u.permissions = permissions;
+        u
+    }
+
+    #[test]
+    fn the_map_counts_only_flagged_tasks_this_person_may_see() {
+        let area: SpatialArea = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "base_map_id": Uuid::new_v4(), "parent_id": null, "name": "Zone",
+            "zone_class": "Recreational", "polygon_points": [], "is_archived": false
+        }))
+        .unwrap();
+        let snapshot = || EstateSnapshot {
+            areas: vec![area.clone()],
+            items: vec![],
+            assets: vec![],
+            decisions: vec![],
+            open_callouts_by_item: HashMap::new(),
+            flagged_agenda: vec![flagged(area.id, "RoutineMaintenance", Some("Maintenance")), flagged(area.id, "TargetDeadline", None)],
+        };
+        let reasons = |user: &User, view: Option<Domain>| {
+            let mut s = snapshot();
+            s.retain_visible(user, view);
+            s.own_status(&area).1
+        };
+        let builder = person(vec![Permission::AccessConstruction]);
+        assert_eq!(reasons(&builder, None), vec!["1 task needs a new date".to_string()], "the maintenance task stays hidden");
+        let both = person(vec![Permission::AccessConstruction, Permission::AccessMaintenance]);
+        assert_eq!(reasons(&both, None), vec!["2 tasks need new dates".to_string()]);
+        assert_eq!(reasons(&both, Some(Domain::Construction)), vec!["1 task needs a new date".to_string()], "one workspace at a time");
+        assert!(reasons(&person(vec![]), None).is_empty(), "no workspace, nothing counted");
     }
 }

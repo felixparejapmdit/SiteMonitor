@@ -9,7 +9,7 @@
  * critical alerts show in every workspace.
  */
 import { APIRequestContext, request as pwRequest } from "@playwright/test";
-import { BASE_URL, expect, openAs, resetDatabase, test, userFor } from "./helpers";
+import { BASE_URL, CONFIRM, expect, openAs, resetDatabase, test, userFor } from "./helpers";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
@@ -41,7 +41,7 @@ test.beforeAll(async () => {
   const ctx = await admin();
   const settings = await (await ctx.get("/api/settings")).json();
   await ctx.put("/api/settings", { data: { ...settings, workspaces_enabled: true } });
-  expect((await ctx.post("/api/settings/sample-data")).ok()).toBeTruthy();
+  expect((await ctx.post("/api/settings/sample-data", { data: CONFIRM.sampleData })).ok()).toBeTruthy();
   const users: { id: string; username: string; assigned_area_ids: string[] }[] = await (await ctx.get("/api/users")).json();
   const id = (u: string) => users.find((x) => x.username === u)!.id;
   const grant = await ctx.put("/api/access", {
@@ -251,13 +251,21 @@ test("a parameter with approved limits is recorded as a number; a duplicate conc
 test("critical alerts show in every workspace; switching away from a maintenance page leaves it", async ({ page, request }) => {
   await request.post("/api/maintenance/incidents", { data: { occurred_at: hoursAgo(13), area_id: zones[0], description: "Main breaker tripped", priority: "P1", reporter_name: "Guard" } });
   expect((await request.post("/api/maintenance/alerts/sweep")).ok()).toBeTruthy();
+  // The Financial switch is listed only to people holding AccessFinancial, which the Office Admin lacks by default (D-44).
+  const who = await userFor(request, "OfficeAdmin");
+  const access = (granted: string[], revoked: string[]) => request.put("/api/access", { data: { changes: [{ user_id: who.id, access: { granted, revoked } }] } });
+  // /api/access replaces the grants: keep the maintenance ones from beforeAll.
+  expect((await access([...ALL, "AccessFinancial"], [])).ok()).toBeTruthy();
   await openAs(page, "OfficeAdmin", "/maintenance/work-orders");
   await expect(page.getByTestId("critical-banner")).toBeVisible();
   await page.getByTestId("workspace-Construction").click();
   await expect(page).not.toHaveURL(/\/maintenance\//);
   await expect(page.getByTestId("workspace-Construction")).toHaveAttribute("aria-checked", "true");
   await expect(page.getByTestId("critical-banner"), "still shown in Construction").toBeVisible();
+  await page.getByTestId("workspace-Financial").click();
+  await expect(page.getByTestId("critical-banner"), "still shown in Financial").toBeVisible();
   await page.getByTestId("critical-open").click();
   await expect(page).toHaveURL(/\/maintenance\/alerts-reports/);
   await expect(page.getByTestId("workspace-Maintenance")).toHaveAttribute("aria-checked", "true");
+  expect((await access(ALL, [])).ok()).toBeTruthy();
 });

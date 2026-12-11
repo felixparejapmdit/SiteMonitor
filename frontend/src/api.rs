@@ -45,19 +45,31 @@ impl ApiFail {
 
 /// Sends a request and returns the raw JSON body text.
 pub async fn send_raw(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<String, ApiFail> {
+    send_keyed(method, path, body, None).await
+}
+
+/// `send_raw` with an idempotency key: the server saves the write once,
+/// however often it is sent (a reply lost to a timeout, then a replay).
+pub async fn send_keyed(method: &str, path: &str, body: Option<&serde_json::Value>, key: Option<&str>) -> Result<String, ApiFail> {
     let method = match method {
         "POST" => Method::POST,
         "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
         "DELETE" => Method::DELETE,
         _ => Method::GET,
     };
-    let builder = RequestBuilder::new(&format!("/api{path}")).method(method).header("x-client-id", client_id());
+    let mut builder = RequestBuilder::new(&format!("/api{path}")).method(method).header("x-client-id", client_id());
+    if let Some(key) = key {
+        builder = builder.header("x-idempotency-key", key);
+    }
     let request = match body {
         Some(b) => builder.json(b).map_err(|_| ApiFail::Server(0, "Could not prepare the request.".into()))?,
         None => builder.build().map_err(|_| ApiFail::Server(0, "Could not prepare the request.".into()))?,
     };
-    // Big map pictures are uploaded and cut into zoom tiles in one request.
-    let limit = if path.starts_with("/estate/base-maps") && !path.ends_with("/activate") { 300_000 } else { TIMEOUT_MS };
+    // Big map pictures are uploaded and cut into zoom tiles in one request; clearing or
+    // reloading the estate first writes a safety copy of the whole installation.
+    let long = (path.starts_with("/estate/base-maps") && !path.ends_with("/activate")) || matches!(path, "/settings/clear-data" | "/settings/sample-data");
+    let limit = if long { 300_000 } else { TIMEOUT_MS };
     deliver(path, request, limit).await
 }
 
@@ -66,6 +78,11 @@ pub async fn send_raw(method: &str, path: &str, body: Option<&serde_json::Value>
 pub fn client_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| format!("tab-{:x}{:08x}", js_sys::Date::now() as u64, (js_sys::Math::random() * 4_294_967_295.0) as u64))
+}
+
+/// A fresh key for one write (see [`send_keyed`]).
+pub fn new_request_key() -> String {
+    format!("{}-{:x}-{:08x}", client_id(), js_sys::Date::now() as u64, (js_sys::Math::random() * 4_294_967_295.0) as u64)
 }
 
 /// POSTs a chosen file as the raw request body (big backups: no base64, no JSON).
@@ -134,6 +151,11 @@ pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, ApiFail> {
 pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, ApiFail> {
     let value = serde_json::to_value(body).unwrap_or(serde_json::Value::Null);
     parse(&send_raw("POST", path, Some(&value)).await?)
+}
+
+pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, ApiFail> {
+    let value = serde_json::to_value(body).unwrap_or(serde_json::Value::Null);
+    parse(&send_raw("PATCH", path, Some(&value)).await?)
 }
 
 pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, ApiFail> {

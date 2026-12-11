@@ -9,6 +9,8 @@
 //! generate each task once (by hand or hourly by the scheduler), keep missed
 //! ones, and flag disruptive work that falls on a Quiet Day.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -43,11 +45,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn asset(db: &impl ConnectionTrait, scope: &Scope, id: Uuid) -> AppResult<Asset> {
-    let a = Assets::find_by_id(id).one(db).await?.map(crate::convert::asset).ok_or_else(|| AppError::not_found("equipment"))?;
+    let a = Assets::find_by_id(id).one(db).await?.ok_or_else(|| AppError::not_found("equipment"))?;
     if !scope.sees(a.current_area_id) {
         return Err(AppError::not_found("equipment"));
     }
-    Ok(a)
+    crate::convert::asset(a).ok_or_else(|| crate::convert::unreadable("equipment"))
 }
 
 async fn profile(db: &impl ConnectionTrait, id: Uuid) -> AppResult<Option<AssetProfile>> {
@@ -92,13 +94,52 @@ async fn build_card(db: &impl ConnectionTrait, scope: &Scope, a: Asset, history:
 async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<AssetCard>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    let all: Vec<Asset> = Assets::find().all(&state.db).await?.into_iter().map(crate::convert::asset).filter(|a| !a.is_retired && scope.sees(a.current_area_id)).collect();
-    let mut out = vec![];
-    for a in all {
-        out.push(build_card(&state.db, &scope, a, 3).await?);
-    }
+    let all: Vec<Asset> = Assets::find().all(&state.db).await?.into_iter().filter_map(crate::convert::asset).filter(|a| !a.is_retired && scope.sees(a.current_area_id)).collect();
+    let mut out = cards(&state.db, &scope, all, 3).await?;
     out.sort_by(|x, y| (x.profile.is_none(), x.asset.name.clone()).cmp(&(y.profile.is_none(), y.asset.name.clone())));
     Ok(Json(out))
+}
+
+/// `build_card` for many assets in four queries (not four per asset): the
+/// profile, the newest approved limits, and the last `history` readings and
+/// service records of each, in the same order as one card at a time.
+async fn cards(db: &impl ConnectionTrait, scope: &Scope, assets: Vec<Asset>, history: i64) -> AppResult<Vec<AssetCard>> {
+    let ids = json!(assets.iter().map(|a| a.id).collect::<Vec<_>>());
+    let of = "x.asset_id IN (SELECT jsonb_array_elements_text($1::jsonb)::uuid)";
+    let mut profiles: HashMap<Uuid, AssetProfile> =
+        rows::<AssetProfile>(db, &format!("SELECT to_jsonb(x) AS j FROM maint_asset_profiles x WHERE {of}"), vec![ids.clone().into()]).await?.into_iter().map(|p| (p.asset_id, p)).collect();
+    let mut limits: HashMap<Uuid, Vec<ReadingLimit>> = HashMap::new();
+    let newest = "x.version = (SELECT max(version) FROM maint_reading_limits m WHERE m.asset_id = x.asset_id)";
+    for l in rows::<ReadingLimit>(db, &format!("SELECT to_jsonb(x) AS j FROM maint_reading_limits x WHERE {of} AND {newest} ORDER BY x.asset_id, x.parameter"), vec![ids.clone().into()]).await? {
+        limits.entry(l.asset_id).or_default().push(l);
+    }
+    let mut readings: HashMap<Uuid, Vec<Reading>> = HashMap::new();
+    let sql = format!(
+        "SELECT j FROM (SELECT to_jsonb(x) AS j, x.asset_id, row_number() OVER (PARTITION BY x.asset_id ORDER BY x.taken_at DESC) AS n \
+         FROM maint_readings x WHERE {of}) r WHERE n <= $2 ORDER BY asset_id, n"
+    );
+    for r in rows::<Reading>(db, &sql, vec![ids.clone().into(), history.into()]).await? {
+        readings.entry(r.asset_id).or_default().push(r);
+    }
+    let mut services: HashMap<Uuid, Vec<ServiceRecord>> = HashMap::new();
+    let sql = format!(
+        "SELECT j FROM (SELECT to_jsonb(x) AS j, x.asset_id, row_number() OVER (PARTITION BY x.asset_id ORDER BY x.on_date DESC, x.recorded_at DESC) AS n \
+         FROM maint_service_records x WHERE {of}) s WHERE n <= $2 ORDER BY asset_id, n"
+    );
+    for s in rows::<ServiceRecord>(db, &sql, vec![ids.into(), history.into()]).await? {
+        services.entry(s.asset_id).or_default().push(s);
+    }
+    Ok(assets
+        .into_iter()
+        .map(|a| AssetCard {
+            area_label: scope.label(a.current_area_id),
+            profile: profiles.remove(&a.id),
+            limits: limits.remove(&a.id).unwrap_or_default(),
+            readings: readings.remove(&a.id).unwrap_or_default(),
+            services: services.remove(&a.id).unwrap_or_default(),
+            asset: a,
+        })
+        .collect())
 }
 
 async fn card(State(state): State<AppState>, user: CurrentUser, Path(id): Path<Uuid>) -> AppResult<Json<AssetCard>> {
@@ -470,11 +511,12 @@ pub(crate) async fn generate_all<C: ConnectionTrait + TransactionTrait>(db: &C, 
             let n = txn
                 .execute(st(
                     "INSERT INTO maint_pm_occurrences SELECT * FROM jsonb_populate_record(NULL::maint_pm_occurrences, $1) ON CONFLICT (occurrence_key) DO NOTHING",
-                    vec![j.into()],
+                    vec![j.clone().into()],
                 ))
                 .await?
                 .rows_affected();
             created += n;
+            if n > 0 { super::classification::register(&txn, "maint_pm_occurrences", &j).await?; }
             if n > 0 && conflict {
                 conflicts += 1;
             }
@@ -507,35 +549,77 @@ pub(crate) async fn mark_missed(db: &impl ConnectionTrait) -> AppResult<u64> {
         .rows_affected())
 }
 
+/// A task as it stands on `day`: due or deferred past its window is missed,
+/// and disruptive work is flagged against the Quiet Days booked now (a
+/// deferred task on its new date), including ones booked after it was generated.
+fn as_of(mut o: PmOccurrence, disruptive: bool, quiet: &[(DateTime<Utc>, DateTime<Utc>)], day: NaiveDate) -> PmOccurrence {
+    if matches!(o.status, PmStatus::Due | PmStatus::Deferred) && o.window_end < day {
+        o.status = PmStatus::Missed;
+    }
+    if matches!(o.status, PmStatus::Due | PmStatus::Deferred) {
+        let on = if o.status == PmStatus::Deferred { o.window_end } else { o.due_on };
+        o.quiet_day_conflict = disruptive && on_quiet_day(on, quiet);
+    }
+    o
+}
+
+#[derive(Deserialize)]
+struct PlannedTask {
+    o: PmOccurrence,
+    disruptive: bool,
+}
+
+/// Stores what the task list shows (missed tasks, Quiet Day flags), so reading
+/// the list writes nothing. The scheduler runs it every 5 minutes. Returns
+/// the tasks changed.
+pub(crate) async fn refresh_tasks(db: &impl ConnectionTrait) -> AppResult<u64> {
+    let missed = mark_missed(db).await?;
+    let open: Vec<PlannedTask> = rows(
+        db,
+        "SELECT jsonb_build_object('o', to_jsonb(x), 'disruptive', p.disruptive) AS j \
+         FROM maint_pm_occurrences x JOIN maint_pm_plans p ON p.id = x.plan_id WHERE x.status IN ('Due', 'Deferred')",
+        vec![],
+    )
+    .await?;
+    let (quiet, day) = (quiet_days(db).await?, today());
+    let changed: Vec<Value> = open
+        .into_iter()
+        .filter_map(|t| {
+            let was = t.o.quiet_day_conflict;
+            let now = as_of(t.o, t.disruptive, &quiet, day);
+            (now.quiet_day_conflict != was).then(|| json!({ "id": now.id, "c": now.quiet_day_conflict }))
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(missed);
+    }
+    let flagged = db
+        .execute(st(
+            "UPDATE maint_pm_occurrences o SET quiet_day_conflict = v.c FROM jsonb_to_recordset($1::jsonb) AS v(id uuid, c boolean) WHERE o.id = v.id",
+            vec![json!(changed).into()],
+        ))
+        .await?
+        .rows_affected();
+    Ok(missed + flagged)
+}
+
 async fn list_occurrences(State(state): State<AppState>, user: CurrentUser, Query(q): Query<Range>) -> AppResult<Json<Vec<PmOccurrence>>> {
     need_any(&user, READERS)?;
     let scope = Scope::load(&state.db, &user).await?;
-    mark_missed(&state.db).await?;
-    let from = q.from.unwrap_or_else(|| today() - Duration::days(30));
-    let to = q.to.unwrap_or_else(|| today() + Duration::days(30));
-    let plans: std::collections::HashMap<Uuid, PmPlan> =
-        rows::<PmPlan>(&state.db, "SELECT to_jsonb(x) AS j FROM maint_pm_plans x", vec![]).await?.into_iter().map(|p| (p.id, p)).collect();
+    let day = today();
+    let from = q.from.unwrap_or_else(|| day - Duration::days(30));
+    let to = q.to.unwrap_or_else(|| day + Duration::days(30));
     // Open tasks due before the range stay listed, so they can still be done.
-    let mut all: Vec<PmOccurrence> = rows(
+    let found: Vec<PlannedTask> = rows(
         &state.db,
-        "SELECT to_jsonb(x) AS j FROM maint_pm_occurrences x WHERE due_on BETWEEN $1::date AND $2::date \
-         OR (status IN ('Due', 'Deferred', 'Missed') AND due_on < $1::date) ORDER BY due_on",
-        vec![from.to_string().into(), to.to_string().into()],
+        "SELECT jsonb_build_object('o', to_jsonb(x), 'disruptive', p.disruptive) AS j FROM maint_pm_occurrences x JOIN maint_pm_plans p ON p.id = x.plan_id \
+         WHERE (x.due_on BETWEEN $1::date AND $2::date OR (x.status IN ('Due', 'Deferred', 'Missed') AND x.due_on < $1::date)) \
+         AND ($3::jsonb IS NULL OR p.area_id IN (SELECT jsonb_array_elements_text($3::jsonb)::uuid)) ORDER BY x.due_on",
+        vec![from.to_string().into(), to.to_string().into(), scope.sql()],
     )
     .await?;
-    // A Quiet Day booked after the tasks were generated still flags disruptive
-    // work. A deferred task is checked on its new date.
     let quiet = quiet_days(&state.db).await?;
-    for o in all.iter_mut().filter(|o| matches!(o.status, PmStatus::Due | PmStatus::Deferred)) {
-        let disruptive = plans.get(&o.plan_id).is_some_and(|p| p.disruptive);
-        let day = if o.status == PmStatus::Deferred { o.window_end } else { o.due_on };
-        let conflict = disruptive && on_quiet_day(day, &quiet);
-        if conflict != o.quiet_day_conflict {
-            o.quiet_day_conflict = conflict;
-            state.db.execute(st("UPDATE maint_pm_occurrences SET quiet_day_conflict = $2 WHERE id = $1", vec![o.id.into(), conflict.into()])).await?;
-        }
-    }
-    Ok(Json(all.into_iter().filter(|o| plans.get(&o.plan_id).is_some_and(|p| scope.sees(p.area_id))).collect()))
+    Ok(Json(found.into_iter().map(|t| as_of(t.o, t.disruptive, &quiet, day)).collect()))
 }
 
 async fn occurrence_for(db: &impl ConnectionTrait, scope: &Scope, id: Uuid) -> AppResult<(PmOccurrence, PmPlan)> {
@@ -622,7 +706,8 @@ async fn defer(State(state): State<AppState>, user: CurrentUser, Path(id): Path<
     }
     let txn = state.db.begin().await?;
     let (mut o, plan) = occurrence_for(&txn, &scope, id).await?;
-    if o.status != PmStatus::Due {
+    // Past its window it is missed, even before the scheduler stores that.
+    if o.status != PmStatus::Due || o.window_end < today() {
         return Err(AppError::bad("Only a task that is due can be deferred."));
     }
     if to < o.due_on || to > o.due_on + Duration::days(366) {

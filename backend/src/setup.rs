@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use axum::extract::State;
+use axum::Extension;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::Json;
@@ -121,26 +122,23 @@ pub async fn is_done(db: &impl ConnectionTrait) -> AppResult<bool> {
     Ok(row.map(|r| r.try_get::<bool>("", "done")).transpose()?.unwrap_or(false))
 }
 
-/// HTTPS as reported by the reverse proxy in front of a production server.
-fn over_https(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
-}
-
 fn already_done() -> AppError {
     AppError::forbidden("Service 5 Management is already set up. Sign in instead.")
 }
 
 /// `POST /api/setup` — public, once per installation: creates the first Office
 /// Admin from the setup screen and signs them in.
-pub async fn complete(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SetupRequest>) -> AppResult<Response> {
+pub async fn complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    client: Option<Extension<crate::net::Client>>,
+    Json(req): Json<SetupRequest>,
+) -> AppResult<Response> {
     if is_done(&state.db).await? {
         return Err(already_done());
     }
-    if auth::production() && !over_https(&headers) {
+    // HTTPS as a trusted reverse proxy reports it (`crate::net`).
+    if auth::production() && !client.is_some_and(|Extension(c)| c.https) {
         return Err(AppError::forbidden(
             "For security, finish setup over HTTPS (through the reverse proxy), not a plain http:// address.",
         ));
@@ -185,6 +183,7 @@ pub async fn complete(State(state): State<AppState>, headers: HeaderMap, Json(re
         last_sign_in_at: Set(None),
         last_workspace: Set(None),
         appearance: Set(serde_json::json!({})),
+        worker_id: Set(None),
     }
     .insert(&txn)
     .await?;
@@ -238,15 +237,5 @@ mod tests {
         assert!(!gate.accepts(&fresh));
         assert!(!dir.join("setup-code.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn https_is_what_the_proxy_reports() {
-        let mut h = HeaderMap::new();
-        assert!(!over_https(&h));
-        h.insert("x-forwarded-proto", "http".parse().unwrap());
-        assert!(!over_https(&h));
-        h.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
-        assert!(over_https(&h));
     }
 }

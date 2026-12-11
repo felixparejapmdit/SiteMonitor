@@ -152,6 +152,9 @@ pub struct NewIncident {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Turnover {
     pub id: Uuid,
+    /// None is an estate-wide turnover, readable only by office-wide staff.
+    #[serde(default)]
+    pub area_id: Option<Uuid>,
     pub duty_date: NaiveDate,
     pub outgoing_name: String,
     #[serde(default)]
@@ -159,6 +162,9 @@ pub struct Turnover {
     pub incoming_name: String,
     #[serde(default)]
     pub incoming_worker_id: Option<Uuid>,
+    /// Explicit account identity; a name or personnel record is not a login.
+    #[serde(default)]
+    pub incoming_user_id: Option<Uuid>,
     #[serde(default)]
     pub unresolved: String,
     #[serde(default)]
@@ -178,6 +184,14 @@ pub struct Turnover {
     pub acknowledged_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub version: i32,
+}
+
+/// Only the identity needed to name an incoming duty account, never its
+/// contact details, assigned zones or permission overrides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnoverPerson {
+    pub id: Uuid,
+    pub name: String,
 }
 
 /// The duty night a local time belongs to: nights run from the evening into

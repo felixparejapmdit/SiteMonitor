@@ -29,13 +29,24 @@ pub struct OfflineMutation {
     pub body: serde_json::Value,
     /// Replayed as the same user who made the change.
     pub user_id: Uuid,
+    /// Sent with the first attempt and every replay, so the server saves it once.
+    #[serde(default)]
+    pub idempotency_key: String,
     pub queued_at: DateTime<Utc>,
+    /// The server's words when it refused the replay. The entry stays, is never retried
+    /// on its own, and is listed under "Couldn't send" until the person retries or discards it.
+    #[serde(default)]
+    pub refused: Option<String>,
 }
+
+/// What `enqueue` returns when this address has no WebCrypto (plain HTTP): nothing is stored.
+pub const NO_CRYPTO: &str = "no-webcrypto";
 
 // Queued writes can hold personal details, so they are encrypted at rest with
 // AES-256-GCM (WebCrypto). The key is made on this device, cannot be exported,
 // and is kept in its own IndexedDB store. WebCrypto needs HTTPS (or localhost);
-// on a plain-HTTP address the queue falls back to storing the text as is.
+// on a plain-HTTP address nothing is queued (`seal_text` throws), but `open_text` still
+// reads plain entries an older version left, so those still send.
 #[wasm_bindgen(inline_js = r#"
 function req(r) { return new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }); }
 async function key() {
@@ -52,7 +63,7 @@ async function key() {
 }
 function b64(bytes) { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }
 export async function seal_text(text) {
-  if (!(globalThis.crypto && crypto.subtle)) return text;
+  if (!(globalThis.crypto && crypto.subtle)) throw "no-webcrypto";
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await key(), new TextEncoder().encode(text)));
   const all = new Uint8Array(12 + ct.length);
@@ -127,6 +138,30 @@ pub async fn enqueue(m: &OfflineMutation) -> Result<(), String> {
     let tx = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite).map_err(js_err)?;
     let store = tx.object_store(STORE).map_err(js_err)?;
     let req = store.add(&sealed).map_err(js_err)?;
+    request_done(&req).await.map_err(js_err)?;
+    db.close();
+    Ok(())
+}
+
+/// Rewrites one queued mutation in place (same key, so its place in the line is kept).
+pub async fn update(m: &OfflineMutation) -> Result<(), String> {
+    let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
+    let sealed = seal_text(&json).await.map_err(js_err)?;
+    let db = open().await?;
+    let tx = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite).map_err(js_err)?;
+    let store = tx.object_store(STORE).map_err(js_err)?;
+    let req = store.put_with_key(&sealed, &JsValue::from_f64(m.key)).map_err(js_err)?;
+    request_done(&req).await.map_err(js_err)?;
+    db.close();
+    Ok(())
+}
+
+/// Deletes the whole queue (a sign-out the person chose).
+pub async fn clear() -> Result<(), String> {
+    let db = open().await?;
+    let tx = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite).map_err(js_err)?;
+    let store = tx.object_store(STORE).map_err(js_err)?;
+    let req = store.clear().map_err(js_err)?;
     request_done(&req).await.map_err(js_err)?;
     db.close();
     Ok(())

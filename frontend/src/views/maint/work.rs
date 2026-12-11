@@ -14,6 +14,7 @@ use super::{esc, print_foot, print_head, worker_name, MaintGate, PrintPreview, E
 use crate::api;
 use crate::components::ui::{EmptyState, Icon, Modal, Spinner};
 use crate::state::{use_app, AppState};
+use crate::views::personnel::{ShowMore, ROWS_AT_ONCE};
 use crate::views::workforce_ops::use_workers;
 
 #[component]
@@ -25,6 +26,25 @@ fn date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
+/// The list's query. Every filter, the zone included, applies on the server
+/// before its cap; the zone (`areas[0]`) brings everything inside it.
+fn list_path(filters: &[(&str, String)], status: &str, zone: Option<&super::ZoneFilter>) -> String {
+    let mut q: Vec<String> = filters.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}")).collect();
+    match status {
+        "open" => q.push("open=true".into()),
+        "all" => {}
+        s => q.push(format!("status={s}")),
+    }
+    if let Some(root) = zone.and_then(|z| z.areas.first()) {
+        q.push(format!("area={root}"));
+    }
+    if q.is_empty() {
+        "/maintenance/work-orders".into()
+    } else {
+        format!("/maintenance/work-orders?{}", q.join("&"))
+    }
+}
+
 #[component]
 fn WorkOrdersView() -> Element {
     let app = use_app();
@@ -34,22 +54,16 @@ fn WorkOrdersView() -> Element {
     let mut open = use_signal(|| super::take_open("work-orders"));
     let mut creating = use_signal(|| false);
     let mut status = use_signal(|| "open".to_string());
+    let mut zone = use_signal(super::take_zone);
     let mut asset = use_signal(String::new);
     let mut project = use_signal(String::new);
     let mut from = use_signal(String::new);
     let mut to = use_signal(String::new);
+    // Rows drawn at once (S5 has thousands of orders); the filters still cover all of them.
+    let limit = use_signal(|| ROWS_AT_ONCE);
     let list = use_resource(move || async move {
         let _ = (EPOCH(), reload());
-        let mut q = vec![];
-        for (k, v) in [("asset", asset()), ("project", project()), ("from", from()), ("to", to())] {
-            if !v.is_empty() {
-                q.push(format!("{k}={v}"));
-            }
-        }
-        if !matches!(status().as_str(), "open" | "all") {
-            q.push(format!("status={}", status()));
-        }
-        let path = if q.is_empty() { "/maintenance/work-orders".to_string() } else { format!("/maintenance/work-orders?{}", q.join("&")) };
+        let path = list_path(&[("asset", asset()), ("project", project()), ("from", from()), ("to", to())], &status(), zone().as_ref());
         api::get::<Vec<WorkOrderRow>>(&path).await.ok()
     });
     let assets: Vec<shared::Asset> = app.assets.read().as_ref().map(|a| a.assets.clone()).unwrap_or_default();
@@ -77,8 +91,14 @@ fn WorkOrdersView() -> Element {
                         option { value: "", "Any project" }
                         for w in projects.iter() { option { key: "{w.id}", value: "{w.id}", "{w.title}" } }
                     }
-                    input { class: "field", r#type: "date", "aria-label": "Raised from", value: "{from}", oninput: move |e| from.set(e.value()) }
-                    input { class: "field", r#type: "date", "aria-label": "Raised to", value: "{to}", oninput: move |e| to.set(e.value()) }
+                    input { class: "field", r#type: "date", "aria-label": "Raised from", value: "{from}", onchange: move |e| from.set(e.value()) }
+                    input { class: "field", r#type: "date", "aria-label": "Raised to", value: "{to}", onchange: move |e| to.set(e.value()) }
+                    if let Some(z) = zone() {
+                        span { class: "pill text-xs flex items-center gap-1 self-center", "data-testid": "zone-filter",
+                            "Zone: {z.label}"
+                            button { class: "btn-ghost btn-icon h-5 w-5", "aria-label": "Show every zone", "data-testid": "zone-filter-clear", onclick: move |_| zone.set(None), Icon { name: "x", size: 12 } }
+                        }
+                    }
                     div { class: "flex-1" }
                     if app.can(Permission::AssignWork) {
                         button { class: "btn-primary", "data-testid": "wo-new", onclick: move |_| creating.set(true), Icon { name: "plus" } "New work order" }
@@ -87,7 +107,11 @@ fn WorkOrdersView() -> Element {
                 match list().flatten() {
                     None => rsx! { Spinner {} },
                     Some(rows) => {
-                        let rows: Vec<WorkOrderRow> = rows.into_iter().filter(|r| status() != "open" || r.order.status.is_open()).collect();
+                        let rows: Vec<WorkOrderRow> = rows
+                            .into_iter()
+                            .filter(|r| status() != "open" || r.order.status.is_open())
+                            .collect();
+                        let total = rows.len();
                         if rows.is_empty() {
                             rsx! { EmptyState { icon: "wrench", title: "No work orders", body: "Create one from open concerns." } }
                         } else {
@@ -99,7 +123,7 @@ fn WorkOrdersView() -> Element {
                                             th { class: "py-2 pr-3", "Lead" } th { class: "py-2 pr-3", "Status" } th { class: "py-2 pr-3", "Target" } th { class: "py-2" }
                                         } }
                                         tbody { class: "divide-y divide-line",
-                                            for r in rows {
+                                            for r in rows.into_iter().take(limit()) {
                                                 tr { key: "{r.order.id}", "data-testid": "wo-row", "data-status": "{r.order.status:?}", "data-number": "{r.order.wo_number}",
                                                     td { class: "py-2 pr-3 font-mono", "{r.order.wo_number}" }
                                                     td { class: "py-2 pr-3", span { class: "font-medium", "{r.order.title}" } span { class: "block text-xs text-muted", "{r.order.priority.as_str()} \u{b7} {r.issue_ids.len()} concern(s)" } }
@@ -113,6 +137,7 @@ fn WorkOrdersView() -> Element {
                                         }
                                     }
                                 }
+                                ShowMore { total, limit, testid: "wo-show-more" }
                             }
                         }
                     }
@@ -158,7 +183,7 @@ fn CrewPicker(picked: Signal<HashSet<Uuid>>, testid: &'static str) -> Element {
 fn NewWorkOrder(on_close: EventHandler<Option<Uuid>>) -> Element {
     let app = use_app();
     let workers = use_workers();
-    let concerns = use_resource(move || async move { api::get::<Vec<Concern>>("/maintenance/concerns").await.unwrap_or_default() });
+    let concerns = use_resource(move || async move { api::get::<Vec<Concern>>("/maintenance/concerns?active=true").await.unwrap_or_default() });
     let mut picked = use_signal(HashSet::<Uuid>::new);
     let mut title = use_signal(String::new);
     let mut scope_text = use_signal(String::new);
@@ -619,5 +644,21 @@ fn WorkOrderModal(id: Uuid, on_close: EventHandler<()>) -> Element {
         if let Some(html) = preview() {
             PrintPreview { html, on_close: move |_| preview.set(None) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::maint::ZoneFilter;
+
+    #[test]
+    fn the_zone_goes_to_the_server_with_the_other_filters() {
+        let (root, inner) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let zone = ZoneFilter { label: "Garden".into(), areas: vec![root, inner] };
+        let filters = [("asset", String::new()), ("project", "p".to_string())];
+        assert_eq!(list_path(&filters, "Closed", Some(&zone)), format!("/maintenance/work-orders?project=p&status=Closed&area={root}"));
+        assert_eq!(list_path(&filters, "open", None), "/maintenance/work-orders?project=p&open=true");
+        assert_eq!(list_path(&[], "all", None), "/maintenance/work-orders");
     }
 }

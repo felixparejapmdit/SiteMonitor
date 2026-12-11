@@ -11,11 +11,13 @@ use uuid::Uuid;
 
 use super::{can_see_incidents, esc, print_foot, print_head, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::{use_app, AppState};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 2] = ["Incidents", "Turnover"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-emergency";
+pub const TABS: [&str; 2] = ["Incidents", "Turnover"];
 
 #[component]
 pub fn EmergencyPage() -> Element {
@@ -25,7 +27,7 @@ pub fn EmergencyPage() -> Element {
 #[component]
 fn EmergencyView() -> Element {
     let app = use_app();
-    let mut tab = use_signal(|| "Incidents");
+    let tab = move || current_tab(PAGE, &TABS);
     if !can_see_incidents(app) {
         return rsx! { EmptyState { icon: "lock", title: "Restricted", body: "Incident records are limited to the people your office named." } };
     }
@@ -38,7 +40,7 @@ fn EmergencyView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Emergency response",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "er-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             if tab() == "Incidents" { IncidentsTab {} } else { TurnoverTab {} }
@@ -90,7 +92,7 @@ fn IncidentsTab() -> Element {
                                         }
                                         td { class: "py-2 pr-3", "{f.area_label}" }
                                         td { class: "py-2 pr-3 tabular", "{f.incident.duty_date}"
-                                            if f.incident.outside_duty_hours { span { class: "block text-xs text-amber-600", "Outside rostered hours" } }
+                                            if f.incident.outside_duty_hours { span { class: "block text-xs warn-ink", "Outside rostered hours" } }
                                         }
                                         td { class: "py-2 pr-3", span { class: status_class(f.incident.status), "{f.incident.status.label()}" } }
                                         td { class: "py-2 text-right", button { class: "btn-ghost text-sm", "data-testid": "inc-open", onclick: { let id = f.incident.id; move |_| open.set(Some(id)) }, "Open" } }
@@ -271,7 +273,7 @@ fn IncidentModal(id: Uuid, on_close: EventHandler<()>) -> Element {
                 }
                 p { "{i.description}" }
                 div { class: "grid sm:grid-cols-2 gap-2", "data-testid": "inc-roster",
-                    p { "Duty night: " span { class: "font-medium tabular", "{i.duty_date}" } if i.outside_duty_hours { span { class: "text-amber-600", " (outside rostered hours)" } } }
+                    p { "Duty night: " span { class: "font-medium tabular", "{i.duty_date}" } if i.outside_duty_hours { span { class: "warn-ink", " (outside rostered hours)" } } }
                     p { "On duty: "
                         if i.on_duty.is_empty() { "no roster for that night" }
                         {i.on_duty.iter().map(|s| format!("{} ({})", s.name, s.duty_area_name)).collect::<Vec<_>>().join(", ")}
@@ -465,6 +467,53 @@ fn f12_html(app: AppState, t: &Turnover, incidents: &[IncidentFull]) -> String {
 }
 
 #[component]
+fn DesignateIncoming(turnover: Turnover, on_done: EventHandler<()>) -> Element {
+    let app = use_app();
+    let mut incoming = use_signal(String::new);
+    let mut reason = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let id = turnover.id;
+    let area = turnover.area_id;
+    let people = use_resource(move || async move {
+        let query = area.map(|id| format!("?area_id={id}")).unwrap_or_default();
+        api::get::<Vec<TurnoverPerson>>(&format!("/maintenance/turnover-people{query}")).await.unwrap_or_default()
+    });
+    let Some(choices) = people() else { return rsx! {} };
+    // D-55: the picker lists who can acknowledge now; a named account still in it keeps the turnover.
+    if turnover.incoming_user_id.is_some_and(|n| choices.iter().any(|p| p.id == n)) {
+        return rsx! {};
+    }
+    let hint = if turnover.incoming_user_id.is_some() {
+        "The named account can no longer acknowledge this turnover. Choose who receives it instead."
+    } else {
+        "Choose who receives this turnover before it can be acknowledged."
+    };
+    rsx! {
+        div { class: "rounded-lg border border-line p-3 space-y-2", "data-testid": "to-designate",
+            p { class: "text-sm text-muted", "{hint}" }
+            select { class: "field", "aria-label": "Incoming account for earlier turnover", value: "{incoming}", onchange: move |e| incoming.set(e.value()),
+                option { value: "", "Choose an account" }
+                for person in choices.into_iter().filter(|p| Some(p.id) != turnover.created_by) {
+                    option { value: "{person.id}", "{person.name}" }
+                }
+            }
+            input { class: "field", "aria-label": "Reason for incoming account", placeholder: "Reason for this designation", value: "{reason}", oninput: move |e| reason.set(e.value()) }
+            button { class: "btn-secondary text-sm", disabled: busy(), onclick: move |_| async move {
+                let Ok(incoming_id) = incoming().parse::<Uuid>() else { app.error("Choose an account first."); return; };
+                if reason().trim().is_empty() { app.error("Write a reason for this designation."); return; }
+                busy.set(true);
+                let body = serde_json::json!({"incoming_user_id": incoming_id, "reason": reason()});
+                match api::send_raw("POST", &format!("/maintenance/turnovers/{id}/incoming"), Some(&body)).await {
+                    Ok(_) => { app.success("Incoming duty designated"); on_done.call(()); }
+                    Err(e) => app.error(e.message()),
+                }
+                busy.set(false);
+            }, "Designate incoming duty" }
+        }
+    }
+}
+
+#[component]
 fn TurnoverTab() -> Element {
     let app = use_app();
     let mut reload = use_signal(|| 0u32);
@@ -484,14 +533,27 @@ fn TurnoverTab() -> Element {
     });
     let mut outgoing = use_signal(String::new);
     let mut incoming = use_signal(String::new);
+    let mut area = use_signal(String::new);
+    let eligible = use_resource(move || async move {
+        let area = area();
+        if !app.can(Permission::ManageIncidents) { return vec![]; }
+        let query = if area.is_empty() { String::new() } else { format!("?area_id={area}") };
+        api::get::<Vec<TurnoverPerson>>(&format!("/maintenance/turnover-people{query}")).await.unwrap_or_default()
+    });
+    let zones: Vec<_> = super::zone_choices(app).into_iter().filter(|(id, _, _)| app.can_work_in(*id)).collect();
     let mut unresolved = use_signal(String::new);
     let mut restricted = use_signal(String::new);
     let mut pending = use_signal(String::new);
     let mut responsible = use_signal(String::new);
     let me = app.current_user.read().as_ref().map(|u| u.id);
     let save = move |_| async move {
+        let Ok(incoming_id) = incoming().parse::<Uuid>() else {
+            app.error("Choose the incoming duty's account.");
+            return;
+        };
         let body = serde_json::json!({
-            "outgoing_name": outgoing(), "incoming_name": incoming(), "unresolved": unresolved(), "restricted_areas": restricted(),
+            "area_id": area().parse::<Uuid>().ok(), "incoming_user_id": incoming_id,
+            "outgoing_name": outgoing(), "unresolved": unresolved(), "restricted_areas": restricted(),
             "pending_actions": pending(), "responsible": responsible()
         });
         match api::post::<_, Turnover>("/maintenance/turnovers", &body).await {
@@ -521,13 +583,24 @@ fn TurnoverTab() -> Element {
                 p { class: "font-semibold", "Morning turnover (SM-F12)" }
                 div { class: "grid sm:grid-cols-2 gap-3",
                     input { class: "field", "data-testid": "to-outgoing", placeholder: "Outgoing duty", value: "{outgoing}", oninput: move |e| outgoing.set(e.value()) }
-                    input { class: "field", "data-testid": "to-incoming", placeholder: "Incoming duty", value: "{incoming}", oninput: move |e| incoming.set(e.value()) }
+                    select { class: "field", "data-testid": "to-area", "aria-label": "Turnover zone", value: "{area}", onchange: move |e| { area.set(e.value()); incoming.set(String::new()); },
+                        option { value: "", if app.is_admin() { "Whole estate" } else { "Choose a zone" } }
+                        for (id, name, depth) in zones {
+                            option { value: "{id}", {format!("{}{}", "  ".repeat(depth), name)} }
+                        }
+                    }
+                    select { class: "field sm:col-span-2", "data-testid": "to-incoming", "aria-label": "Incoming duty account", value: "{incoming}", onchange: move |e| incoming.set(e.value()),
+                        option { value: "", "Choose the incoming duty's account" }
+                        for person in eligible().unwrap_or_default().into_iter().filter(|p| Some(p.id) != me) {
+                            option { value: "{person.id}", "{person.name}" }
+                        }
+                    }
                     textarea { class: "field sm:col-span-2", rows: "2", placeholder: "Unresolved issues", value: "{unresolved}", oninput: move |e| unresolved.set(e.value()) }
                     input { class: "field", placeholder: "Restricted areas", value: "{restricted}", oninput: move |e| restricted.set(e.value()) }
                     input { class: "field", placeholder: "Pending actions", value: "{pending}", oninput: move |e| pending.set(e.value()) }
                     input { class: "field sm:col-span-2", placeholder: "Responsible person", value: "{responsible}", oninput: move |e| responsible.set(e.value()) }
                 }
-                p { class: "text-xs text-muted", "Every incident still open is listed on the turnover automatically. The incoming duty reads it here and acknowledges it under their own account." }
+                p { class: "text-xs text-muted", "Open incidents in the selected zone are listed on the turnover automatically. The incoming duty reads it here and acknowledges it under their own account." }
                 div { class: "flex justify-end", button { class: "btn-primary", "data-testid": "to-save", onclick: save, "Record turnover" } }
             }
         }
@@ -547,7 +620,7 @@ fn TurnoverTab() -> Element {
                                     button { class: "btn-ghost text-sm", "data-testid": "to-print", onclick: { let html = f12_html(app, &t, &all_incidents); move |_| preview.set(Some(html.clone())) }, "Print SM-F12" }
                                     if let Some(at) = t.acknowledged_at {
                                         span { class: "text-muted", "Acknowledged " {crate::util::day_time(at)} }
-                                    } else if app.can(Permission::ManageIncidents) && t.created_by != me {
+                                    } else if app.can(Permission::ManageIncidents) && t.created_by != me && t.incoming_user_id == me {
                                         button { class: "btn-secondary text-sm", "data-testid": "to-ack", onclick: { let id = t.id; move |_| async move {
                                             match api::post::<_, Turnover>(&format!("/maintenance/turnovers/{id}/acknowledge"), &serde_json::json!({})).await {
                                                 Ok(_) => { app.success("Acknowledged"); reload += 1; }
@@ -555,8 +628,11 @@ fn TurnoverTab() -> Element {
                                             }
                                         } }, "Acknowledge" }
                                     } else {
-                                        span { class: "text-amber-600", "Waiting for the incoming duty" }
+                                        span { class: "text-tag-amber-text", "Waiting for the incoming duty" }
                                     }
+                                }
+                                if t.acknowledged_at.is_none() && app.is_admin() && app.can(Permission::ManageIncidents) {
+                                    DesignateIncoming { turnover: t.clone(), on_done: move |_| reload += 1 }
                                 }
                                 if shown() == Some(t.id) {
                                     div { class: "rounded-md border border-line p-2 space-y-1", "data-testid": "to-detail",

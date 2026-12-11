@@ -136,7 +136,7 @@ fn VipAgenda() -> Element {
                         ul { class: "border-l-2 border-line pl-5 space-y-4",
                             for i in list {
                                 li { key: "{i.id}", class: "relative", "data-testid": "agenda-item",
-                                    span { class: "absolute -left-[27px] top-1.5 w-3 h-3 rounded-full ring-4 ring-white {agenda_tone(&i).pill_class()}" }
+                                    span { class: "absolute -left-[27px] top-1.5 w-3 h-3 rounded-full ring-4 ring-surface {agenda_tone(&i).pill_class()}" }
                                     div { class: "flex flex-wrap items-center gap-2",
                                         p { class: "text-[15px] font-medium", "{i.title}" }
                                         Pill { tone: agenda_tone(&i), text: match i.event_type {
@@ -414,8 +414,7 @@ fn MasterScheduler() -> Element {
                                                 rsx! {
                                                     button {
                                                         key: "{i.id}",
-                                                        class: if i.is_flagged_conflict { "w-full text-left rounded-md bg-surface border-l-4 border-tag-red-text px-2 py-1.5 shadow-sm hover:shadow transition-shadow" } else { "w-full text-left rounded-md bg-surface border-l-4 border-transparent px-2 py-1.5 shadow-sm hover:shadow transition-shadow" },
-                                                        style: if !i.is_flagged_conflict { match agenda_tone(&i) { Tone::Red => "border-left-color:#e7a9ab", Tone::Amber => "border-left-color:#e9c66c", Tone::Green => "border-left-color:#9cc298", Tone::Blue => "border-left-color:#8fb3d6", _ => "border-left-color:#d6d6d3" } } else { "" },
+                                                        class: if i.is_flagged_conflict { "w-full text-left rounded-md bg-surface border-l-4 border-tag-red-text px-2 py-1.5 shadow-sm hover:shadow transition-shadow".to_string() } else { format!("w-full text-left rounded-md bg-surface border-l-4 border-transparent px-2 py-1.5 shadow-sm hover:shadow transition-shadow agenda-edge {}", match agenda_tone(&i) { Tone::Red => "agenda-red", Tone::Amber => "agenda-amber", Tone::Green => "agenda-green", Tone::Blue => "agenda-blue", _ => "agenda-gray" }) },
                                                         draggable: if movable { "true" } else { "false" },
                                                         "data-testid": "board-item",
                                                         ondragstart: move |e: DragEvent| { let _ = e.data_transfer().set_data("text/plain", &i2.id.to_string()); },
@@ -436,11 +435,11 @@ fn MasterScheduler() -> Element {
                     }
                 }
                 div { class: "flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted",
-                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded bg-[#e7a9ab]" } "Noisy" }
-                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded bg-[#e9c66c]" } "Water / power interruption" }
-                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded bg-[#9cc298]" } "Handover" }
-                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded bg-[#8fb3d6]" } "Owner's occasion" }
-                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded bg-[#d6d6d3]" } "Quiet / routine" }
+                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded agenda-swatch agenda-red" } "Noisy" }
+                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded agenda-swatch agenda-amber" } "Water / power interruption" }
+                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded agenda-swatch agenda-green" } "Handover" }
+                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded agenda-swatch agenda-blue" } "Owner's occasion" }
+                    span { class: "inline-flex items-center gap-1.5", span { class: "w-3 h-1 rounded agenda-swatch agenda-gray" } "Quiet / routine" }
                 }
             }
         }
@@ -566,16 +565,37 @@ fn ItemModal(item: EstateAgendaItem, on_close: EventHandler<()>) -> Element {
     }
 }
 
+/// Types the server takes for an item with no project: it checks the type's own
+/// workspace (\`agenda::own_domain\`), so a Construction-only scheduler gets TargetDeadline.
+fn kinds_without_project(allowed: impl Fn(Option<Domain>) -> bool) -> Vec<AgendaEventType> {
+    AgendaEventType::ALL.iter().copied().filter(|k| *k != AgendaEventType::VipSpecialOccasion && allowed(Domain::for_event_type(*k))).collect()
+}
+
 #[component]
 fn AddScheduleModal(on_close: EventHandler<()>, #[props(default)] editing: Option<EstateAgendaItem>) -> Element {
     let app = use_app();
+    let me = app.current_user.read().clone();
+    let may = |d: Option<Domain>| me.as_ref().is_some_and(|u| u.sees_domain(d));
+    let no_project = kinds_without_project(may);
     let edit_id = editing.as_ref().map(|e| e.id);
     let was_booked: Vec<Uuid> =
         app.agenda.read().as_ref().map(|a| a.reservations.iter().filter(|r| Some(r.agenda_item_id) == edit_id).map(|r| r.asset_id).collect()).unwrap_or_default();
     let flat: Vec<util::FlatArea> = app.flat_areas().into_iter().filter(|a| !a.area.is_archived && app.can_work_in(a.area.id)).collect();
     let items: Vec<WorkItem> =
         app.work_items.read().clone().unwrap_or_default().into_iter().filter(|w| w.status.is_active() && app.can_work_in(w.area_id)).collect();
-    let machines: Vec<Asset> = app.assets.read().as_ref().map(|a| a.assets.iter().filter(|a| a.mobility == MobilityType::MobileMachinery && !a.is_retired).cloned().collect()).unwrap_or_default();
+    // Machinery kept in this person's zones (the server refuses the rest), and whatever this item already books.
+    let machines: Vec<Asset> = app
+        .assets
+        .read()
+        .as_ref()
+        .map(|a| {
+            a.assets
+                .iter()
+                .filter(|a| a.mobility == MobilityType::MobileMachinery && !a.is_retired && (app.can_work_in(a.current_area_id) || was_booked.contains(&a.id)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let tomorrow = Local::now().date_naive() + Duration::days(1);
     let start_default = Local.from_local_datetime(&tomorrow.and_hms_opt(8, 0, 0).unwrap()).earliest().unwrap().with_timezone(&Utc);
     let e = editing.clone();
@@ -583,7 +603,7 @@ fn AddScheduleModal(on_close: EventHandler<()>, #[props(default)] editing: Optio
     let mut description = use_signal(|| e.as_ref().map(|e| e.description.clone()).unwrap_or_default());
     let mut area = use_signal(|| e.as_ref().and_then(|e| e.area_id));
     let mut project = use_signal(|| e.as_ref().and_then(|e| e.work_item_id));
-    let mut kind = use_signal(|| e.as_ref().map(|e| e.event_type).unwrap_or(AgendaEventType::IntrusiveMaintenance));
+    let mut kind = use_signal(|| e.as_ref().map(|e| e.event_type).or(no_project.first().copied()).unwrap_or(AgendaEventType::IntrusiveMaintenance));
     let mut level = use_signal(|| e.as_ref().map(|e| e.intrusion_level).unwrap_or(IntrusionLevel::NoiseHeavy));
     let mut start = use_signal(|| util::to_input(e.as_ref().map(|e| e.start_time).unwrap_or(start_default)));
     let mut end = use_signal(|| util::to_input(e.as_ref().map(|e| e.end_time).unwrap_or(start_default + Duration::hours(3))));
@@ -618,7 +638,7 @@ fn AddScheduleModal(on_close: EventHandler<()>, #[props(default)] editing: Optio
                     div {
                         label { class: "label", "Type" }
                         select { class: "field", onchange: move |e| { if let Some(k) = AgendaEventType::ALL.iter().find(|k| format!("{k:?}") == e.value()) { kind.set(*k); } },
-                            for k in AgendaEventType::ALL.iter().filter(|k| **k != AgendaEventType::VipSpecialOccasion) {
+                            for k in AgendaEventType::ALL.iter().filter(|k| **k != AgendaEventType::VipSpecialOccasion && (project().is_some() || **k == kind() || no_project.contains(*k))) {
                                 option { key: "{k:?}", value: "{k:?}", selected: kind() == *k, "{app.settings.read().event_type_label(*k)}" }
                             }
                         }
@@ -712,5 +732,19 @@ fn AddScheduleModal(on_close: EventHandler<()>, #[props(default)] editing: Optio
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_construction_only_scheduler_gets_only_the_deadline_type_without_a_project() {
+        let construction_only = |d: Option<Domain>| d.is_none() || d == Some(Domain::Construction);
+        assert_eq!(kinds_without_project(construction_only), vec![AgendaEventType::TargetDeadline]);
+        let everything = |_: Option<Domain>| true;
+        let all = kinds_without_project(everything);
+        assert!(all.contains(&AgendaEventType::RoutineMaintenance) && !all.contains(&AgendaEventType::VipSpecialOccasion));
     }
 }

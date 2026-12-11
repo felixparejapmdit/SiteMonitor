@@ -24,6 +24,13 @@ pub struct Model {
     pub before_photo_url: Option<String>,
     pub after_photo_url: Option<String>,
     pub domain: Option<String>,
+    pub category: Option<String>,
+    /// Raised by the database on every change (migration 36).
+    pub version: i32,
+    pub progress_mode: String,
+    pub physical_progress_e4: i32,
+    pub verified_progress_e4: i32,
+    pub accepted_progress_e4: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

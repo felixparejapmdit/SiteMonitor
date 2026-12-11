@@ -643,6 +643,9 @@ pub fn ProfileModal(worker: Worker, on_close: EventHandler<()>) -> Element {
                 }
                 button { r#type: "button", class: "btn-ghost", "data-testid": "profile-next", "aria-label": "Next person", onclick: move |_| save_then(1), "Next" Icon { name: "chevron-right" } }
                 if archived { button { r#type: "button", class: "btn-secondary", "data-testid": "profile-reemploy", onclick: move |_| reemploying.set(true), "Re-employ volunteer" } }
+                if app.can(Permission::ViewInfractions) {
+                    Link { to: crate::Route::InfractionPerson { id }, class: "btn-secondary", "data-testid": "profile-infractions-link", "Infraction history" }
+                }
                 span { class: "flex-1" }
                 if let Some(i) = pos { span { class: "text-xs text-muted tabular", "{i + 1} of {people.len()}" } }
                 button { r#type: "button", class: "btn-secondary", "data-testid": "profile-save-next", disabled: busy(), onclick: move |_| save_then(1), "Save & next" }

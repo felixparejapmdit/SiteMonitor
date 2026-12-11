@@ -25,6 +25,51 @@ pub enum DataScope {
     Workforce,
     /// Internal maintenance records. Only ever sent to staff connections.
     Maintenance,
+    /// Job order print requests. Only ever sent to staff connections.
+    JobOrders,
+    /// Financial workspace data; only sent to accounts granted entry.
+    Financial,
+    /// Infraction cases (IDM); only sent to accounts that can see them, and never with content.
+    Infractions,
+    /// Construction progress plans, teams and audit; only sent to accounts that can see them.
+    Construction,
+}
+
+impl DataScope {
+    /// Every scope: what a reset, restore or reconnect refreshes.
+    pub const ALL: [DataScope; 15] = {
+        use DataScope::*;
+        [Map, WorkItems, Assets, Decisions, Agenda, Notifications, Photos, Users, Settings, Workforce, Maintenance, JobOrders, Financial, Infractions, Construction]
+    };
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::DataScope;
+
+    #[test]
+    fn all_lists_every_scope() {
+        // Adding a variant breaks this match: add it to ALL too.
+        let index = |s: DataScope| match s {
+            DataScope::Map => 0,
+            DataScope::WorkItems => 1,
+            DataScope::Assets => 2,
+            DataScope::Decisions => 3,
+            DataScope::Agenda => 4,
+            DataScope::Notifications => 5,
+            DataScope::Photos => 6,
+            DataScope::Users => 7,
+            DataScope::Settings => 8,
+            DataScope::Workforce => 9,
+            DataScope::Maintenance => 10,
+            DataScope::JobOrders => 11,
+            DataScope::Financial => 12,
+            DataScope::Infractions => 13,
+            DataScope::Construction => 14,
+        };
+        let found: Vec<usize> = DataScope::ALL.iter().map(|&s| index(s)).collect();
+        assert_eq!(found, (0..DataScope::ALL.len()).collect::<Vec<_>>());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

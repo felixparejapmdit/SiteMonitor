@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::convert::{enc, to_json};
 use crate::entities::*;
 use crate::services::progress;
+use crate::tables::{self, Kind};
 
 /// Local day `offset` days from today at `h:m`, as UTC.
 fn at(offset: i64, h: u32, m: u32) -> DateTime<Utc> {
@@ -65,31 +66,25 @@ pub async fn seed_if_empty(db: &DatabaseConnection) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Everything that belongs to the estate. People, sign-ins, settings and the
-/// access log are not listed, so they always survive a clear.
-const ESTATE_TABLES: &str = "equipment_reservations, asset_transfer_logs, photo_call_outs, site_photos, decision_alerts, \
-     executive_handover_reports, estate_agenda_items, notifications, manpower_ledger_entries, timeline_event_records, \
-     project_phases, work_items, assets, spatial_areas, base_map_versions, domain_reviews, domain_changes, \
-     maint_consolidations, maint_report_snapshots, maint_alerts, maint_turnovers, maint_incident_events, maint_incident_responders, maint_incidents, \
-     maint_pm_occurrences, maint_pm_plans, maint_service_records, maint_readings, maint_reading_limits, maint_asset_profiles, \
-     maint_work_events, maint_verifications, maint_work_materials, maint_work_logs, maint_work_assignees, maint_work_order_issues, maint_work_orders, \
-     maint_inspection_answers, maint_inspections, maint_concern_events, maint_concern_details, \
-     maint_form_events, maint_forms, maint_serials, maint_occurrences, maint_schedules, maint_templates, maint_monitor_assignments";
-
-/// The workforce merged from Service 5: people, every list (duty, attendance,
-/// overtime, visitations, signatories, clinic, pick lists) and its snapshots.
-const WORKFORCE_TABLES: &str = "workforce_records, workforce_snapshots, workers";
-
 /// Settings → "Clear data": every operational record goes, the estate and the
-/// workforce alike, leaving a blank map. Sign-in accounts and settings stay.
+/// workforce alike, leaving a blank map, and the kept write replies with them.
+/// Sign-in accounts, settings and the workforce snapshots (which can undo this)
+/// stay. Tables: `crate::tables`.
 pub async fn clear(db: &DatabaseConnection) -> anyhow::Result<()> {
+    crate::services::workforce::snapshot(db, "before Clear data").await?;
     let txn = db.begin().await?;
     clear_estate(&txn).await?;
-    txn.execute_unprepared(&format!("TRUNCATE {WORKFORCE_TABLES}")).await?;
+    txn.execute_unprepared(&format!("TRUNCATE {}", tables::of(&[Kind::WorkforceTable, Kind::Workforce]).join(", "))).await?;
+    txn.execute_unprepared(CLEAR_REPLIES).await?;
     blank_map(&txn).await?;
     txn.commit().await?;
     Ok(())
 }
+
+/// The kept replies (`Kind::Replies`). Claims still running hold no reply and stay,
+/// this Clear data's own among them, so a keyed retry replays its reply instead of
+/// clearing again.
+const CLEAR_REPLIES: &str = "DELETE FROM idempotency_keys WHERE status IS NOT NULL";
 
 async fn blank_map(txn: &DatabaseTransaction) -> anyhow::Result<()> {
     base_map_version::ActiveModel {
@@ -124,7 +119,7 @@ pub async fn load_sample(db: &DatabaseConnection, me: Uuid) -> anyhow::Result<()
 
 async fn clear_estate(txn: &DatabaseTransaction) -> anyhow::Result<()> {
     // No CASCADE: should a kept table ever point at one of these, this fails instead of wiping it.
-    txn.execute_unprepared(&format!("TRUNCATE {ESTATE_TABLES}")).await?;
+    txn.execute_unprepared(&format!("TRUNCATE {}", tables::of(&[Kind::Estate]).join(", "))).await?;
     txn.execute_unprepared("UPDATE users SET assigned_area_ids = '[]'::jsonb").await?;
     Ok(())
 }
@@ -236,6 +231,7 @@ impl Ctx<'_> {
             before_photo_url: Set(before.map(Into::into)),
             after_photo_url: Set(None),
             domain: Set(None),
+            ..Default::default()
         }
         .insert(self.txn)
         .await?;
@@ -372,6 +368,43 @@ impl Ctx<'_> {
     }
 }
 
+/// The Phase 09 synthetic Residential export, imported like a real one (its own hash approved), so demos and
+/// the end-to-end suite have Residential history. Fresh installs (`seed_empty`) stay empty.
+const RESIDENTIAL_SAMPLE: &str = include_str!("../tests/fixtures/residential_synthetic.json");
+
+async fn import_residential_sample(txn: &DatabaseTransaction) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(RESIDENTIAL_SAMPLE.as_bytes()));
+    let opts = crate::services::residential_import::Options { commit: true, approved_sha256: Some(sha) };
+    crate::services::residential_import::import_in(txn, RESIDENTIAL_SAMPLE.as_bytes(), "residential_synthetic.json (sample data)", &opts).await?;
+    // The suggested monitoring checks (proposals) come back with the sample estate.
+    crate::services::residential_alerts::ensure_catalog(txn).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The fixture's plan dates are fixed in 2027; move the typed plans around today so the demo shows a
+    // scheduled plan and a past-date one (the archived raw record keeps the export's own dates).
+    let today = shared::residential::manila_today(Utc::now());
+    for (plan, days) in [("pl1", 0), ("pl2", 3), ("pl3", -4)] {
+        txn.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "UPDATE res_planned_tasks SET scheduled_date = $2::text::date WHERE source_id = $1",
+            vec![plan.into(), (today + Duration::days(days)).to_string().into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// The Phase 13A synthetic BMP V3.3 backup (the demo project built by BMP's code-built seed, plus edge cases),
+/// imported like a real one with its own hash approved. Attachment bytes stay in the sealed raw archive here.
+const FINANCIAL_SAMPLE: &str = include_str!("../tests/fixtures/bmp_v33_synthetic.json");
+
+async fn import_financial_sample(txn: &DatabaseTransaction) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(FINANCIAL_SAMPLE.as_bytes()));
+    let opts = crate::services::financial_import::Options { commit: true, approved_sha256: Some(sha), upload_dir: None, actor: None };
+    crate::services::financial_import::import_in(txn, FINANCIAL_SAMPLE.as_bytes(), "bmp_v33_synthetic.json (sample data)", &opts).await?;
+    Ok(())
+}
+
 /// A fresh install (`backend reset` and a brand-new database): an empty estate
 /// on a blank map and no accounts, so the first-time setup screen opens.
 pub async fn seed_empty(db: &DatabaseConnection) -> anyhow::Result<()> {
@@ -416,6 +449,7 @@ async fn accounts(txn: &DatabaseTransaction) -> anyhow::Result<[user::Model; 4]>
             last_sign_in_at: Set(None),
             last_workspace: Set(None),
             appearance: Set(serde_json::json!({})),
+            worker_id: Set(None),
         };
         people.push(person.insert(txn).await?);
     }
@@ -809,6 +843,9 @@ async fn sample_estate(db: &DatabaseConnection, txn: DatabaseTransaction, team: 
     shed.is_archived = Set(true);
     shed.update(&txn).await?;
 
+    import_residential_sample(&txn).await?;
+    import_financial_sample(&txn).await?;
+    crate::services::construction::sync_all(&txn).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
     txn.commit().await?;
 
     // Finish the gazebo's last phase through the real engine so the 99%
@@ -838,7 +875,41 @@ async fn complete_seed_phase(db: &DatabaseConnection, gazebo: Uuid, phase: Uuid,
     .insert(&txn)
     .await?;
     txn.commit().await?;
-    let user = crate::convert::user(user::Entity::find_by_id(monitor).one(db).await?.expect("monitor exists"));
+    let user = crate::convert::user(user::Entity::find_by_id(monitor).one(db).await?.expect("monitor exists"))
+        .ok_or_else(|| anyhow::anyhow!("the sample Site Monitor can't be read"))?;
     progress::complete_phase(&state, phase, None, &user).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, Statement};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn clear_data_drops_kept_replies_and_keeps_running_claims() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        let Some(row) = txn.query_one(Statement::from_string(DbBackend::Postgres, "SELECT id FROM users LIMIT 1")).await.unwrap() else { return };
+        let user: Uuid = row.try_get("", "id").unwrap();
+        txn.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO idempotency_keys (user_id, key, method, path, status) VALUES \
+             ($1, 'seed-test-running', 'POST', '/api/settings/clear-data', NULL), ($1, 'seed-test-kept', 'POST', '/api/test', 204)",
+            vec![user.into()],
+        ))
+        .await
+        .unwrap();
+        txn.execute_unprepared(CLEAR_REPLIES).await.unwrap();
+        let left: Vec<String> = txn
+            .query_all(Statement::from_sql_and_values(DbBackend::Postgres, "SELECT key FROM idempotency_keys WHERE user_id = $1 AND key LIKE 'seed-test-%'", vec![user.into()]))
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get("", "key").unwrap())
+            .collect();
+        assert_eq!(left, ["seed-test-running"], "the running clear keeps its claim, so a keyed retry replays its reply");
+        txn.rollback().await.unwrap();
+    }
 }

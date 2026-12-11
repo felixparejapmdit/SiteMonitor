@@ -8,16 +8,19 @@ use std::collections::HashMap;
 use chrono::{Duration, Local, NaiveDate};
 use dioxus::prelude::*;
 use shared::maintenance::*;
-use shared::{Permission, Worker};
+use shared::{Asset, AssetHealth, Permission, Worker};
 use uuid::Uuid;
 
 use super::{esc, print_foot, print_head, worker_name, zone_choices, MaintGate, PrintPreview, EPOCH, PRINT_CSS};
 use crate::api;
-use crate::components::ui::{EmptyState, Modal, Spinner};
+use crate::components::ui::{EmptyState, Modal, Spinner, current_tab, PAGE_TABS};
 use crate::state::{use_app, AppState};
+use crate::views::personnel::{ShowMore, ROWS_AT_ONCE};
 use crate::views::workforce_ops::use_workers;
 
-const TABS: [&str; 2] = ["Equipment", "Preventive plans"];
+/// Page key of the tab bar (`ui::PAGE_TABS`), shared with the sidebar.
+pub const PAGE: &str = "maint-equipment-care";
+pub const TABS: [&str; 2] = ["Equipment", "Preventive plans"];
 const CHECK_RESULTS: [&str; 3] = ["OK", "Not OK", "N/A"];
 
 #[component]
@@ -27,7 +30,7 @@ pub fn EquipmentCarePage() -> Element {
 
 #[component]
 fn EquipmentCareView() -> Element {
-    let mut tab = use_signal(|| "Equipment");
+    let tab = move || current_tab(PAGE, &TABS);
     rsx! {
         div { class: "space-y-5 rise-in",
             header { class: "space-y-1",
@@ -37,7 +40,7 @@ fn EquipmentCareView() -> Element {
             div { class: "page-tabs no-scrollbar", role: "tablist", "aria-label": "Equipment care",
                 for t in TABS {
                     button { key: "{t}", role: "tab", "aria-selected": tab() == t, "data-testid": "ec-tab-{t}",
-                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| tab.set(t), "{t}" }
+                        class: if tab() == t { "page-tab active" } else { "page-tab" }, onclick: move |_| { PAGE_TABS.write().insert(PAGE, t); }, "{t}" }
                 }
             }
             if tab() == "Equipment" { EquipmentTab {} } else { PlansTab {} }
@@ -49,7 +52,7 @@ fn soon(d: Option<NaiveDate>) -> &'static str {
     let today = Local::now().date_naive();
     match d {
         Some(d) if d < today => "text-danger font-semibold",
-        Some(d) if d <= today + Duration::days(30) => "text-amber-600 font-semibold",
+        Some(d) if d <= today + Duration::days(30) => "warn-ink font-semibold",
         _ => "",
     }
 }
@@ -65,6 +68,8 @@ fn value_text(v: &serde_json::Value) -> String {
 fn EquipmentTab() -> Element {
     let mut reload = use_signal(|| 0u32);
     let mut open = use_signal(|| super::take_open("equipment"));
+    // Rows drawn at once (S5 keeps about 900 machines).
+    let limit = use_signal(|| ROWS_AT_ONCE);
     let list = use_resource(move || async move {
         let _ = (EPOCH(), reload());
         api::get::<Vec<AssetCard>>("/maintenance/assets").await.ok()
@@ -82,10 +87,11 @@ fn EquipmentTab() -> Element {
                                 th { class: "py-2 pr-3", "Next service" } th { class: "py-2 pr-3", "Certificate" } th { class: "py-2 pr-3", "Last reading" } th { class: "py-2" }
                             } }
                             tbody { class: "divide-y divide-line",
-                                for c in rows {
+                                for c in rows.iter().take(limit()) {
                                     tr { key: "{c.asset.id}", "data-testid": "ec-asset", "data-name": "{c.asset.name}",
                                         td { class: "py-2 pr-3 font-medium", "{c.asset.name}"
                                             if c.profile.as_ref().is_some_and(|p| p.out_of_service) { span { class: "pill text-xs text-danger ml-2", "data-testid": "ec-oos", "Out of service" } }
+                                            if c.asset.health != AssetHealth::Operational { span { class: "pill text-xs ml-2 {c.asset.health.tone().pill_class()}", "data-testid": "ec-health", "{c.asset.health.label()}" } }
                                         }
                                         td { class: "py-2 pr-3", {c.profile.as_ref().map(|p| p.kind.label()).unwrap_or("\u{2014}")} }
                                         td { class: "py-2 pr-3", "{c.area_label}" }
@@ -103,12 +109,25 @@ fn EquipmentTab() -> Element {
                             }
                         }
                     }
+                    ShowMore { total: rows.len(), limit, testid: "ec-show-more" }
                 },
             }
         }
         if let Some(id) = open() {
             AssetModal { id, on_close: move |_| { open.set(None); reload += 1; } }
         }
+    }
+}
+
+/// The log sheet's status: Equipment Care's out-of-service record, else the
+/// registry's own health, which a breakdown report on Equipment sets (read, not copied).
+fn print_status(p: &AssetProfile, a: &Asset) -> String {
+    let note = esc(a.active_issue_report.as_deref().unwrap_or_default());
+    match a.health {
+        _ if p.out_of_service => format!("OUT OF SERVICE: {}", esc(&p.out_of_service_reason)),
+        AssetHealth::BrokenDown => format!("BROKEN DOWN: {note}"),
+        AssetHealth::NeedsMaintenance => format!("In service, needs service: {note}"),
+        AssetHealth::Operational => "In service".into(),
     }
 }
 
@@ -156,7 +175,7 @@ fn log_html(app: AppState, c: &AssetCard) -> String {
         _ => "<th>Alarms / actions</th><th>Qualified operator</th><th>Lagda</th>",
     };
     let version = c.limits.first().map(|l| format!("v{} approved by {}", l.version, esc(&l.approved_by_name))).unwrap_or_else(|| "none".into());
-    let status = if p.out_of_service { format!("OUT OF SERVICE: {}", esc(&p.out_of_service_reason)) } else { "In service".into() };
+    let status = print_status(p, &c.asset);
     let serial = format!("{code} {}", c.asset.name);
     format!(
         "<!doctype html><html><head><meta charset=utf-8><title>{code}</title><style>@page {{ size: A4 landscape; margin: 10mm; }} {PRINT_CSS}</style></head><body><div class=page>{head}\
@@ -199,6 +218,10 @@ fn AssetModal(id: Uuid, on_close: EventHandler<()>) -> Element {
                 div { class: "flex flex-wrap items-center gap-2",
                     p { class: "text-muted flex-1", "{c.area_label}"
                         if let Some(p) = c.profile.as_ref().filter(|p| p.out_of_service) { span { class: "text-danger font-semibold", " \u{b7} Out of service: {p.out_of_service_reason}" } }
+                        if c.asset.health != AssetHealth::Operational {
+                            span { class: "pill text-xs ml-2 {c.asset.health.tone().pill_class()}", "data-testid": "ec-card-health", "{c.asset.health.label()}" }
+                            if let Some(r) = c.asset.active_issue_report.as_ref() { span { class: "text-ink", " {r}" } }
+                        }
                     }
                     if c.profile.is_some() {
                         button { class: "btn-secondary", "data-testid": "ec-print-log", onclick: move |_| preview.set(Some(print.clone())), "Print log sheet" }
@@ -788,5 +811,39 @@ fn PlansTab() -> Element {
         if let Some(html) = preview() {
             PrintPreview { html, on_close: move |_| preview.set(None) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::{ImpactLevel, MobilityType};
+
+    /// A breakdown reported on the Equipment page shows on the log sheet from
+    /// the registry itself; Equipment Care's own out-of-service record comes first.
+    #[test]
+    fn the_log_sheet_shows_the_registry_health() {
+        let mut p: AssetProfile = serde_json::from_value(serde_json::json!({ "asset_id": Uuid::nil(), "kind": "Pool" })).unwrap();
+        let mut a = Asset {
+            id: Uuid::nil(),
+            name: "Pool pump".into(),
+            mobility: MobilityType::FixedInfrastructure,
+            current_area_id: Uuid::nil(),
+            parent_asset_id: None,
+            health: AssetHealth::Operational,
+            active_issue_report: None,
+            impact_level: ImpactLevel::NoImpact,
+            repair_eta: None,
+            is_retired: false,
+        };
+        assert_eq!(print_status(&p, &a), "In service");
+        a.health = AssetHealth::BrokenDown;
+        a.active_issue_report = Some("Motor <seized>".into());
+        assert_eq!(print_status(&p, &a), "BROKEN DOWN: Motor &lt;seized&gt;");
+        a.health = AssetHealth::NeedsMaintenance;
+        assert_eq!(print_status(&p, &a), "In service, needs service: Motor &lt;seized&gt;");
+        p.out_of_service = true;
+        p.out_of_service_reason = "Breakdown".into();
+        assert_eq!(print_status(&p, &a), "OUT OF SERVICE: Breakdown");
     }
 }

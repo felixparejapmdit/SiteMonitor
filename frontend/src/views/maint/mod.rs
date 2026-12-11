@@ -11,11 +11,19 @@ use crate::state::{use_app, AppState};
 
 pub mod assets;
 pub mod concerns;
+pub mod dashboard;
 pub mod forms;
 pub mod incidents;
 pub mod inspections;
 pub mod monitors;
 pub mod overview;
+pub mod residential;
+pub mod residential_access;
+pub mod residential_assets;
+pub mod residential_plans;
+pub mod residential_replace;
+pub mod residential_watch;
+pub mod residential_work;
 pub mod work;
 
 /// Bumped by live updates (`DataScope::Maintenance`) so the pages reload.
@@ -33,6 +41,25 @@ pub fn take_open(page: &'static str) -> Option<Uuid> {
             Some(id)
         }
         _ => None,
+    }
+}
+
+/// A zone and the zones inside it, for the next Concerns or Work orders list
+/// (the dashboard's zone links).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneFilter {
+    pub label: String,
+    pub areas: Vec<Uuid>,
+}
+
+pub static ZONE_FILTER: GlobalSignal<Option<ZoneFilter>> = Signal::global(|| None);
+
+/// The zone waiting for the next list, if any (taken once).
+pub fn take_zone() -> Option<ZoneFilter> {
+    if ZONE_FILTER.peek().is_some() {
+        ZONE_FILTER.write().take()
+    } else {
+        None
     }
 }
 
@@ -65,8 +92,9 @@ pub fn can_see_incidents(app: AppState) -> bool {
 /// link or a bookmark switches to Maintenance once; switching to Construction
 /// from here leaves for the Construction overview (it never switches back).
 /// `incidents`: the page also opens for people with only the incident permissions.
+/// `residential`: a Residential page, which needs `ViewResidential` (and nothing else from the maintenance list).
 #[component]
-pub fn MaintGate(#[props(default)] incidents: bool, children: Element) -> Element {
+pub fn MaintGate(#[props(default)] incidents: bool, #[props(default)] residential: bool, children: Element) -> Element {
     let app = use_app();
     let nav = use_navigator();
     let mut arrived = use_signal(|| false);
@@ -91,10 +119,30 @@ pub fn MaintGate(#[props(default)] incidents: bool, children: Element) -> Elemen
     if !app.can(Permission::AccessMaintenance) {
         return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "The Maintenance workspace isn't open to you", body: "Ask the Office Admin to open the Maintenance workspace to you in Access." } };
     }
-    if !(can_read(app) || (incidents && can_see_incidents(app))) {
+    if residential && !app.can(Permission::ViewResidential) {
+        return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "You don't have access to Residential Maintenance", body: "Ask the Office Admin for \u{201c}See Residential Maintenance\u{201d} in Access." } };
+    }
+    if !residential && !(can_read(app) || (incidents && can_see_incidents(app))) {
         return rsx! { crate::components::ui::EmptyState { icon: "shield", title: "You don't have access to these maintenance records", body: "Ask the Office Admin for the permission this page needs." } };
     }
-    rsx! { {children} }
+    rsx! {
+        div { class: "space-y-4",
+            div { class: "flex flex-wrap items-center gap-2", role: "group", "aria-label": "Maintenance category", "data-testid": "maintenance-category",
+                if residential {
+                    Link { to: crate::Route::MaintDashboard {}, class: "btn-ghost text-sm", "data-testid": "category-general", "General Maintenance" }
+                    span { class: "chip-on rounded-md px-3 py-1.5 text-sm font-medium", "aria-current": "true", "Residential Maintenance" }
+                } else {
+                    span { class: "chip-on rounded-md px-3 py-1.5 text-sm font-medium", "aria-current": "true", "General Maintenance" }
+                    if app.can(Permission::ViewResidential) {
+                        Link { to: crate::Route::MaintResidential {}, class: "btn-ghost text-sm", "data-testid": "category-residential", "Residential Maintenance" }
+                    } else {
+                        button { class: "btn-ghost text-sm", disabled: true, "aria-disabled": "true", title: "Residential Maintenance needs access from the Office Admin", "Residential Maintenance" }
+                    }
+                }
+            }
+            {children}
+        }
+    }
 }
 
 /// Critical maintenance alerts (P1, or escalated and not acknowledged) in a
@@ -121,12 +169,12 @@ pub fn CriticalAlertsBanner() -> Element {
     // Incident-only staff can't open Alerts & reports; their critical alerts are incidents.
     let reader = can_read(app);
     rsx! {
-        div { class: "no-print flex flex-wrap items-center gap-2 px-4 py-2 text-sm font-medium bg-red-700 text-white", role: "alert", "data-testid": "critical-banner",
+        div { class: "no-print flex flex-wrap items-center gap-2 px-4 py-2 text-sm font-medium banner-critical", role: "alert", "data-testid": "critical-banner",
             crate::components::ui::Icon { name: "alert" }
             span { class: "flex-1",
                 if n == 1 { "Critical maintenance alert: {first}" } else { "{n} critical maintenance alerts. First: {first}" }
             }
-            button { class: "rounded-md bg-white/15 hover:bg-white/25 px-3 py-1", "data-testid": "critical-open",
+            button { class: "rounded-md banner-action px-3 py-1", "data-testid": "critical-open",
                 onclick: move |_| {
                     if app.current_workspace() != Some(Domain::Maintenance) {
                         crate::views::workspaces::switch_workspace(app, Domain::Maintenance);

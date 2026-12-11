@@ -6,7 +6,8 @@
 //! typed table; every other collection is stored one row per item in
 //! `workforce_records` (lossless) until its screen gives it a typed table.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -29,7 +30,7 @@ const SKIP: &[&str] = &["dashboard_dismissed", "dashboard_dismissed_event_ids", 
 const META: &[&str] = &["version", "schemaVersion", "exportedAt", "source", "syncMetadata", "formatVersion", "format", "_detectedVersion"];
 /// Dictionary-shaped collections are stored as a single row with this id.
 const DICT_ID: &str = "_";
-/// Snapshots kept before the oldest are pruned.
+/// Snapshots kept of each kind (its reason; every "before deleting ..." is one kind) before the oldest are pruned.
 const KEEP_SNAPSHOTS: i64 = 14;
 
 /// What a backup file turned out to be, after decoding.
@@ -457,7 +458,8 @@ pub fn worker_of(x: &Person) -> shared::Worker {
         status: WorkerStatus::from_legacy(&first("dailyStatus", "status")),
         archived: flag(&w["archived"]) || flag(&w["isArchived"]),
         updated_at: x.updated_at,
-        has_photo: s("photoUrl").starts_with("data:image/"),
+        // Older Service 5 records keep the picture in `photo` (see sync_merge).
+        has_photo: ["photoUrl", "photo"].iter().any(|k| w[*k].as_str().is_some_and(|v| v.trim_start().starts_with("data:image/"))),
         tomorrow,
         tomorrow_area: plan("area"),
         tomorrow_project: plan("project"),
@@ -502,6 +504,142 @@ pub async fn person<C: ConnectionTrait>(db: &C, id: Uuid) -> AppResult<Option<Pe
     let mut people: Vec<Person> = row.as_ref().map(person_of).transpose()?.into_iter().collect();
     super::workforce_zones::hydrate_people(db, &mut people).await?;
     Ok(people.pop())
+}
+
+// ------------------------------------------------------------------ list reads
+
+/// A person for list-type reads (`list_people`): the stored record with every data
+/// URL (the photo) cut to its header, so `worker_of` still sees the photo but the
+/// picture itself is never kept. Read-only and never a `Person`, so it can't be
+/// saved back over the full record (that would erase the photo) or served as one.
+#[derive(Clone, Debug)]
+pub struct ListPerson(Person);
+
+impl ListPerson {
+    pub fn id(&self) -> Uuid {
+        self.0.id
+    }
+    /// The record, its pictures cut off.
+    pub fn profile(&self) -> &Value {
+        &self.0.p
+    }
+    pub fn into_profile(self) -> Value {
+        self.0.p
+    }
+    pub fn worker(&self) -> shared::Worker {
+        worker_of(&self.0)
+    }
+}
+
+/// A row version: its `xmin` and `ctid`. Every UPDATE gives a row new ones.
+type Version = (String, String);
+
+/// A decrypted profile, good for exactly one row version.
+struct Cached {
+    version: Version,
+    updated_at: DateTime<Utc>,
+    p: Value,
+}
+
+/// Decrypted profiles (pictures cut off) for list reads, kept for the life of the process.
+static CACHE: LazyLock<RwLock<HashMap<Uuid, Cached>>> = LazyLock::new(Default::default);
+
+/// Cuts every data URL in a profile to its header (`data:image/jpeg;base64`).
+fn strip_data_urls(v: &mut Value) {
+    match v {
+        Value::String(s) if s.starts_with("data:") => {
+            // A data URL's header has no spaces; "data: see notes, …" is ordinary text.
+            if let Some(i) = s.find(',').filter(|i| !s[..*i].contains(char::is_whitespace)) {
+                s.truncate(i);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(strip_data_urls),
+        Value::Object(m) => m.values_mut().for_each(strip_data_urls),
+        _ => {}
+    }
+}
+
+/// What a read can take from the cache: each listed row whose copy is that exact
+/// version (copied now), and the ids to decrypt again.
+fn lookup(cache: &HashMap<Uuid, Cached>, listed: &[(Uuid, Version)]) -> (HashMap<Uuid, Person>, Vec<Uuid>) {
+    let mut hits = HashMap::new();
+    let mut stale = vec![];
+    for (id, version) in listed {
+        match cache.get(id).filter(|c| &c.version == version) {
+            Some(c) => {
+                hits.insert(*id, Person { id: *id, updated_at: c.updated_at, p: c.p.clone() });
+            }
+            None => stale.push(*id),
+        }
+    }
+    (hits, stale)
+}
+
+/// Keeps the rows just decrypted and forgets the ones gone from the table: any not
+/// listed, or just `only` when one person was read.
+fn merge(cache: &mut HashMap<Uuid, Cached>, only: Option<Uuid>, listed: &[(Uuid, Version)], fresh: &[(Person, Version)]) {
+    for (x, version) in fresh {
+        cache.insert(x.id, Cached { version: version.clone(), updated_at: x.updated_at, p: x.p.clone() });
+    }
+    let here: HashSet<Uuid> = listed.iter().map(|(id, _)| *id).collect();
+    cache.retain(|id, _| here.contains(id) || only.is_some_and(|o| o != *id));
+}
+
+/// Everyone, for list-type reads (the workers list, zone checks, counts, the roster,
+/// job order fingerprints). Only rows changed since they were last read are
+/// decrypted. Anything that shows or saves a whole profile reads `people`/`person`.
+pub async fn list_people<C: ConnectionTrait>(db: &C) -> AppResult<Vec<ListPerson>> {
+    cached(db, None).await
+}
+
+/// One person, for list-type checks (see `list_people`).
+pub async fn list_person<C: ConnectionTrait>(db: &C, id: Uuid) -> AppResult<Option<ListPerson>> {
+    Ok(cached(db, Some(id)).await?.pop())
+}
+
+/// A row's copy is matched by row version (xmin, ctid), not `updated_at`:
+/// `upgrade_profiles` and the zones backfill rewrite profiles without touching it.
+/// `db` may be a transaction: a copy is only used for the exact row version the
+/// reader sees, so one read from uncommitted (even rolled-back) rows is never served
+/// to anyone else, just replaced.
+/// shortcut: (xmin, ctid) can repeat only after transaction-id wraparound (about 4
+/// billion transactions) with the row back in the same slot; key on a version column if that ever matters.
+async fn cached<C: ConnectionTrait>(db: &C, only: Option<Uuid>) -> AppResult<Vec<ListPerson>> {
+    let version = |r: &sea_orm::QueryResult| -> AppResult<Version> { Ok((r.try_get("", "xmin")?, r.try_get("", "ctid")?)) };
+    // Row versions only: cheap, and the profile isn't detoasted.
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id, xmin::text AS xmin, ctid::text AS ctid FROM workers WHERE $1::uuid IS NULL OR id = $1",
+            [only.into()],
+        ))
+        .await?;
+    let listed: Vec<(Uuid, Version)> = rows.iter().map(|r| Ok((r.try_get("", "id")?, version(r)?))).collect::<AppResult<_>>()?;
+    // Locks are never held across an await. A cache left poisoned by a panic is still
+    // sound: every copy is checked against its row version before use.
+    let (mut found, stale) = lookup(&CACHE.read().unwrap_or_else(PoisonError::into_inner), &listed);
+    let mut fresh = vec![];
+    if !stale.is_empty() {
+        let rows = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id, updated_at, profile, xmin::text AS xmin, ctid::text AS ctid FROM workers WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::uuid)",
+                [json!(stale).into()],
+            ))
+            .await?;
+        for r in &rows {
+            let mut x = person_of(r)?;
+            strip_data_urls(&mut x.p);
+            fresh.push((x, version(r)?));
+        }
+    }
+    merge(&mut CACHE.write().unwrap_or_else(PoisonError::into_inner), only, &listed, &fresh);
+    found.extend(fresh.into_iter().map(|(x, _)| (x.id, x)));
+    // Table order, as `people`; a row deleted before it could be read again is left out.
+    let mut people: Vec<Person> = listed.iter().filter_map(|(id, _)| found.remove(id)).collect();
+    // Zone labels follow map renames, which don't touch the rows: hydrated on every read.
+    super::workforce_zones::hydrate_people(db, &mut people).await?;
+    Ok(people.into_iter().map(ListPerson).collect())
 }
 
 /// Stores a person encrypted. The plain columns of the table are left blank,
@@ -616,7 +754,8 @@ fn worker_id(w: &Value) -> Uuid {
 /// Imports normalized data. Merge adds and updates (never deletes). Replace
 /// swaps each collection the file has for the file's copy. Either way, a
 /// collection that is empty in the file never wipes one that has data.
-pub async fn import(db: &DatabaseConnection, data: Normalized, mode: ImportMode, allow_empty: bool, resolutions: &Map<String, Value>) -> AppResult<WorkforceImportReport> {
+/// `db` may be a transaction (a database restore imports inside its own).
+pub async fn import<C: TransactionTrait>(db: &C, data: Normalized, mode: ImportMode, allow_empty: bool, resolutions: &Map<String, Value>) -> AppResult<WorkforceImportReport> {
     if data.workers.is_empty() && data.collections.values().all(Vec::is_empty) && !allow_empty {
         return Err(AppError::bad("This file has no workforce data in it, so nothing was changed."));
     }
@@ -823,7 +962,7 @@ async fn snapshot_in<C: ConnectionTrait>(db: &C, reason: &str) -> AppResult<Uuid
     .await?;
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "DELETE FROM workforce_snapshots WHERE id NOT IN (SELECT id FROM workforce_snapshots ORDER BY taken_at DESC LIMIT $1)",
+        "DELETE FROM workforce_snapshots WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY CASE WHEN reason LIKE 'before deleting %' THEN 'before deleting' ELSE reason END ORDER BY taken_at DESC) AS n FROM workforce_snapshots) s WHERE n > $1)",
         [KEEP_SNAPSHOTS.into()],
     ))
     .await?;
@@ -848,6 +987,25 @@ async fn query_pairs<C: ConnectionTrait>(db: &C, sql: &str) -> AppResult<Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn snapshots_are_kept_per_kind() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        txn.execute_unprepared("DELETE FROM workforce_snapshots").await.unwrap();
+        for _ in 0..15 {
+            snapshot_in(&txn, "daily").await.unwrap();
+        }
+        for _ in 0..2 {
+            snapshot_in(&txn, "manual").await.unwrap();
+        }
+        let n = |reason: &'static str| {
+            let txn = &txn;
+            async move { count(txn, &format!("SELECT COUNT(*) AS n FROM workforce_snapshots WHERE reason = '{reason}'")).await.unwrap() }
+        };
+        assert_eq!((n("daily").await, n("manual").await), (14, 2));
+        txn.rollback().await.unwrap();
+    }
 
     #[test]
     fn explicit_deployability_overrides_department_and_preserves_zone_identity() {
@@ -1050,6 +1208,93 @@ mod tests {
         let mut bad = env.clone();
         bad["sha256"] = json!("00");
         assert!(read(bad.to_string().as_bytes(), Some("open sesame")).is_err());
+    }
+
+    #[test]
+    fn list_copies_keep_has_photo_but_not_the_picture() {
+        let pic = format!("data:image/png;base64,{}", "A".repeat(5_000));
+        let mut p = json!({ "name": "Test Person", "photoUrl": pic, "notes": "data: see the clinic, then call",
+                            "attendanceHistory": [{ "date": "2026-11-01", "scan": "data:application/pdf;base64,JVBERi0=" }] });
+        strip_data_urls(&mut p);
+        assert_eq!(p["photoUrl"], "data:image/png;base64");
+        assert_eq!(p["attendanceHistory"][0]["scan"], "data:application/pdf;base64", "nested ones too");
+        assert_eq!(p["notes"], "data: see the clinic, then call", "ordinary text stays");
+        assert_eq!(p["name"], "Test Person");
+        let person = |p| Person { id: Uuid::nil(), updated_at: Utc::now(), p };
+        assert!(worker_of(&person(p)).has_photo);
+        let mut legacy = json!({ "photo": pic });
+        strip_data_urls(&mut legacy);
+        assert!(worker_of(&person(legacy)).has_photo, "Service 5's older photo field counts too");
+        assert!(!worker_of(&person(json!({ "photoUrl": "https://example.test/a.jpg" }))).has_photo);
+    }
+
+    #[test]
+    fn cached_copies_are_used_for_their_row_version_only_and_deleted_rows_are_forgotten() {
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let v = |x: &str, t: &str| (x.to_string(), t.to_string());
+        let at = Utc::now();
+        let person = |id, name: &str| Person { id, updated_at: at, p: json!({ "name": name }) };
+        let mut cache = HashMap::new();
+        // First read: nothing cached, everyone is decrypted and kept.
+        let listed = vec![(a, v("10", "(0,1)")), (b, v("11", "(0,2)"))];
+        let (hits, stale) = lookup(&cache, &listed);
+        assert!(hits.is_empty());
+        assert_eq!(stale, vec![a, b]);
+        merge(&mut cache, None, &listed, &[(person(a, "A"), v("10", "(0,1)")), (person(b, "B"), v("11", "(0,2)"))]);
+        // Unchanged rows come from the cache; a changed xmin, or a changed ctid alone
+        // (a second update in the same transaction), means decrypting again.
+        let (hits, stale) = lookup(&cache, &listed);
+        assert_eq!((hits.len(), stale.len()), (2, 0));
+        assert_eq!(hits[&a].p["name"], "A");
+        assert_eq!(lookup(&cache, &[(a, v("12", "(0,1)")), (b, v("11", "(0,3)"))]).1, vec![a, b]);
+        // Reading one person never forgets the others; a full read forgets deleted rows.
+        merge(&mut cache, Some(c), &[], &[]);
+        assert_eq!(cache.len(), 2);
+        merge(&mut cache, Some(a), &[], &[]);
+        assert!(!cache.contains_key(&a) && cache.contains_key(&b), "a deleted person is forgotten");
+        merge(&mut cache, None, &[(c, v("13", "(0,4)"))], &[(person(c, "C"), v("13", "(0,4)"))]);
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![c], "everyone not listed is gone");
+    }
+
+    /// The list copy against the full read, after a save and after an UPDATE that keeps
+    /// `updated_at` (as `upgrade_profiles` and the zones backfill do).
+    #[tokio::test]
+    async fn list_reads_match_full_reads_and_follow_every_change() {
+        let Some(db) = crate::testdb::connect().await else { return };
+        let txn = db.begin().await.unwrap();
+        // Only this test's people (rows sealed under another key wouldn't open here).
+        txn.execute_unprepared("DELETE FROM workers; DELETE FROM workforce_records WHERE collection = 'area_zones'").await.unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let pic = format!("data:image/png;base64,{}", "A".repeat(4_000));
+        save_person(&txn, a, &json!({ "name": "List Test A", "aNumber": "T1", "photoUrl": pic })).await.unwrap();
+        save_person(&txn, b, &json!({ "name": "List Test B", "aNumber": "T2" })).await.unwrap();
+        let sorted = |mut v: Vec<shared::Worker>| {
+            v.sort_by_key(|w| w.id);
+            v
+        };
+        let full = sorted(people(&txn).await.unwrap().iter().map(worker_of).collect());
+        let listed = sorted(list_people(&txn).await.unwrap().iter().map(ListPerson::worker).collect());
+        assert_eq!(listed, full);
+        assert!(listed.iter().find(|w| w.id == a).unwrap().has_photo);
+        assert_eq!(list_person(&txn, a).await.unwrap().unwrap().profile()["photoUrl"], "data:image/png;base64", "no picture kept");
+
+        save_person(&txn, a, &json!({ "name": "List Test A2", "aNumber": "T1", "photoUrl": pic })).await.unwrap();
+        assert_eq!(list_person(&txn, a).await.unwrap().unwrap().worker().name, "List Test A2");
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE workers SET profile = $2 WHERE id = $1",
+            [b.into(), vault::seal(&json!({ "name": "List Test B2", "aNumber": "T2" })).unwrap().into()],
+        ))
+        .await
+        .unwrap();
+        let names: Vec<String> = list_people(&txn).await.unwrap().iter().map(|x| x.worker().name).collect();
+        assert!(names.contains(&"List Test B2".to_string()) && names.contains(&"List Test A2".to_string()), "{names:?}");
+
+        txn.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres, "DELETE FROM workers WHERE id = $1", [a.into()])).await.unwrap();
+        assert_eq!(list_people(&txn).await.unwrap().iter().map(ListPerson::id).collect::<Vec<_>>(), vec![b]);
+        assert!(list_person(&txn, a).await.unwrap().is_none());
+        assert!(!CACHE.read().unwrap().contains_key(&a), "a deleted row is forgotten");
+        txn.rollback().await.unwrap();
     }
 }
 

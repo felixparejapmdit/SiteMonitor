@@ -3,7 +3,7 @@
 use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set, TransactionTrait};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set, TransactionTrait};
 use shared::api::*;
 use shared::ws::DataScope;
 use shared::*;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::convert::{self, enc, to_json};
 use crate::entities::{base_map_version, prelude::*, spatial_area};
 use crate::error::{AppError, AppResult};
-use crate::services::{all_areas, media, status::EstateSnapshot, subtree_ids};
+use crate::services::{all_areas, media, status::EstateSnapshot};
 use crate::state::{AppState, CurrentUser};
 
 fn clean_polygon(points: &[Point2D]) -> AppResult<Vec<Point2D>> {
@@ -55,12 +55,44 @@ fn check_nesting(areas: &[SpatialArea], id: Option<Uuid>, parent: Option<Uuid>, 
     Ok(())
 }
 
+/// Whether `zone` is `ancestor` or sits inside it at any depth. It walks every
+/// zone's raw parent, so a zone `all_areas` skips (unreadable) can't hide a
+/// loop, and stops after every zone, so a stored loop can't hang it.
+fn inside(parents: &std::collections::HashMap<Uuid, Option<Uuid>>, zone: Uuid, ancestor: Uuid) -> bool {
+    std::iter::successors(Some(zone), |z| parents.get(z).copied().flatten()).take(parents.len() + 1).any(|z| z == ancestor)
+}
+
+/// Zone-limited staff draw only inside their zones: a new or moved zone needs a parent there.
+async fn require_parent(db: &impl ConnectionTrait, user: &CurrentUser, parent: Option<Uuid>) -> AppResult<()> {
+    match parent {
+        Some(p) => user.require_zone(db, p).await,
+        None if user.0.role.zone_scoped() => Err(AppError::forbidden("Only the office can add or move a top-level zone.")),
+        None => Ok(()),
+    }
+}
+
+/// The parent a save moves a zone to; the editor sends the current one back with every rename.
+fn moved_to(sent: Option<Option<Uuid>>, current: Option<Uuid>) -> Option<Option<Uuid>> {
+    sent.filter(|p| *p != current)
+}
+
+/// The map picture is estate-wide, so zone-limited staff don't change it (like maintenance `office_only`).
+fn whole_estate(user: &CurrentUser) -> AppResult<()> {
+    user.require(Permission::ManageMap)?;
+    if user.0.role.zone_scoped() {
+        return Err(AppError::forbidden("The estate map picture is for the office to change."));
+    }
+    Ok(())
+}
+
 /// `GET /api/estate/map`
 pub async fn get_map(
     State(state): State<AppState>,
     user: CurrentUser,
     axum::extract::Query(view): axum::extract::Query<DomainView>,
 ) -> AppResult<Json<EstateMapResponse>> {
+    // The map shows every zone, so it needs a workspace (staff without one are denied by default).
+    user.require_workspace(None)?;
     let history: Vec<BaseMapVersion> = BaseMapVersions::find()
         .order_by_desc(base_map_version::Column::CreatedAt)
         .all(&state.db)
@@ -74,11 +106,7 @@ pub async fn get_map(
         .cloned()
         .ok_or_else(|| AppError::not_found("estate base map"))?;
     let mut snapshot = EstateSnapshot::load(&state.db).await?;
-    // Zone status comes only from work this person may see in this workspace.
-    snapshot.items.retain(|w| user.0.sees_domain(w.domain) && Domain::in_view(view.domain, w.domain));
-    let kept: std::collections::HashSet<Uuid> = snapshot.items.iter().map(|w| w.id).collect();
-    snapshot.decisions.retain(|d| kept.contains(&d.work_item_id));
-    snapshot.open_callouts_by_item.retain(|id, _| kept.contains(id));
+    snapshot.retain_visible(&user.0, view.domain);
     Ok(Json(EstateMapResponse { base_map, base_map_history: history, areas: snapshot.tree() }))
 }
 
@@ -89,6 +117,7 @@ pub async fn create_area(
     Json(req): Json<CreateAreaRequest>,
 ) -> AppResult<Json<SpatialArea>> {
     user.require(Permission::ManageMap)?;
+    require_parent(&state.db, &user, req.parent_id).await?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err(AppError::bad("Please give the zone a name."));
@@ -112,7 +141,7 @@ pub async fn create_area(
     .insert(&state.db)
     .await?;
     state.hub.changed(&[DataScope::Map]).await;
-    Ok(Json(convert::area(row)))
+    Ok(Json(convert::area(row).ok_or_else(|| convert::unreadable("zone"))?))
 }
 
 /// `PUT /api/estate/areas/{id}` — rename, reshape, re-nest or archive.
@@ -124,12 +153,16 @@ pub async fn update_area(
 ) -> AppResult<Json<SpatialArea>> {
     user.require(Permission::ManageMap)?;
     let row = SpatialAreas::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("zone"))?;
+    user.require_zone(&state.db, id).await?;
+    if let Some(parent) = moved_to(req.parent_id, row.parent_id) {
+        require_parent(&state.db, &user, parent).await?;
+    }
     if req.name.is_some() || req.parent_id.is_some() {
         let _turn = super::workforce::PATCH_LOCK.lock().await;
         crate::services::workforce_zones::backfill(&state.db).await?;
     }
     if req.polygon_points.is_some() || req.parent_id.is_some() {
-        let current = convert::area(row.clone());
+        let current = convert::area(row.clone()).ok_or_else(|| convert::unreadable("zone"))?;
         let points = match &req.polygon_points {
             Some(p) => clean_polygon(p)?,
             None => current.polygon_points.clone(),
@@ -152,8 +185,8 @@ pub async fn update_area(
     }
     if let Some(parent) = req.parent_id {
         if let Some(p) = parent {
-            let areas = all_areas(&state.db).await?;
-            if subtree_ids(&areas, id).contains(&p) {
+            let parents = SpatialAreas::find().all(&state.db).await?.into_iter().map(|a| (a.id, a.parent_id)).collect();
+            if inside(&parents, p, id) {
                 return Err(AppError::bad("A zone can't be placed inside itself or one of its own sub-zones."));
             }
         }
@@ -164,7 +197,7 @@ pub async fn update_area(
     }
     let saved = active.update(&state.db).await?;
     state.hub.changed(&[DataScope::Map, DataScope::WorkItems, DataScope::Workforce]).await;
-    Ok(Json(convert::area(saved)))
+    Ok(Json(convert::area(saved).ok_or_else(|| convert::unreadable("zone"))?))
 }
 
 /// Cuts an uploaded map picture (`/uploads/maps/<file>`) into zoom tiles.
@@ -212,7 +245,7 @@ pub async fn update_base_map(
     Path(id): Path<Uuid>,
     Json(req): Json<UploadBaseMapRequest>,
 ) -> AppResult<Json<BaseMapVersion>> {
-    user.require(Permission::ManageMap)?;
+    whole_estate(&user)?;
     let row = BaseMapVersions::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("map"))?;
     let name = req.version_name.trim();
     if name.is_empty() {
@@ -249,7 +282,7 @@ pub async fn upload_base_map(
     user: CurrentUser,
     Json(req): Json<UploadBaseMapRequest>,
 ) -> AppResult<Json<BaseMapVersion>> {
-    user.require(Permission::ManageMap)?;
+    whole_estate(&user)?;
     let name = req.version_name.trim();
     if name.is_empty() {
         return Err(AppError::bad("Please name this map version, e.g. \"2026 Q4 D5 Render\"."));
@@ -297,11 +330,56 @@ pub async fn activate_base_map(
     user: CurrentUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<BaseMapVersion>> {
-    user.require(Permission::ManageMap)?;
+    whole_estate(&user)?;
     let row = BaseMapVersions::find_by_id(id).one(&state.db).await?.ok_or_else(|| AppError::not_found("map version"))?;
     let txn = state.db.begin().await?;
     let row = make_active(&txn, row).await?;
     txn.commit().await?;
     state.hub.changed(&[DataScope::Map]).await;
     Ok(Json(convert::base_map(row)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(role: &str) -> CurrentUser {
+        let mut u: User = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "name": "", "role": role, "phone": "", "username": "", "assigned_area_ids": []
+        }))
+        .unwrap();
+        u.permissions = vec![Permission::ManageMap, Permission::AccessConstruction];
+        CurrentUser(u)
+    }
+
+    #[tokio::test]
+    async fn zone_limited_staff_keep_to_their_zones_on_the_map() {
+        // The office isn't zone-limited, so none of these reach the (absent) database.
+        let db = sea_orm::DatabaseConnection::default();
+        let (staff, monitor, admin) = (person("OfficeStaff"), person("SiteMonitor"), person("OfficeAdmin"));
+        assert!(matches!(require_parent(&db, &staff, None).await, Err(AppError::Forbidden(_))), "no top-level zones");
+        assert!(matches!(require_parent(&db, &monitor, None).await, Err(AppError::Forbidden(_))));
+        assert!(require_parent(&db, &admin, None).await.is_ok());
+        assert!(require_parent(&db, &admin, Some(Uuid::nil())).await.is_ok());
+        assert!(matches!(whole_estate(&staff), Err(AppError::Forbidden(_))), "the map picture is estate-wide");
+        assert!(matches!(whole_estate(&monitor), Err(AppError::Forbidden(_))));
+        assert!(whole_estate(&admin).is_ok());
+        // Renaming a sub-zone sends its parent back unchanged: not a move, so the parent isn't checked.
+        let (now, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+        assert_eq!(moved_to(Some(now), now), None);
+        assert_eq!(moved_to(None, now), None);
+        assert_eq!(moved_to(Some(other), now), Some(other));
+        assert_eq!(moved_to(Some(None), now), Some(None), "to the top level");
+    }
+
+    #[test]
+    fn a_zone_is_inside_itself_and_its_ancestors_only() {
+        let (top, mid, low) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let parents = std::collections::HashMap::from([(top, None), (mid, Some(top)), (low, Some(mid))]);
+        assert!(inside(&parents, low, top) && inside(&parents, low, mid) && inside(&parents, low, low));
+        assert!(!inside(&parents, top, low), "a parent isn't inside its sub-zone");
+        // A loop already stored ends the walk instead of hanging it.
+        let looped = std::collections::HashMap::from([(top, Some(mid)), (mid, Some(top))]);
+        assert!(!inside(&looped, top, low));
+    }
 }

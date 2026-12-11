@@ -15,6 +15,7 @@ ENV CARGO_BUILD_JOBS=1 \
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 COPY backend/src backend/src
+COPY backend/tests/fixtures backend/tests/fixtures
 COPY shared/Cargo.toml shared/Cargo.toml
 COPY shared/src shared/src
 # Cargo resolves every workspace member, including the unbuilt web frontend.

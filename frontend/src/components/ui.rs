@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 use shared::Tone;
 
+use crate::components::dialog_focus::{trap_tab, use_dialog_focus};
 use crate::services::media_canvas;
 use crate::state::use_app;
 
@@ -48,6 +49,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "map" => &["M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2z", "M9 4v14", "M15 6v14"],
         "archive" => &["M3 5h18v4H3z", "M5 9v11h14V9", "M10 13h4"],
         "check" => &["M5 12.5 10 17l9-10"],
+        "clipboard" => &["M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z", "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2", "M9 12h6", "M9 16h4"],
         "x" => &["M6 6l12 12", "M18 6 6 18"],
         "plus" => &["M12 5v14", "M5 12h14"],
         "minus" => &["M5 12h14"],
@@ -70,12 +72,14 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "zoom-out" => &["M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z", "M20 20l-4-4", "M8 11h6"],
         "maximize" => &["M4 9V4h5", "M20 9V4h-5", "M4 15v5h5", "M20 15v5h-5"],
         "layers" => &["M12 3 3 8l9 5 9-5-9-5z", "M3 13l9 5 9-5"],
+        "landmark" => &["M3 21h18", "M4 9h16", "M12 3 20 8H4z", "M6 9v9", "M10 9v9", "M14 9v9", "M18 9v9"],
         "pin" => &["M12 21s-6-5.5-6-11a6 6 0 0 1 12 0c0 5.5-6 11-6 11z", "M12 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"],
         "clock" => &["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M12 7v5l3 2"],
         "wrench" => &["M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.5-7.5", "M14.5 6.5 17 4l3 3-2.5 2.5"],
         "battery" => &["M3 8h15v8H3z", "M21 11v2", "M6 11v2"],
         "sparkles" => &["M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z", "M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"],
         "search" => &["M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z", "M20 20l-4-4"],
+        "star" => &["M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9L12 3.5z"],
         "move" => &["M12 3v18", "M3 12h18", "M9 6l3-3 3 3", "M9 18l3 3 3-3", "M6 9l-3 3 3 3", "M18 9l3 3-3 3"],
         "link" => &["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
         "unlink" => &["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7", "M4 4l16 16"],
@@ -93,6 +97,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32, #[props(defaul
         "settings" => &["M4 6h9", "M17 6h3", "M15 4v4", "M4 12h3", "M11 12h9", "M9 10v4", "M4 18h11", "M19 18h1", "M17 16v4"],
         "trash" => &["M4 7h16", "M10 11v6", "M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"],
         "chevron-up" => &["M6 15l6-6 6 6"],
+        "dashboard" => &["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
         _ => &["M12 12h.01"],
     };
     rsx! {
@@ -128,12 +133,20 @@ pub fn Pill(tone: Tone, #[props(into)] text: String, #[props(default)] dot: bool
     }
 }
 
+/// A thin bar. `label` names it for screen readers; `planned` draws where it should be by now — pass it
+/// only from a real baseline (none exists before Phase 30), never an estimate.
 #[component]
-pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(default)] live: bool) -> Element {
+pub fn ProgressBar(
+    value: u8,
+    #[props(default)] tone: Option<Tone>,
+    #[props(default)] live: bool,
+    #[props(default)] planned: Option<u8>,
+    #[props(default, into)] label: String,
+) -> Element {
     let color = match tone {
-        Some(Tone::Amber) => "background:#d97706",
-        Some(Tone::Green) => "background:#346538",
-        Some(Tone::Red) => "background:#9e2a2b",
+        Some(Tone::Amber) => " progress-amber",
+        Some(Tone::Green) => " progress-green",
+        Some(Tone::Red) => " progress-red",
         _ => "",
     };
     rsx! {
@@ -143,7 +156,30 @@ pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(defa
             "aria-valuenow": "{value}",
             "aria-valuemin": "0",
             "aria-valuemax": "100",
-            div { class: if live { "progress-fill progress-live" } else { "progress-fill" }, style: "width:{value}%;{color}" }
+            "aria-label": if !label.is_empty() { "{label}" },
+            div { class: if live { "progress-fill progress-live{color}" } else { "progress-fill{color}" }, style: "width:{value}%" }
+            if let Some(p) = planned {
+                div { class: "progress-planned", "aria-hidden": "true", style: "left:{p.min(100)}%" }
+            }
+        }
+    }
+}
+
+/// The open/close button of a row that expands in place. Kept apart from the row's own link, so
+/// opening the details never navigates; `controls` is the id of the region it shows.
+#[component]
+pub fn Disclosure(open: bool, #[props(into)] controls: String, #[props(into)] label: String, on_toggle: EventHandler<()>) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "btn-icon btn-ghost h-8 w-8 shrink-0",
+            "aria-expanded": open,
+            "aria-controls": "{controls}",
+            "aria-label": "{label}",
+            title: "{label}",
+            "data-testid": "disclosure",
+            onclick: move |_| on_toggle.call(()),
+            span { class: if open { "disclosure-chevron open" } else { "disclosure-chevron" }, Icon { name: "chevron-right", size: 16 } }
         }
     }
 }
@@ -151,6 +187,7 @@ pub fn ProgressBar(value: u8, #[props(default)] tone: Option<Tone>, #[props(defa
 /// Centered dialog with a soft backdrop.
 #[component]
 pub fn Modal(#[props(into)] title: String, on_close: EventHandler<()>, children: Element, #[props(default)] wide: bool) -> Element {
+    use_dialog_focus();
     let width = if wide { "max-w-2xl" } else { "max-w-lg" };
     rsx! {
         div {
@@ -169,9 +206,10 @@ pub fn Modal(#[props(into)] title: String, on_close: EventHandler<()>, children:
                 if e.key() == Key::Escape {
                     on_close.call(());
                 }
+                trap_tab(&e);
             },
             div {
-                class: "absolute inset-0 bg-[#0f0f0f]/30 fade-in",
+                class: "absolute inset-0 bg-scrim/30 fade-in",
                 onclick: move |_| on_close.call(()),
             }
             div { class: "relative w-full {width} max-h-[92vh] overflow-y-auto bg-surface rounded-t-2xl sm:rounded-xl shadow-pop scale-in safe-bottom",
@@ -311,14 +349,14 @@ pub fn Avatar(#[props(into)] name: String, #[props(default = 28)] size: u32) -> 
     let font = size as f32 * 0.4;
     // Everyone gets their own colour, the same on every page.
     const TINTS: [&str; 8] = [
-        "bg-emerald-100 text-emerald-800",
-        "bg-sky-100 text-sky-800",
-        "bg-amber-100 text-amber-800",
-        "bg-rose-100 text-rose-800",
-        "bg-violet-100 text-violet-800",
-        "bg-teal-100 text-teal-800",
-        "bg-indigo-100 text-indigo-800",
-        "bg-orange-100 text-orange-800",
+        "avatar-tint-0",
+        "avatar-tint-1",
+        "avatar-tint-2",
+        "avatar-tint-3",
+        "avatar-tint-4",
+        "avatar-tint-5",
+        "avatar-tint-6",
+        "avatar-tint-7",
     ];
     let tint = TINTS[name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % TINTS.len()];
     rsx! {

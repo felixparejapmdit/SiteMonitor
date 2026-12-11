@@ -9,7 +9,8 @@ use gloo_timers::future::TimeoutFuture;
 use shared::ws::{DataScope, WsEvent};
 use shared::*;
 
-use crate::services::sync::{self, ALL_SCOPES};
+use crate::api::ApiFail;
+use crate::services::sync;
 use crate::state::{AppState, ToastTone};
 use crate::util;
 
@@ -42,7 +43,7 @@ pub async fn live_loop(app: AppState) {
                                 backoff = 1000;
                                 if !first {
                                     // Catch up on anything missed while disconnected.
-                                    sync::reload(app, ALL_SCOPES.to_vec());
+                                    sync::reload(app, sync::my_scopes(app));
                                 }
                                 first = false;
                             }
@@ -64,9 +65,28 @@ pub async fn live_loop(app: AppState) {
             connected.set(false);
         }
         if app.user_id() == Some(user) {
+            still_signed_in(app, user).await;
             TimeoutFuture::new(backoff).await;
             backoff = (backoff * 2).min(15_000);
         }
+    }
+}
+
+/// The server closes the live connection when this session ends (deactivated,
+/// password reset, role or link changed) or when this account's access changes,
+/// so ask who is signed in before reconnecting.
+async fn still_signed_in(app: AppState, user: uuid::Uuid) {
+    match crate::api::get::<Option<User>>("/auth/me").await {
+        Ok(Some(me)) if me.id == user => {
+            // Still signed in: pick up any change to this account's access.
+            if app.current_user.peek().as_ref() != Some(&me) {
+                crate::refresh_identity(app, me);
+            }
+        }
+        // Signed out, or someone else signed in on this browser.
+        Ok(_) | Err(ApiFail::Server(401, _)) => crate::signed_out(app),
+        // No connection or the server is restarting: keep trying.
+        Err(_) => {}
     }
 }
 

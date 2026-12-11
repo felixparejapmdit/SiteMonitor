@@ -32,3 +32,7 @@ aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# Free space on the data disk (the NAS runs Linux); already in Cargo.lock through other crates.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

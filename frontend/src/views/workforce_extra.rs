@@ -17,8 +17,8 @@ use crate::api;
 use crate::components::ui::{EmptyState, Icon, Modal, Spinner};
 use crate::state::use_app;
 use crate::util;
-use crate::views::personnel::REFRESH as WORKERS_CHANGED;
-use crate::views::workforce_ops::{by_a_number, choice, f, name_of, new_id, s, s5print, save_record, today, use_records, use_workers, Kind, RecordModal, S5Preview, Table, WorkerPhoto};
+use crate::views::personnel::{csv_cell, ShowMore, REFRESH as WORKERS_CHANGED, ROWS_AT_ONCE};
+use crate::views::workforce_ops::{by_a_number, choice, f, name_of, new_id, patch_worker, s, s5print, save_record, today, use_records, use_workers, Kind, RecordModal, S5Preview, Table, WorkerPhoto};
 
 /// A small switch between views inside a tab.
 #[component]
@@ -88,7 +88,7 @@ fn FrequentAbsentees() -> Element {
         section { class: "card p-4 space-y-3", "data-testid": "wf-absentees",
             div { class: "flex flex-wrap items-center gap-2",
                 p { class: "font-semibold", span { class: "text-tag-red-text mr-1", "⚠" } "Frequent Absentees This Week" }
-                span { class: "pill bg-tag-red-text text-white text-[11px]", "data-testid": "wf-absentees-count", {format!("{} (> 2 Absences)", util::plural(total, "Volunteer"))} }
+                span { class: "pill pill-solid-red text-[11px]", "data-testid": "wf-absentees-count", {format!("{} (> 2 Absences)", util::plural(total, "Volunteer"))} }
             }
             div { class: "flex flex-wrap items-center gap-2",
                 button { class: if contacts() { "btn-primary h-8 text-xs" } else { "btn-secondary h-8 text-xs" }, "data-testid": "wf-absentees-contacts", onclick: move |_| contacts.toggle(), "📞 Show Contacts" }
@@ -283,7 +283,7 @@ pub fn DashboardMore() -> Element {
                     button { class: "flex items-center gap-2 font-semibold", "aria-expanded": stale_open(), "data-testid": "stale-toggle", onclick: move |_| stale_open.toggle(),
                         span { class: "text-tag-red-text", "⚠" } "Stale Task Alerts" span { class: "text-muted", {if stale_open() { "⌄" } else { "›" }} }
                     }
-                    span { class: "pill bg-tag-red-text text-white text-[11px]", "{stale.len()} Flagged" }
+                    span { class: "pill pill-solid-red text-[11px]", "{stale.len()} Flagged" }
                 }
                 p { class: "text-xs font-semibold uppercase tracking-wide text-muted", "3+ days on same task" }
                 if stale_open() {
@@ -423,6 +423,8 @@ pub fn GroupModal(name: Option<String>, on_close: EventHandler<()>) -> Element {
     let save2 = save.clone();
     let mut q = use_signal(String::new);
     let ql = q().to_lowercase();
+    let found: Vec<&Worker> = people.iter().filter(|w| ql.is_empty() || w.name.to_lowercase().contains(&ql) || w.a_number.contains(&ql)).collect();
+    let limit = use_signal(|| ROWS_AT_ONCE);
     rsx! {
         Modal { title: if old.is_empty() { "New project group".to_string() } else { format!("Project group: {old}") }, wide: true, on_close: move |_| on_close.call(()),
             div { class: "space-y-4", "data-testid": "group-form",
@@ -442,7 +444,7 @@ pub fn GroupModal(name: Option<String>, on_close: EventHandler<()>) -> Element {
                     p { class: "label", "Members ({ticked.len()})" }
                     input { class: "field", placeholder: "Find a person", "aria-label": "Find a person", value: "{q}", oninput: move |e| q.set(e.value()) }
                     div { class: "max-h-72 overflow-y-auto grid sm:grid-cols-2 gap-1", "data-testid": "gm-members",
-                        for w in people.iter().filter(|w| ql.is_empty() || w.name.to_lowercase().contains(&ql) || w.a_number.contains(&ql)).cloned() {
+                        for w in found.iter().take(limit()).copied().cloned() {
                             label { key: "{w.id}", class: "flex items-center gap-2 text-sm py-1",
                                 input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "gm-member", checked: ticked.contains(&w.id),
                                     onchange: move |e| { if let Some(m) = members.write().as_mut() { if e.checked() { m.insert(w.id); } else { m.remove(&w.id); } } } }
@@ -451,6 +453,7 @@ pub fn GroupModal(name: Option<String>, on_close: EventHandler<()>) -> Element {
                             }
                         }
                     }
+                    ShowMore { total: found.len(), limit, testid: "gm-show-more" }
                 }
                 div { class: "modal-actions",
                     if !old.is_empty() {
@@ -862,6 +865,13 @@ pub fn VisitationsHub() -> Element {
     }
 }
 
+/// One person's row on a visitation group's monthly sheet (CSV): name, role and
+/// housing, each through `csv_cell`, then an empty cell per day.
+fn visit_sheet_row(w: &Worker, days: i64) -> String {
+    let role = if w.visit_role.is_empty() { "Member" } else { &w.visit_role };
+    format!("{},{},{}{}\n", csv_cell(&w.name), csv_cell(role), csv_cell(&w.housing), ",".repeat(days.max(0) as usize))
+}
+
 /// A visitation group's members (Service 5 keeps them on each person:
 /// `visitationGroup` / `visitationRole`), its roster and monthly sheet.
 #[component]
@@ -880,6 +890,8 @@ pub fn VisitGroupMembers() -> Element {
     // Monthly sheet options.
     let mut paper = use_signal(|| "folio".to_string());
     let mut officers = use_signal(|| true);
+    let member_limit = use_signal(|| ROWS_AT_ONCE);
+    let pool_limit = use_signal(|| ROWS_AT_ONCE);
     let glist = groups.read().clone().unwrap_or_default();
     let names: Vec<String> = glist.iter().map(|g| s(g, "name")).filter(|n| !n.is_empty()).collect();
     let people = active(&workers);
@@ -920,7 +932,7 @@ pub fn VisitGroupMembers() -> Element {
     };
     let set = move |w: Worker, group: String, role: String| async move {
         match api::put::<_, Worker>(&format!("/workers/{}/profile", w.id), &json!({ "visitationGroup": group, "visitationRole": role })).await {
-            Ok(_) => *WORKERS_CHANGED.write() += 1,
+            Ok(w) => patch_worker(w),
             Err(e) => app.error(e.message()),
         }
     };
@@ -977,7 +989,7 @@ pub fn VisitGroupMembers() -> Element {
                     onclick: { let rows = sheet_rows.clone(); let g = g.clone(); move |_| {
                         let mut out = format!("Name,Role,Housing{}\n", (1..=days).map(|d| format!(",{d}")).collect::<String>());
                         for w in rows(&g) {
-                            out += &format!("{},{},{}{}\n", crate::views::personnel::csv_cell(&w.name), if w.visit_role.is_empty() { "Member" } else { &w.visit_role }, crate::views::personnel::csv_cell(&w.housing), ",".repeat(days as usize));
+                            out += &visit_sheet_row(&w, days);
                         }
                         crate::views::personnel::save_file(&format!("{}-{}.csv", g.replace(' ', "_"), month()), &out);
                     } }, "Export CSV" }
@@ -985,7 +997,7 @@ pub fn VisitGroupMembers() -> Element {
             p { class: "font-semibold no-print", "{g}" span { class: "text-muted font-normal", " · {util::plural(members.len(), \"member\")} · {s(&ginfo, \"housing\")}" } }
             ul { class: "card divide-y divide-line no-print",
                 if members.is_empty() { li { class: "px-4 py-3 text-sm text-muted", "No members yet. Add people below." } }
-                for w in members.iter().cloned() {
+                for w in members.iter().take(member_limit()).cloned() {
                     li { key: "{w.id}", class: "flex flex-wrap items-center gap-3 px-4 py-2", "data-testid": "vgroup-member",
                         span { class: "flex-1", "{w.name}" span { class: "text-muted text-sm ml-2", "{w.housing}" } }
                         select { class: "field w-auto", "aria-label": "Role of {w.name}", "data-testid": "vgroup-role",
@@ -1002,6 +1014,7 @@ pub fn VisitGroupMembers() -> Element {
                     }
                 }
             }
+            ShowMore { total: members.len(), limit: member_limit, testid: "vgroup-show-more" }
             div {
                 details { class: "card p-3 no-print",
                     summary { class: "text-sm font-medium cursor-pointer", "Add members ({unassigned.len()})" }
@@ -1022,7 +1035,7 @@ pub fn VisitGroupMembers() -> Element {
                     }
                     if unassigned.is_empty() { p { class: "text-sm text-muted pt-2", "No one matches." } }
                     div { class: "max-h-64 overflow-y-auto grid sm:grid-cols-2 gap-1 pt-2",
-                        for w in unassigned.iter().cloned() {
+                        for w in unassigned.iter().take(pool_limit()).cloned() {
                             label { key: "{w.id}", class: "flex items-center gap-2 text-sm py-1",
                                 input { r#type: "checkbox", class: "w-4 h-4 accent-accent", "data-testid": "vgroup-unassigned", checked: adding().contains(&w.id),
                                     onchange: move |e| { if e.checked() { adding.write().insert(w.id); } else { adding.write().remove(&w.id); } } }
@@ -1031,6 +1044,7 @@ pub fn VisitGroupMembers() -> Element {
                             }
                         }
                     }
+                    ShowMore { total: unassigned.len(), limit: pool_limit, testid: "vgroup-pool-show-more" }
                     button { class: "btn-primary mt-2", "data-testid": "vgroup-assign", disabled: adding().is_empty(), onclick: assign, "Add selected ({adding().len()}) to {g}" }
                 }
             }
@@ -1167,6 +1181,21 @@ mod tests {
         ];
         let n = frequent_absentees(&log, "2026-11-16", "2026-11-22");
         assert_eq!(n.into_iter().collect::<Vec<_>>(), vec![("1".to_string(), 3)]);
+    }
+
+    #[test]
+    fn visit_sheet_rows_write_every_cell_as_text() {
+        let person = |name: &str, role: &str, housing: &str| -> Worker {
+            serde_json::from_value(json!({
+                "id": uuid::Uuid::nil(), "a_number": "1", "name": name, "phone": "", "trade": "", "department": "", "area": "", "project_group": "",
+                "group_role": "", "status": "Present", "archived": false, "updated_at": chrono::Utc::now(), "visit_role": role, "housing": housing,
+            }))
+            .unwrap()
+        };
+        // The stored role is written as text, like the name and housing.
+        assert_eq!(visit_sheet_row(&person("=Ana", "@SUM(A1)", "Bunk, 2"), 3), "'=Ana,'@SUM(A1),\"Bunk, 2\",,,\n");
+        assert_eq!(visit_sheet_row(&person("Ben", "-1+2", ""), 1), "Ben,'-1+2,,\n");
+        assert_eq!(visit_sheet_row(&person("Cy", "", "Bunk 1"), 0), "Cy,Member,Bunk 1\n");
     }
 
     #[test]

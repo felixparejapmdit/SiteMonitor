@@ -183,5 +183,6 @@ test("print set-ups: Service 5's 4-up folio job orders @safari", async ({ page }
     (fr.contentWindow as any).print = () => { (window as any).__printed = true; };
   });
   await page.getByTestId("s5-print-now").click();
-  expect(await page.evaluate(() => (window as any).__printed)).toBe(true);
+  // Printing waits for the server's check of the batch (POST /api/job-orders/print).
+  await expect.poll(() => page.evaluate(() => (window as any).__printed)).toBe(true);
 });

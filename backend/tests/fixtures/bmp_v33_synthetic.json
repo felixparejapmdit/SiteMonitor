@@ -1,0 +1,259 @@
+{
+  "version": "3.3",
+  "scope": "all",
+  "settings": { "theme": "dark" },
+  "projects": [
+    {
+      "id": "proj_demo_1",
+      "name": "Villa Serena Fit-Out (Demo)",
+      "client": "Dr. Aris Thorne",
+      "scope": "Living & Master Joinery, Custom Quartz Island, Ceiling LED",
+      "startDate": "2026-08-01",
+      "status": "active",
+      "createdAt": 1785542400000
+    },
+    {
+      "id": "proj_edge_1",
+      "name": "Edge Cases (Synthetic)",
+      "client": "Synthetic Client",
+      "scope": "Records that exercise the importer's review rules",
+      "startDate": "2026-09-01",
+      "status": "active",
+      "createdAt": 1785542400100
+    }
+  ],
+  "boq_items": [
+    { "id": "boq_demo_1", "projectId": "proj_demo_1", "itemName": "Custom Narra Wood Slat Cladding", "category": "Special Materials", "quantity": 45, "unit": "sqm", "estUnitPrice": 3200, "estTotalPrice": 144000, "createdAt": 1785542400000 },
+    { "id": "boq_demo_2", "projectId": "proj_demo_1", "itemName": "Calacatta Quartz Island Countertop", "category": "Special Materials", "quantity": 1, "unit": "lot", "estUnitPrice": 85000, "estTotalPrice": 85000, "createdAt": 1785542400001 },
+    { "id": "boq_demo_3", "projectId": "proj_demo_1", "itemName": "20W Recessed Architectural LED Strips (3000K)", "category": "Common Construction Materials", "quantity": 60, "unit": "m", "estUnitPrice": 450, "estTotalPrice": 27000, "createdAt": 1785542400002 },
+    { "id": "boq_demo_4", "projectId": "proj_demo_1", "itemName": "Matte Black Concealed Cabinet Hinges", "category": "Common Construction Materials", "quantity": 32, "unit": "pairs", "estUnitPrice": 350, "estTotalPrice": 11200, "createdAt": 1785542400003 },
+    { "id": "edge_boq_1", "projectId": "proj_edge_1", "itemName": "Rounded unit price", "category": "Special Materials", "quantity": 2.5, "unit": "m", "estUnitPrice": 1000.505, "estTotalPrice": 2501.27, "createdAt": 1785542400101 },
+    { "id": "edge_boq_2", "projectId": "proj_edge_1", "itemName": "Plain item", "category": "Common Construction Materials", "quantity": 3, "unit": "pcs", "estUnitPrice": 100, "estTotalPrice": 300, "createdAt": 1785542400102 },
+    { "id": "edge_boq_3", "projectId": "proj_edge_1", "itemName": "Odd quantity and category", "category": "Plumbing", "quantity": 1.23456, "unit": "lot", "estUnitPrice": 10, "estTotalPrice": 12.35, "createdAt": 1785542400103 }
+  ],
+  "purchases": [
+    {
+      "id": "pur_demo_1",
+      "projectId": "proj_demo_1",
+      "boqItemIds": ["boq_demo_1"],
+      "itemName": "Custom Narra Wood Slat Cladding",
+      "actualPrice": 140000,
+      "discount": 0,
+      "supplier": "Heritage Timberworks",
+      "stage": "deposit",
+      "deliveryDate": "2026-08-20",
+      "downPayment": 70000,
+      "downPaymentDate": "2026-08-05",
+      "fullPayment": 0,
+      "attachments": [],
+      "batches": [{ "id": "b_demo_1", "quantity": 45, "unit": "sqm", "deliveryDate": "2026-08-20", "received": false }],
+      "createdAt": 1785542400000
+    },
+    {
+      "id": "pur_demo_2",
+      "projectId": "proj_demo_1",
+      "boqItemIds": ["boq_demo_3"],
+      "itemName": "20W Recessed Architectural LED Strips",
+      "actualPrice": 26000,
+      "discount": 1000,
+      "supplier": "Lumiere Lighting Depot",
+      "stage": "delivered",
+      "deliveryDate": "2026-08-10",
+      "downPayment": 0,
+      "fullPayment": 26000,
+      "fullPaymentDate": "2026-08-10",
+      "attachments": [],
+      "batches": [{ "id": "b_demo_2", "quantity": 60, "unit": "m", "deliveryDate": "2026-08-10", "received": true }],
+      "createdAt": 1785542400001
+    },
+    {
+      "id": "pur_demo_3",
+      "projectId": "proj_demo_1",
+      "boqItemIds": ["boq_demo_2"],
+      "itemName": "Calacatta Quartz Island Countertop",
+      "actualPrice": 82000,
+      "discount": 0,
+      "supplier": "Solid Stone Surfaces",
+      "stage": "quote",
+      "deliveryDate": "2026-08-28",
+      "downPayment": 0,
+      "fullPayment": 0,
+      "attachments": [],
+      "batches": [],
+      "createdAt": 1785542400002
+    },
+    {
+      "id": "edge_pur_1",
+      "projectId": "proj_edge_1",
+      "boqItemIds": ["edge_boq_2"],
+      "itemName": "Ambiguous full payment",
+      "actualPrice": 10000,
+      "discount": 0,
+      "supplier": "Synthetic Supply Co",
+      "stage": "paid",
+      "deliveryDate": "2026-09-02",
+      "downPayment": 0,
+      "fullPayment": 10000,
+      "fullPaymentDate": "2026-09-02",
+      "otherCharges": [
+        { "id": "chg_e1", "date": "2026-09-02", "description": "Delivery", "amount": 500, "paid": true },
+        { "id": "chg_e2", "date": "2026-09-03", "description": "Rush fee", "amount": 300, "paid": false }
+      ],
+      "attachments": [],
+      "batches": [{ "id": "b_e1", "quantity": 3, "unit": "pcs", "deliveryDate": "2026-09-02", "received": true }],
+      "createdAt": 1785542400104
+    },
+    {
+      "id": "edge_pur_2",
+      "projectId": "proj_edge_1",
+      "boqItemIds": ["edge_boq_missing", "edge_boq_1"],
+      "itemName": "Undated payment, broken link, unknown key",
+      "actualPrice": 4000,
+      "discount": 0,
+      "supplier": "Synthetic Supply Co",
+      "stage": "deposit",
+      "deliveryDate": "",
+      "downPayment": 2000,
+      "fullPayment": 0,
+      "remarks": "a key V3.3 does not name",
+      "otherCharges": [{ "id": "chg_e3", "date": "2026-09-04", "description": "Handling", "amount": 100 }],
+      "attachments": [
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+        42
+      ],
+      "batches": [],
+      "createdAt": 1785542400105
+    },
+    {
+      "id": "edge_pur_3",
+      "projectId": "proj_edge_1",
+      "boqItemIds": [],
+      "itemName": "Bad stage, date and timestamp",
+      "actualPrice": 1000.005,
+      "discount": 0,
+      "supplier": "Synthetic Supply Co",
+      "stage": "shipped",
+      "deliveryDate": "31/09/2026",
+      "downPayment": 0,
+      "fullPayment": 0,
+      "attachments": [],
+      "batches": [],
+      "createdAt": "not a time"
+    },
+    {
+      "id": "edge_pur_4",
+      "projectId": "proj_edge_1",
+      "boqItemIds": [],
+      "itemName": "Overpaid",
+      "actualPrice": 1000,
+      "discount": 0,
+      "supplier": "Synthetic Supply Co",
+      "stage": "paid",
+      "downPayment": 700,
+      "downPaymentDate": "2026-09-05",
+      "fullPayment": 500,
+      "fullPaymentDate": "2026-09-06",
+      "attachments": [],
+      "batches": [],
+      "createdAt": 1785542400106
+    },
+    {
+      "id": "edge_pur_4",
+      "projectId": "proj_edge_1",
+      "itemName": "Same id again",
+      "actualPrice": 1,
+      "attachments": [],
+      "batches": []
+    },
+    {
+      "id": "edge_pur_5",
+      "projectId": "proj_nowhere",
+      "itemName": "Names a project the file does not hold",
+      "actualPrice": 1,
+      "attachments": [],
+      "batches": []
+    }
+  ],
+  "incomes": [
+    {
+      "id": "inc_demo_1",
+      "projectId": "proj_demo_1",
+      "amount": 300000,
+      "source": "Client Mobilization Deposit (50%)",
+      "date": "2026-08-01",
+      "createdAt": 1785542400000
+    },
+    {
+      "id": "edge_inc_1",
+      "projectId": "proj_edge_1",
+      "amount": 50000,
+      "date": "2026-09-01",
+      "source": "Progress billing",
+      "category": "Progress",
+      "notes": "Synthetic note",
+      "originalId": "inc_orig_1",
+      "attachments": [],
+      "createdAt": 1785542400200
+    },
+    {
+      "id": "edge_inc_2",
+      "projectId": "proj_edge_1",
+      "amount": -5,
+      "date": "2026-02-30",
+      "source": "Unreadable amount and date",
+      "createdAt": 1785542400201
+    }
+  ],
+  "audit_logs": [
+    {
+      "id": "aud_demo_1",
+      "timestamp": "2026-08-01T01:00:00.000Z",
+      "projectId": "proj_demo_1",
+      "entityType": "purchase",
+      "entityId": "pur_demo_1",
+      "action": "CREATE",
+      "summary": "Created purchase \"Custom Narra Wood Slat Cladding\"",
+      "diff": null,
+      "actor": "User"
+    },
+    {
+      "id": "aud_demo_2",
+      "timestamp": "2026-08-02T02:30:00.000Z",
+      "projectId": "proj_demo_1",
+      "entityType": "boq",
+      "entityId": "boq_demo_1",
+      "action": "UPDATE",
+      "summary": "Updated BOQ item \"Custom Narra Wood Slat Cladding\": estUnitPrice",
+      "diff": { "estUnitPrice": { "from": 3000, "to": 3200 } },
+      "actor": "User"
+    },
+    {
+      "id": "aud_edge_1",
+      "timestamp": "2026-09-07T03:00:00.000Z",
+      "projectId": "proj_edge_1",
+      "entityType": "income",
+      "entityId": "edge_inc_gone",
+      "action": "DELETE",
+      "summary": "Deleted an income that is not in this file",
+      "diff": null,
+      "actor": "User"
+    },
+    {
+      "id": "aud_bad_1",
+      "projectId": "proj_edge_1",
+      "entityType": "purchase",
+      "entityId": "edge_pur_1",
+      "action": "CREATE",
+      "summary": "No timestamp"
+    },
+    {
+      "id": "aud_bad_2",
+      "timestamp": "2026-09-08T03:00:00.000Z",
+      "projectId": "proj_edge_1",
+      "entityType": "vendor",
+      "entityId": "x",
+      "action": "CREATE",
+      "summary": "An entity type V3.3 does not write"
+    }
+  ]
+}

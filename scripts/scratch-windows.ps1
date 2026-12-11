@@ -18,7 +18,10 @@ $pgData = if ($env:SITEMONITOR_PG_DATA) { $env:SITEMONITOR_PG_DATA } else { "$en
 # Fixed on purpose: this script can only ever create or drop this one database.
 $db = "sitemonitor_scratch"
 $marker = "sitemonitor-scratch: disposable test installation, safe to recreate"
-$server = "postgres://sitemonitor:sitemonitor_dev@localhost:54329"
+# The address and password come from DATABASE_URL in .env (never written in this file, O-47).
+$envUrl = (Get-Content (Join-Path $root ".env") -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*DATABASE_URL=' } | Select-Object -First 1) -replace '^\s*DATABASE_URL=', ''
+if (-not $envUrl) { throw "Set DATABASE_URL in .env first (copy .env.example)." }
+$server = $envUrl.Trim() -replace '/[^/]*$', ''
 $port = 8739
 $dir = Join-Path $root "data\scratch"
 $exe = Join-Path $root "target\release\backend.exe"
