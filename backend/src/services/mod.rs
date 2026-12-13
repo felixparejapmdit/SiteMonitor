@@ -16,6 +16,7 @@ pub mod financial_write;
 pub mod infractions;
 pub mod infractions_evidence;
 pub mod infractions_history;
+pub mod infractions_sample;
 pub mod inventory;
 pub mod schedule;
 #[cfg(test)]

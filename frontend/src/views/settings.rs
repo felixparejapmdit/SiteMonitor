@@ -173,7 +173,7 @@ pub fn SettingsView() -> Element {
                     div { class: "flex flex-wrap items-center gap-x-6 gap-y-3 py-3",
                         div { class: "flex-1 min-w-[16rem]",
                             p { class: "text-sm font-medium", "Load sample data" }
-                            p { class: "text-sm text-muted", "Replaces the estate (map, zones, projects, reports, photos, equipment, schedule) and the workforce (personnel, groups, duty, overtime, visitations, clinic) with matching sample data, worked by your current team. A workforce snapshot is kept first." }
+                            p { class: "text-sm text-muted", "Replaces the estate (map, zones, projects, reports, photos, equipment, schedule), the workforce (personnel, groups, duty, overtime, visitations, clinic) and Infractions (categories, actions, cases) with matching sample data, worked by your current team. A workforce snapshot is kept first." }
                         }
                         button { class: "btn-secondary", "data-testid": "load-sample", onclick: move |_| confirm.set(Some(Reset::Sample)),
                             Icon { name: "sparkles" }
@@ -227,7 +227,7 @@ fn ConfirmReset(kind: Reset, on_close: EventHandler<()>) -> Element {
     let (title, body, word, action, path, done) = match kind {
         Reset::Sample => (
             "Load sample data?",
-            "Everything in the estate (the map, zones, projects, reports, photos, equipment and schedule) and the workforce (personnel, groups, duty, attendance, overtime, visitations, clinic and signatories) is replaced by matching sample data. A workforce snapshot is kept first. People, their sign-ins and settings stay.",
+            "Everything in the estate (the map, zones, projects, reports, photos, equipment and schedule), the workforce (personnel, groups, duty, attendance, overtime, visitations, clinic and signatories) and Infractions (categories, action types, thresholds and cases) is replaced by matching sample data. A workforce snapshot is kept first. People, their sign-ins and settings stay.",
             "SAMPLE",
             "Replace with sample data",
             "/settings/sample-data",

@@ -780,3 +780,35 @@ fn the_idm_code_has_no_ai_or_ocr_in_it() {
         }
     }
 }
+
+/// Load sample data's Infractions part: every stage, filed against the sample workers, without any IDM grant saved.
+#[tokio::test]
+async fn the_sample_fills_every_stage() {
+    let Some(db) = crate::testdb::connect().await else { return };
+    let txn = db.begin().await.unwrap();
+    crate::testdb::estate_lock(&txn).await;
+    let tables: Vec<&str> = crate::tables::ALL.iter().map(|(t, _)| *t).filter(|t| t.starts_with("idm_")).collect();
+    txn.execute_unprepared(&format!("TRUNCATE {}", tables.join(", "))).await.unwrap();
+    for a in ["103", "104", "105", "107", "108", "109", "112", "116"] {
+        super::workforce::save_person(&txn, Uuid::new_v4(), &json!({ "name": format!("Idm Sample Worker {a}"), "aNumber": a, "department": "Test Dept" })).await.unwrap();
+    }
+    let admin = caller(Uuid::new_v4(), &[]);
+    let id = admin.0.id;
+    txn.execute(st("INSERT INTO users (id, name, role, phone, username, is_active) VALUES ($1, 'Idm Sample Admin', 'OfficeAdmin', '', $2, true)", vec![id.into(), format!("idm-sample-{id}").into()])).await.unwrap();
+    super::infractions_sample::load(&txn, &admin.0).await.unwrap();
+    let count = |sql: &'static str| {
+        let txn = &txn;
+        async move { txn.query_one(st(sql, vec![])).await.unwrap().unwrap().try_get::<i64>("", "n").unwrap() }
+    };
+    assert_eq!(count("SELECT count(*) AS n FROM idm_categories").await, 5);
+    assert_eq!(count("SELECT count(*) AS n FROM idm_action_types").await, 4);
+    assert_eq!(count("SELECT count(*) AS n FROM idm_thresholds").await, 2);
+    assert_eq!(count("SELECT count(*) AS n FROM idm_actions WHERE status = 'Proposed'").await, 1);
+    let rows = txn.query_all(st("SELECT status, count(*) AS n FROM idm_cases GROUP BY status ORDER BY status", vec![])).await.unwrap();
+    let got: Vec<(String, i64)> = rows.iter().map(|r| (r.try_get("", "status").unwrap(), r.try_get("", "n").unwrap())).collect();
+    let want = [("ActionApproval", 1), ("Closed", 2), ("Dismissed", 1), ("Findings", 1), ("Investigation", 1), ("Reported", 1)];
+    assert_eq!(got, want.iter().map(|(s, n)| (s.to_string(), *n)).collect::<Vec<_>>());
+    // The admin's saved access is untouched.
+    let saved = txn.query_one(st("SELECT permission_overrides::text AS p FROM users WHERE id = $1", vec![id.into()])).await.unwrap().unwrap().try_get::<Option<String>>("", "p").unwrap();
+    assert!(saved.as_deref().is_none_or(|p| !p.contains("Infraction")), "{saved:?}");
+}

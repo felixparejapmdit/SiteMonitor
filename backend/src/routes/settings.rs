@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::NaiveTime;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 use shared::api::ConfirmRequest;
 use shared::ws::DataScope;
 use shared::*;
@@ -116,6 +116,10 @@ pub async fn load_sample(State(state): State<AppState>, me: CurrentUser, body: R
     crate::routes::maint::classification::reconcile(&state.db).await?;
     // The workforce sample comes with it, linked to the sample zones and jobs.
     crate::services::workforce_sample::load(&state.db).await?;
+    // Then the Infractions sample, filed against those sample workers.
+    let txn = state.db.begin().await?;
+    crate::services::infractions_sample::load(&txn, &me.0).await?;
+    txn.commit().await?;
     crate::auth::audit(&state.db, me.0.id, me.0.id, "Replaced the estate with the sample estate").await?;
     after_reset(&state).await;
     Ok(StatusCode::NO_CONTENT)

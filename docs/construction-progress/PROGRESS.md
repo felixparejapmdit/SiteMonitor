@@ -431,6 +431,15 @@ The owner answered D-43: Workforce records, Operations and the workforce dashboa
   - Artifacts deleted; the e2e bundle keeps only its referenced wasm.
 - Live (owner request, 2026-12-11): frontend swapped, no backend change. Health 200; the served index and wasm (`frontend_bg-dxhdc4e3a628b892863.wasm`) match the tested bundle. Rollback copy: `public.pre-pageguide`.
 
+### Infractions sample in Load sample data (2026-12-13)
+
+- Owner: "move the load data of infractions to port 8737 when we load sample data in Estate data page".
+- `services::infractions_sample::load` runs after the workforce sample in `POST /api/settings/sample-data`, in its own transaction. It writes 5 categories, 4 action types, 2 thresholds and 7 cases (Reported, Investigation with a typed statement, Findings, Action approval with a proposed written warning, 2 Closed, Dismissed) against the sample workers by A#, dated back from today; one worker reaches the 90-day threshold. It goes through the IDM services, so references, sealed text and the audit trail are normal.
+- The caller gets the IDM grants in memory only (they are off by default for every role); nothing is saved to the account's access. Worker A#s are sealed in the profile, so workers are read with `workforce::list_people`, not the plain column.
+- The button's description and confirmation now name Infractions. No migration, permission or route change.
+- Checks: backend and frontend `cargo check`, clippy clean in the new code, `infractions_tests` 14 passed (new: `the_sample_fills_every_stage`), spec 07 (Estate data) 4 passed on a fresh bundle.
+- Live (owner: "restart live when the test passes"): backend and frontend swapped for the tested build. Dump first: `data/backups/sitemonitor-pre-idmsample-20261213-1857.dump`. Rollback copies: `target/release/backend.exe.pre-idmsample`, `public.pre-idmsample`. Health 200; exe, served index and wasm (`frontend_bg-dxhf4f8dc94125b554c.wasm`) match the tested build. Live data unchanged until someone presses Load sample data.
+
 ## Next action
 
 Phases 25–31 are done and live. Nothing is committed: commit only when the owner asks. The rehearsal database and `data/rehearsal/` were deleted at the owner's request (2026-12-10). Carried forward: spec 60 test 4, Gate 3 parity, the NAS restore drill, real-data reconciliation, rate limits on exports outside Construction.
