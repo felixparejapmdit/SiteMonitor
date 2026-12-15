@@ -98,6 +98,25 @@ test("weighted phase updater with a 16:9 proof photo", async ({ page }) => {
   await expect(page.getByTestId("progress-value")).toHaveText("80%");
 });
 
+test("site photos: several at once, remove one, pick the same file again", async ({ page }) => {
+  await openAs(page, "SiteMonitor", "/", "Ana");
+  const suite = await workItemByTitle(page.request, "Master Suite Refit");
+  await page.goto(`/projects/${suite.id}`);
+  await page.getByTestId("add-photo").click();
+  const a = { name: "a.png", mimeType: "image/png", buffer: pngBuffer(800, 600) };
+  const b = { name: "b.png", mimeType: "image/png", buffer: pngBuffer(640, 480) };
+  await page.getByTestId("photos-input").setInputFiles([a, b]);
+  await expect(page.getByTestId("photo-tile")).toHaveCount(2);
+  await page.getByTestId("photo-remove").first().click();
+  await expect(page.getByTestId("photo-tile")).toHaveCount(1);
+  // The input is emptied after each pick, so the same picture can be added again.
+  await page.getByTestId("photos-input").setInputFiles([a]);
+  await expect(page.getByTestId("photo-tile")).toHaveCount(2);
+  await expect(page.getByTestId("upload-photo")).toHaveText("Upload 2 photos");
+  await page.getByTestId("upload-photo").click();
+  await expect(toast(page).filter({ hasText: "2 photos added" })).toBeVisible();
+});
+
 test("routine maintenance one-tap completion", async ({ page }) => {
   await openAs(page, "SiteMonitor", "/", "Jun");
   const pool = await workItemByTitle(page.request, "Swimming Pool Cleanup");

@@ -333,8 +333,9 @@ pub fn RecordModal(
                                         let input_id = format!("rf-{}", key.replace('.', "-"));
                                         rsx! {
                                             div { class: "flex items-center gap-3",
-                                                if value.starts_with("data:image/") { img { src: "{value}", alt: "", class: "w-16 h-16 rounded-lg object-cover border border-line" } }
-                                                input { id: "{input_id}", r#type: "file", accept: "image/jpeg,image/png,image/webp", class: "text-sm", "data-testid": "rf-{key}",
+                                                if value.starts_with("data:image/") { img { src: "{value}", alt: "Photo preview", class: "w-16 h-16 rounded-lg object-cover border border-line" } }
+                                                label { r#for: "{input_id}", class: "btn-secondary cursor-pointer", Icon { name: "camera" } if value.is_empty() { "Add photo" } else { "Change photo" } }
+                                                input { id: "{input_id}", r#type: "file", accept: "image/jpeg,image/png,image/webp", class: "hidden", "data-testid": "rf-{key}",
                                                     onchange: move |_| {
                                                         let input_id = input_id.clone();
                                                         async move {

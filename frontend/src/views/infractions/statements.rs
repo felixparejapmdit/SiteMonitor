@@ -58,23 +58,35 @@ pub fn StatementsSection(case: CaseDetail) -> Element {
     let problem = use_signal(|| None::<String>);
     let upload = move |_| async move {
         let files = picked(UPLOAD_ID);
-        let Some(file) = files.into_iter().next() else { return };
-        let mut problem = problem;
-        if let Some(why) = refusal(&file.name(), &file.type_(), file.size()) {
-            problem.set(Some(why));
+        if files.is_empty() {
             return;
         }
+        let mut problem = problem;
         // Every original belongs to a statement; the first one is preselected.
         let statement = Uuid::parse_str(&target()).ok().or_else(|| first);
-        let mut path = format!("/infractions/cases/{case_id}/attachments?file_name={}", encode(&file.name()));
-        if let Some(s) = statement {
-            path.push_str(&format!("&statement_id={s}"));
-        }
+        let (mut uploaded, mut refused) = (0, Vec::new());
         busy.set(true);
-        let r = api::upload(&path, &file, &[]).await;
+        // Several pages may be picked at once; each is checked and uploaded on its own.
+        for file in files {
+            if let Some(why) = refusal(&file.name(), &file.type_(), file.size()) {
+                refused.push(why);
+                continue;
+            }
+            let mut path = format!("/infractions/cases/{case_id}/attachments?file_name={}", encode(&file.name()));
+            if let Some(s) = statement {
+                path.push_str(&format!("&statement_id={s}"));
+            }
+            match settle(api::upload(&path, &file, &[]).await, problem) {
+                Some(_) => uploaded += 1,
+                None => refused.push(format!("{}: {}", file.name(), problem().unwrap_or_default())),
+            }
+        }
         busy.set(false);
-        if settle(r, problem).is_some() {
-            app.success("Original uploaded");
+        problem.set((!refused.is_empty()).then(|| refused.join(" ")));
+        match uploaded {
+            0 => {}
+            1 => app.success("Original uploaded"),
+            n => app.success(format!("{n} originals uploaded")),
         }
     };
     let remove = move |reason: String| async move {
@@ -130,8 +142,8 @@ pub fn StatementsSection(case: CaseDetail) -> Element {
                             }
                         }
                         div {
-                            label { class: "label", r#for: "{UPLOAD_ID}", "File (PDF, JPEG, PNG or WebP, up to 25 MB)" }
-                            input { id: "{UPLOAD_ID}", class: "field py-1.5 h-10", r#type: "file", accept: "application/pdf,image/jpeg,image/png,image/webp", "data-testid": "upload-original", disabled: busy() || offline(), onchange: upload }
+                            label { class: "label", r#for: "{UPLOAD_ID}", "Files (PDF, JPEG, PNG or WebP, up to 25 MB each)" }
+                            input { id: "{UPLOAD_ID}", class: "field py-1.5 h-10", r#type: "file", multiple: true, accept: "application/pdf,image/jpeg,image/png,image/webp", "data-testid": "upload-original", disabled: busy() || offline(), onchange: upload }
                         }
                     }
                     if busy() { p { class: "hint", "Uploading\u{2026}" } }

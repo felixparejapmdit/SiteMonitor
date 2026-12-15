@@ -870,7 +870,7 @@ fn UploadBaseMap(#[props(default)] replacing: Option<BaseMapVersion>, on_close: 
                     Some(src) => rsx! {
                         div { class: "relative",
                             img { src: "{src}", alt: "The picture you chose", class: "w-full rounded-lg border border-line" }
-                            label { r#for: "base-map-file", class: "absolute top-2 right-2 btn-secondary h-8 cursor-pointer", "Choose another" }
+                            label { r#for: "base-map-file", class: "absolute top-2 right-2 photo-action cursor-pointer", "Choose another" }
                         }
                     },
                     None => rsx! {

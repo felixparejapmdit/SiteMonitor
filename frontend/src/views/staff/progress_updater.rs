@@ -7,7 +7,7 @@ use shared::ws::DataScope;
 use shared::*;
 use uuid::Uuid;
 
-use crate::components::ui::{Icon, Modal, PhotoCapture, Pill, Spinner};
+use crate::components::ui::{Icon, Modal, PhotoCapture, PhotoCaptureMany, Pill, Spinner};
 use crate::services::sync::{self, Outcome};
 use crate::state::{use_app, AppState};
 use crate::util;
@@ -209,54 +209,66 @@ pub fn RoutineCompleter(item: WorkItem) -> Element {
     }
 }
 
-/// Adds a standard 16:9 site photo to a project.
+/// Adds standard 16:9 site photos to a project: several at once, each saved (or queued offline) as its own photo.
 #[component]
 pub fn PhotoUploader(work_item_id: Uuid) -> Element {
     let app = use_app();
     let mut open = use_signal(|| false);
-    let mut photo = use_signal(|| None::<String>);
+    let mut photos = use_signal(Vec::<String>::new);
     let mut caption = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    let n = photos.read().len();
     rsx! {
-        button { class: "btn-secondary", "data-testid": "add-photo", onclick: move |_| open.set(true), Icon { name: "image" } "Add site photo" }
+        button { class: "btn-secondary", "data-testid": "add-photo", onclick: move |_| open.set(true), Icon { name: "image" } "Add site photos" }
         if open() {
-            Modal { title: "Add a site photo", on_close: move |_| open.set(false),
+            Modal { title: "Add site photos", on_close: move |_| open.set(false),
                 div { class: "space-y-4",
-                    PhotoCapture { id: "site-photo", photo }
+                    PhotoCaptureMany { id: "site-photo", photos }
                     div {
-                        label { class: "label", r#for: "photo-caption", "What does it show?" }
+                        label { class: "label", r#for: "photo-caption", "What do they show?" }
                         input { id: "photo-caption", class: "field", placeholder: "e.g. Paving laid along the drop-off", value: "{caption}", oninput: move |e| caption.set(e.value()) }
+                        p { class: "hint", "The caption goes on every photo in this upload." }
                     }
                     div { class: "modal-actions",
                         button { class: "btn-ghost", onclick: move |_| open.set(false), "Cancel" }
                         button {
                             class: "btn-primary",
-                            disabled: busy() || photo().is_none(),
+                            disabled: busy() || n == 0,
                             "data-testid": "upload-photo",
                             onclick: move |_| async move {
-                                let Some(data) = photo() else { return };
+                                let batch = photos();
+                                let total = batch.len();
                                 busy.set(true);
-                                let req = UploadPhotoRequest { work_item_id, caption: caption(), image_data_url: data };
-                                let outcome: Outcome<SitePhoto> = sync::mutate(app, "Site photo upload", "POST", "/photos", &req).await;
-                                match outcome {
-                                    Outcome::Saved(_) => {
-                                        app.success("Photo added");
-                                        sync::reload(app, vec![DataScope::Photos, DataScope::WorkItems]);
-                                        open.set(false);
-                                        photo.set(None);
-                                        caption.set(String::new());
+                                let (mut saved, mut left, mut last_error) = (0, Vec::new(), String::new());
+                                for data in batch {
+                                    let req = UploadPhotoRequest { work_item_id, caption: caption(), image_data_url: data.clone() };
+                                    let outcome: Outcome<SitePhoto> = sync::mutate(app, "Site photo upload", "POST", "/photos", &req).await;
+                                    match outcome {
+                                        Outcome::Saved(_) => saved += 1,
+                                        Outcome::Queued => {}
+                                        Outcome::Failed(e) => {
+                                            left.push(data);
+                                            last_error = e;
+                                        }
                                     }
-                                    Outcome::Queued => {
-                                        open.set(false);
-                                        photo.set(None);
-                                        caption.set(String::new());
-                                    }
-                                    Outcome::Failed(e) => app.error(e),
+                                }
+                                if saved > 0 {
+                                    app.success(if saved == 1 { "Photo added".to_string() } else { format!("{saved} photos added") });
+                                    sync::reload(app, vec![DataScope::Photos, DataScope::WorkItems]);
+                                }
+                                if left.is_empty() {
+                                    open.set(false);
+                                    photos.set(vec![]);
+                                    caption.set(String::new());
+                                } else {
+                                    // Keep only the ones that failed, so "Upload" again retries just those.
+                                    app.error(format!("{} of {total} photos weren't uploaded: {last_error}", left.len()));
+                                    photos.set(left);
                                 }
                                 busy.set(false);
                             },
                             if busy() { Spinner {} }
-                            "Upload photo"
+                            match n { 0 | 1 => "Upload photo".to_string(), n => format!("Upload {n} photos") }
                         }
                     }
                 }
