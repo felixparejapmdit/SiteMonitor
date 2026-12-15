@@ -307,10 +307,11 @@ pub fn PhotoCapture(
                     div { class: "relative aspect-video rounded-lg overflow-hidden border border-line bg-hover fade-in",
                         img { src: "{src}", alt: "Photo preview (cropped to 16:9)", class: "w-full h-full object-cover" }
                         div { class: "absolute bottom-2 right-2 flex gap-2",
-                            label { r#for: "{id}", class: "btn-secondary h-8 cursor-pointer", Icon { name: "camera" } "Retake" }
+                            label { r#for: "{id}", class: "photo-action cursor-pointer", "data-testid": "photo-retake", Icon { name: "camera" } "Retake" }
                             button {
                                 r#type: "button",
-                                class: "btn-secondary h-8",
+                                class: "photo-action-danger",
+                                "data-testid": "photo-remove-single",
                                 onclick: move |_| photo.set(None),
                                 Icon { name: "x" }
                                 "Remove"
@@ -332,6 +333,95 @@ pub fn PhotoCapture(
                         }
                     }
                 },
+            }
+        }
+    }
+}
+
+/// Camera / gallery picker for several 16:9 photos: pick again to add more, remove any before saving.
+/// No `capture` attribute, so phones offer the gallery (with multi-select) as well as the camera.
+#[component]
+pub fn PhotoCaptureMany(
+    id: String,
+    photos: Signal<Vec<String>>,
+    #[props(default = "Take or choose photos".to_string(), into)] label: String,
+) -> Element {
+    let app = use_app();
+    let mut busy = use_signal(|| false);
+    let input_id = id.clone();
+    let max = media_canvas::MAX_PHOTOS;
+    let count = photos.read().len();
+    rsx! {
+        div { class: "space-y-2",
+            input {
+                id: "{id}",
+                r#type: "file",
+                accept: "image/*",
+                multiple: true,
+                class: "sr-only",
+                "data-testid": "photos-input",
+                disabled: busy() || count >= max,
+                onchange: move |_| {
+                    let input_id = input_id.clone();
+                    let mut photos = photos;
+                    async move {
+                        busy.set(true);
+                        let room = max.saturating_sub(photos.peek().len());
+                        let (added, problems) = media_canvas::crop_all_from_input(&input_id, room).await;
+                        photos.write().extend(added);
+                        if !problems.is_empty() {
+                            app.error(problems.join(" "));
+                        }
+                        busy.set(false);
+                    }
+                },
+            }
+            if count == 0 {
+                label {
+                    r#for: "{id}",
+                    class: "flex items-center justify-center gap-2 aspect-[16/6] rounded-lg border border-dashed border-muted/30 bg-sidebar text-sm text-muted cursor-pointer hover:bg-hover transition-colors",
+                    if busy() {
+                        Spinner {}
+                        "Preparing photos…"
+                    } else {
+                        Icon { name: "camera", size: 18 }
+                        "{label}"
+                    }
+                }
+            } else {
+                div { class: "grid grid-cols-2 sm:grid-cols-3 gap-2",
+                    for (i, src) in photos().into_iter().enumerate() {
+                        div { key: "{i}", class: "relative aspect-video rounded-lg overflow-hidden border border-line bg-hover fade-in", "data-testid": "photo-tile",
+                            img { src: "{src}", alt: "Photo {i + 1} preview (cropped to 16:9)", class: "w-full h-full object-cover" }
+                            button {
+                                r#type: "button",
+                                class: "photo-action-danger absolute top-1.5 right-1.5 w-10 px-0",
+                                "aria-label": "Remove photo {i + 1}",
+                                "data-testid": "photo-remove",
+                                onclick: move |_| {
+                                    let mut photos = photos;
+                                    photos.write().remove(i);
+                                },
+                                Icon { name: "x" }
+                            }
+                        }
+                    }
+                    if count < max {
+                        label {
+                            r#for: "{id}",
+                            class: "flex flex-col items-center justify-center gap-1 aspect-video rounded-lg border border-dashed border-muted/30 bg-sidebar text-sm text-muted cursor-pointer hover:bg-hover transition-colors",
+                            "data-testid": "photos-add-more",
+                            if busy() {
+                                Spinner {}
+                                "Preparing…"
+                            } else {
+                                Icon { name: "plus", size: 18 }
+                                "Add more"
+                            }
+                        }
+                    }
+                }
+                p { class: "hint", "{count} of {max} photos · each is cropped to 16:9" }
             }
         }
     }

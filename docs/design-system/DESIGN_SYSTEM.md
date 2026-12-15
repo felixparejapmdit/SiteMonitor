@@ -67,7 +67,7 @@ The reference repository ([huesagi/macos-golden-gate-hig](https://github.com/hue
    - **maps:** zone status colours, the map pins and Map Studio's dimming outside a zone;
    - **the Appearance previews,** which draw each design's own colours;
    - **colours people choose as data** (for example a zone's colour).
-2. **Use the shared classes.** Use `.btn-primary`, `.btn-secondary`, `.btn-ghost`, `.btn-danger`, `.card`, `.field`, `.label`, `.hint`, `.pill`, `.glass`, `PageTabs`, `Modal`, `EmptyState`. Both designs style them; a hand-rolled button won't change with the design.
+2. **Use the shared classes.** Use `.btn-primary`, `.btn-secondary`, `.btn-ghost`, `.btn-danger`, `.photo-action` / `.photo-action-danger` (buttons placed on top of a photo), `.card`, `.field`, `.label`, `.hint`, `.pill`, `.glass`, `PageTabs`, `Modal`, `EmptyState`. Both designs style them; a hand-rolled button won't change with the design.
 3. **No per-design branches in Rust.** Pages never check which design is active. If a component needs a different shape in Golden Gate, add a rule to the scoped Golden Gate block in `styles/input.css`.
 4. **Floating controls over a map get `.glass`**; nothing else gets blur.
 5. **Sidebar icons** go through `Hue::ink()` so they carry `nav-hue`.

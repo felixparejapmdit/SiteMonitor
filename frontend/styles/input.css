@@ -67,6 +67,11 @@
   .btn-red:hover:not(:disabled) { filter: brightness(.97); }
   .btn-lg { @apply h-12 px-5 text-base rounded-lg; }
   .btn-icon { @apply btn w-9 px-0; }
+  /* Buttons on top of a photo: one fixed solid surface in both designs, so they read on light, dark or busy pictures. */
+  .photo-action { @apply btn h-10 rounded-full px-3.5 text-white; background: rgba(15, 23, 42, .88); border: 1px solid rgba(255, 255, 255, .25); box-shadow: 0 2px 8px rgba(0, 0, 0, .45); }
+  .photo-action:hover:not(:disabled) { background: rgba(15, 23, 42, .97); }
+  .photo-action-danger { @apply photo-action; background: #dc2626; border-color: rgba(255, 255, 255, .35); }
+  .photo-action-danger:hover:not(:disabled) { background: #b91c1c; }
   /* Dialog footer: full-bleed divider, equal-size buttons, primary on the right (stacked full-width on phones). */
   .modal-actions { @apply sticky bottom-0 z-10 bg-surface -mx-5 px-5 -mb-5 pb-5 pt-4 border-t border-line flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end; }
   .modal-actions > button { @apply h-10 px-4 text-sm rounded-md; }

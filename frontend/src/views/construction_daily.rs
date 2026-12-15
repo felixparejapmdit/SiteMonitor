@@ -17,7 +17,7 @@ use shared::Permission;
 use uuid::Uuid;
 
 use crate::api;
-use crate::components::ui::{EmptyState, Icon, Pill, SkeletonPage};
+use crate::components::ui::{EmptyState, Icon, Pill, SkeletonPage, Spinner};
 use crate::services::sync::CONSTRUCTION_EPOCH;
 use crate::state::{use_app, AppState, ToastTone};
 use crate::util;
@@ -144,6 +144,7 @@ pub fn DailyDayView(id: Uuid, date: NaiveDate) -> Element {
     let mut form = use_signal(SaveReportRequest::default);
     let mut hours = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    let mut adding_photos = use_signal(|| false);
     let mut qty = use_signal(std::collections::HashMap::<Uuid, String>::new);
     let mut editing = use_signal(|| None::<(Uuid, String)>);
     let mut reversing = use_signal(|| None::<(Uuid, String)>);
@@ -561,27 +562,33 @@ pub fn DailyDayView(id: Uuid, date: NaiveDate) -> Element {
                 }
                 if can_write {
                     label { class: "btn-secondary h-9 px-3 inline-flex items-center gap-2 cursor-pointer",
-                        Icon { name: "camera" }
-                        "Add a photo"
+                        if adding_photos() { Spinner {} "Adding photos…" } else { Icon { name: "camera" } "Add photos" }
                         input {
                             id: "daily-photo",
                             r#type: "file",
                             accept: "image/*",
+                            multiple: true,
                             class: "sr-only",
                             "data-testid": "day-photo-input",
+                            disabled: adding_photos(),
                             onchange: {
                                 let base = base.clone();
                                 move |_| {
                                     let base = base.clone();
                                     spawn(async move {
-                                        match crate::services::media_canvas::crop_from_input("daily-photo").await {
-                                            Ok(Some(data_url)) => match api::post::<_, DailyReport>(&format!("{base}/photos"), &AddReportPhotoRequest { data_url, caption: String::new() }).await {
-                                                Ok(r) => take(r),
-                                                Err(e) => failed(app, "Couldn't add the photo", e),
-                                            },
-                                            Ok(None) => {}
-                                            Err(m) => app.toast(ToastTone::Error, "Couldn't read the photo", Some(m)),
+                                        adding_photos.set(true);
+                                        let (photos, problems) = crate::services::media_canvas::crop_all_from_input("daily-photo", crate::services::media_canvas::MAX_PHOTOS).await;
+                                        if !problems.is_empty() {
+                                            app.toast(ToastTone::Error, "Some photos couldn't be read", Some(problems.join(" ")));
                                         }
+                                        // One upload per photo, so one failure doesn't lose the others.
+                                        for data_url in photos {
+                                            match api::post::<_, DailyReport>(&format!("{base}/photos"), &AddReportPhotoRequest { data_url, caption: String::new() }).await {
+                                                Ok(r) => take(r),
+                                                Err(e) => failed(app, "Couldn't add a photo", e),
+                                            }
+                                        }
+                                        adding_photos.set(false);
                                     });
                                 }
                             },

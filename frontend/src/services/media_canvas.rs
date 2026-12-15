@@ -59,12 +59,49 @@ pub async fn crop_from_input(input_id: &str) -> Result<Option<String>, String> {
     let Some(file) = input.files().and_then(|f| f.get(0)) else {
         return Ok(None);
     };
-    let url = Url::create_object_url_with_blob(&file).map_err(|_| "Could not read the photo.".to_string())?;
-    let result = crop_url(&url).await;
-    let _ = Url::revoke_object_url(&url);
     // Allow choosing the same file again later.
     input.set_value("");
-    result.map(Some)
+    crop_file(&file).await.map(Some)
+}
+
+/// Most photos one multi-photo picker holds before it is saved; each photo is still sent as its own upload.
+pub const MAX_PHOTOS: usize = 10;
+
+/// The files chosen in the file input `id`, then the input is emptied so the same files can be chosen again.
+pub fn picked(id: &str) -> Vec<web_sys::File> {
+    let Some(input) = crate::util::document().get_element_by_id(id).and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) else { return vec![] };
+    let files = input.files().map(|l| (0..l.length()).filter_map(|i| l.get(i)).collect()).unwrap_or_default();
+    input.set_value("");
+    files
+}
+
+/// Crops up to `room` of the pictures chosen in `<input id=input_id multiple>` to 16:9. Returns the photos
+/// and one message per picture that was unreadable or did not fit, so one bad file never drops the rest.
+pub async fn crop_all_from_input(input_id: &str, room: usize) -> (Vec<String>, Vec<String>) {
+    let files = picked(input_id);
+    let (mut done, mut problems) = (vec![], vec![]);
+    if files.len() > room {
+        problems.push(left_out(files.len() - room, room));
+    }
+    for file in files.into_iter().take(room) {
+        match crop_file(&file).await {
+            Ok(d) => done.push(d),
+            Err(e) => problems.push(format!("{}: {e}", file.name())),
+        }
+    }
+    (done, problems)
+}
+
+fn left_out(extra: usize, room: usize) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    format!("Up to {MAX_PHOTOS} photos at a time: {extra} photo{} left out (room for {room} more).", s(extra))
+}
+
+async fn crop_file(file: &web_sys::File) -> Result<String, String> {
+    let url = Url::create_object_url_with_blob(file).map_err(|_| "Could not read the photo.".to_string())?;
+    let result = crop_url(&url).await;
+    let _ = Url::revoke_object_url(&url);
+    result
 }
 
 /// Reads the chosen map picture exactly as it is (no shrinking): the server
@@ -82,7 +119,7 @@ pub async fn file_as_data_url(input_id: &str, max_bytes: f64) -> Result<Option<S
         return Err("Please choose a JPEG, PNG or WebP picture.".into());
     }
     if file.size() > max_bytes {
-        return Err("That picture is larger than 60 MB. Please save a smaller copy and try again.".into());
+        return Err(format!("That picture is larger than {} MB. Please save a smaller copy and try again.", (max_bytes / 1_048_576.0).round()));
     }
     read_data_url(&file).await.map(Some).map_err(|_| "Could not read the picture.".to_string())
 }
@@ -273,6 +310,12 @@ mod tests {
         assert_eq!(rotated_size(800.0, 600.0, 2), ((800, 600), (800, 600)));
         assert_eq!(rotated_size(800.0, 600.0, 3), ((600, 800), (800, 600)));
         assert_eq!(rotated_size(4000.0, 3000.0, 1), ((1050, 1400), (1400, 1050)), "shrunk first, then turned");
+    }
+
+    #[test]
+    fn photos_that_do_not_fit_are_named() {
+        assert_eq!(left_out(1, 0), "Up to 10 photos at a time: 1 photo left out (room for 0 more).");
+        assert_eq!(left_out(3, 2), "Up to 10 photos at a time: 3 photos left out (room for 2 more).");
     }
 
     #[test]

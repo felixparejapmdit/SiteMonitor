@@ -118,13 +118,7 @@ impl Receipts {
     }
 }
 
-/// The pictures in the file input `id`, then the input is emptied so the same picture can be chosen again.
-pub(crate) fn picked(id: &str) -> Vec<web_sys::File> {
-    let Some(input) = crate::util::document().get_element_by_id(id).and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return vec![] };
-    let files = input.files().map(|l| (0..l.length()).filter_map(|i| l.get(i)).collect()).unwrap_or_default();
-    input.set_value("");
-    files
-}
+pub(crate) use crate::services::media_canvas::picked;
 
 /// The files the paste listener left in `window.__finPasted`.
 pub(crate) fn pasted() -> Vec<web_sys::File> {

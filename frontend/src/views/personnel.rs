@@ -891,15 +891,20 @@ pub fn WorkerModal(worker: Option<Worker>, on_close: EventHandler<()>) -> Elemen
                     {text("phone", "Phone", f.phone.clone(), |r, v| r.phone = v)}
                     if id.is_none() {
                         div {
-                            label { class: "label", r#for: "w-photo", "Photo" }
-                            input { id: "w-photo", r#type: "file", accept: "image/jpeg,image/png,image/webp", class: "text-sm", "data-testid": "worker-photo",
-                                onchange: move |_| async move {
-                                    match media_canvas::file_as_data_url("w-photo", 2.0 * 1_048_576.0).await {
-                                        Ok(Some(url)) => photo.set(url),
-                                        Ok(None) => {}
-                                        Err(e) => app.error(e),
-                                    }
-                                } }
+                            span { class: "label", "Photo" }
+                            div { class: "flex items-center gap-3",
+                                if photo().starts_with("data:image/") { img { src: "{photo}", alt: "Photo preview", class: "w-16 h-16 rounded-lg object-cover border border-line" } }
+                                input { id: "w-photo", r#type: "file", accept: "image/jpeg,image/png,image/webp", class: "hidden", "data-testid": "worker-photo",
+                                    onchange: move |_| async move {
+                                        match media_canvas::file_as_data_url("w-photo", 2.0 * 1_048_576.0).await {
+                                            Ok(Some(url)) => photo.set(url),
+                                            Ok(None) => {}
+                                            Err(e) => app.error(e),
+                                        }
+                                    } }
+                                label { r#for: "w-photo", class: "btn-secondary cursor-pointer", "data-testid": "worker-photo-pick", Icon { name: "camera" } if photo().is_empty() { "Add photo" } else { "Change photo" } }
+                                if !photo().is_empty() { button { r#type: "button", class: "btn-ghost", "data-testid": "worker-photo-remove", onclick: move |_| photo.set(String::new()), "Remove" } }
+                            }
                         }
                     }
                 }
